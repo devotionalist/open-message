@@ -1,16 +1,576 @@
-//! Lightweight fault drill: POST drain against broker admin while optional load runs.
+//! Sustained-traffic fault drill driver for `scripts/k8s-fault-drill.sh`.
+//!
+//! Env:
+//!   OM_SERVICE_URL / BROKER   Proxy or Broker bootstrap
+//!   OM_TOPIC                  topic under test
+//!   OM_AUTH_TOKEN             optional
+//!   DRILL_DURATION            e.g. 10m / 120s (default 10m)
+//!   PRODUCE_EVERY             produce interval (default 80ms)
+//!   STATS_ADDR                HTTP listen (default :9090)
+//!
+//! HTTP:
+//!   GET /stats                windowed produce/consume counters + rate
+//!   GET /phase?name=...       mark phase (resets window counters)
+//!   GET /stop                 stop traffic, run safety verifier, exit
+
+use anyhow::{anyhow, bail, Context};
+use axum::extract::{Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use dashmap::DashSet;
+use om_wire::{read_frame, retryable, write_frame, Header};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct MsgId {
+    ledger: u64,
+    entry: i64,
+}
+
+impl MsgId {
+    fn key(self) -> String {
+        format!("{}:{}", self.ledger, self.entry)
+    }
+    fn from_body(body: Option<&Value>) -> Option<Self> {
+        let b = body?;
+        let ledger = b.get("ledgerId")?.as_u64()?;
+        let entry = b.get("entryId")?.as_i64()?;
+        Some(Self { ledger, entry })
+    }
+}
+
+struct Window {
+    produce_ok: AtomicU64,
+    produce_err: AtomicU64,
+    consume_ok: AtomicU64,
+    consume_err: AtomicU64,
+    started: Mutex<Instant>,
+    phase: Mutex<String>,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            produce_ok: AtomicU64::new(0),
+            produce_err: AtomicU64::new(0),
+            consume_ok: AtomicU64::new(0),
+            consume_err: AtomicU64::new(0),
+            started: Mutex::new(Instant::now()),
+            phase: Mutex::new("init".into()),
+        }
+    }
+
+    fn reset(&self, phase: &str) {
+        self.produce_ok.store(0, Ordering::Relaxed);
+        self.produce_err.store(0, Ordering::Relaxed);
+        self.consume_ok.store(0, Ordering::Relaxed);
+        self.consume_err.store(0, Ordering::Relaxed);
+        *self.started.lock() = Instant::now();
+        *self.phase.lock() = phase.to_string();
+    }
+
+    fn snapshot(&self, receipts: u64, consumed_unique: u64) -> Value {
+        let ok = self.produce_ok.load(Ordering::Relaxed);
+        let err = self.produce_err.load(Ordering::Relaxed);
+        let total = ok + err;
+        let rate = if total == 0 {
+            1.0
+        } else {
+            ok as f64 / total as f64
+        };
+        let elapsed = self.started.lock().elapsed().as_secs_f64().max(1e-9);
+        json!({
+            "phase": self.phase.lock().clone(),
+            "elapsed_s": elapsed,
+            "produce_ok": ok,
+            "produce_err": err,
+            "produce_ok_rate": rate,
+            "produce_rps": ok as f64 / elapsed,
+            "consume_ok": self.consume_ok.load(Ordering::Relaxed),
+            "consume_err": self.consume_err.load(Ordering::Relaxed),
+            "consumed_unique": consumed_unique,
+            "receipts": receipts,
+        })
+    }
+}
+
+struct Drill {
+    bootstrap: String,
+    topic: String,
+    auth: String,
+    produce_every: Duration,
+    window: Window,
+    receipts: DashSet<String>,
+    consumed: DashSet<String>,
+    /// Stop new produces (set first).
+    stop_produce: AtomicBool,
+    /// Stop consume sessions (set after drain).
+    stop_consume: AtomicBool,
+    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().init();
-    let admin = std::env::var("ADMIN_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-    let token = std::env::var("AUTH_TOKEN").unwrap_or_default();
-    let client = reqwest::Client::new();
-    let mut req = client.post(format!("{admin}/admin/v1/brokers/drain"));
-    if !token.is_empty() {
-        req = req.header("Authorization", format!("Bearer {token}"));
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let bootstrap = std::env::var("OM_SERVICE_URL")
+        .or_else(|_| std::env::var("BROKER"))
+        .unwrap_or_else(|_| "127.0.0.1:6650".into());
+    let topic = std::env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/fault".into());
+    let auth = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
+    let duration = parse_duration(&std::env::var("DRILL_DURATION").unwrap_or_else(|_| "10m".into()))?;
+    let produce_every = parse_duration(&std::env::var("PRODUCE_EVERY").unwrap_or_else(|_| "80ms".into()))?;
+    let stats_addr = std::env::var("STATS_ADDR").unwrap_or_else(|_| ":9090".into());
+
+    let (tx, rx) = oneshot::channel();
+    let drill = Arc::new(Drill {
+        bootstrap,
+        topic,
+        auth,
+        produce_every,
+        window: Window::new(),
+        receipts: DashSet::new(),
+        consumed: DashSet::new(),
+        stop_produce: AtomicBool::new(false),
+        stop_consume: AtomicBool::new(false),
+        stop_tx: Mutex::new(Some(tx)),
+    });
+    drill.window.reset("baseline");
+
+    let http = spawn_http(drill.clone(), &stats_addr).await?;
+    tracing::info!(%stats_addr, topic=%drill.topic, ?duration, "faultdrill started");
+
+    let produce = {
+        let d = Arc::clone(&drill);
+        tokio::spawn(async move { produce_loop(d).await })
+    };
+    let consume = {
+        let d = Arc::clone(&drill);
+        tokio::spawn(async move { consume_loop(d).await })
+    };
+
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {
+            tracing::info!("duration elapsed; stopping produce");
+        }
+        _ = rx => {
+            tracing::info!("/stop received; stopping produce");
+        }
     }
-    let resp = req.send().await?;
-    tracing::info!(status=%resp.status(), "drain");
+    drill.stop_produce.store(true, Ordering::SeqCst);
+    let _ = produce.await;
+
+    // Drain consume until receipts ⊆ consumed or timeout.
+    let drain_deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < drain_deadline {
+        if safety_ok(&drill) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    drill.stop_consume.store(true, Ordering::SeqCst);
+    let _ = consume.await;
+
+    let report = verify_safety(&drill);
+    println!("{report}");
+    let _ = http;
     Ok(())
+}
+
+fn safety_ok(d: &Drill) -> bool {
+    if d.receipts.is_empty() {
+        return false;
+    }
+    d.receipts.iter().all(|r| d.consumed.contains(r.key()))
+}
+
+fn verify_safety(d: &Drill) -> String {
+    let mut missing = 0u64;
+    for r in d.receipts.iter() {
+        if !d.consumed.contains(r.key()) {
+            missing += 1;
+        }
+    }
+    let receipts = d.receipts.len() as u64;
+    let consumed_unique = d.consumed.len() as u64;
+    let safety_pass = missing == 0 && receipts > 0;
+    let report = json!({
+        "receipts": receipts,
+        "consumed_unique": consumed_unique,
+        "missing_receipts": missing,
+        "safety_pass": safety_pass,
+    });
+    if safety_pass {
+        format!("REPORT {report}\nfaultdrill: PASS")
+    } else {
+        format!("safety FAIL: {missing} receipts not consumed\nREPORT {report}")
+    }
+}
+
+async fn spawn_http(drill: Arc<Drill>, addr: &str) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let listen: SocketAddr = if let Some(stripped) = addr.strip_prefix(':') {
+        format!("0.0.0.0:{stripped}").parse()?
+    } else {
+        addr.parse()?
+    };
+    let app = Router::new()
+        .route("/stats", get(stats_handler))
+        .route("/phase", get(phase_handler))
+        .route("/stop", get(stop_handler))
+        .with_state(drill);
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    Ok(tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    }))
+}
+
+async fn stats_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
+    Json(d.window.snapshot(d.receipts.len() as u64, d.consumed.len() as u64))
+}
+
+#[derive(Deserialize)]
+struct PhaseQ {
+    name: Option<String>,
+}
+
+async fn phase_handler(State(d): State<Arc<Drill>>, Query(q): Query<PhaseQ>) -> Json<Value> {
+    let name = q.name.unwrap_or_else(|| "unnamed".into());
+    d.window.reset(&name);
+    Json(json!({"ok": true, "phase": name}))
+}
+
+async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
+    d.stop_produce.store(true, Ordering::SeqCst);
+    if let Some(tx) = d.stop_tx.lock().take() {
+        let _ = tx.send(());
+    }
+    Json(json!({"ok": true}))
+}
+
+async fn produce_loop(d: Arc<Drill>) {
+    let mut seq = 1u64;
+    while !d.stop_produce.load(Ordering::Relaxed) {
+        match produce_one(&d, seq).await {
+            Ok(Some(id)) => {
+                d.receipts.insert(id.key());
+                d.window.produce_ok.fetch_add(1, Ordering::Relaxed);
+                seq += 1;
+            }
+            Ok(None) => {
+                d.window.produce_err.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                d.window.produce_err.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(error=%e, "produce failed; retry after backoff");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+        tokio::time::sleep(d.produce_every).await;
+    }
+}
+
+async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
+    let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
+    let stream = TcpStream::connect(&owner)
+        .await
+        .with_context(|| format!("connect owner {owner}"))?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    connect(&mut w, &mut r, &d.auth, "faultdrill-p").await?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Producer".into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                "topic": d.topic,
+                "producerName": "faultdrill",
+                "producerId": 1,
+                "enableIdempotency": false,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let prod = read_frame(&mut r).await?;
+    if let Some(err) = prod.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            if retryable(err) {
+                return Ok(None);
+            }
+            bail!("producer failed: {err}");
+        }
+    }
+    let payload = format!("fault-{seq}").into_bytes();
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Send".into(),
+            request_id: 3,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({"producerId": 1, "sequenceId": seq})),
+        },
+        &payload,
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    match fr.header.type_.as_str() {
+        "SendReceipt" => Ok(MsgId::from_body(fr.header.body.as_ref())),
+        "SendError" => {
+            let code = fr
+                .header
+                .broker_err
+                .as_deref()
+                .or_else(|| fr.header.body.as_ref().and_then(|b| b.get("code")).and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if retryable(code) {
+                Ok(None)
+            } else {
+                Ok(None)
+            }
+        }
+        other => bail!("unexpected produce frame {other}"),
+    }
+}
+
+async fn consume_loop(d: Arc<Drill>) {
+    while !d.stop_consume.load(Ordering::Relaxed) {
+        if let Err(e) = consume_session(&d).await {
+            d.window.consume_err.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error=%e, "consume session ended; reconnect");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+}
+
+async fn consume_session(d: &Drill) -> anyhow::Result<()> {
+    let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
+    let stream = TcpStream::connect(&owner)
+        .await
+        .with_context(|| format!("connect owner {owner}"))?;
+    let (r, w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    let w = Arc::new(AsyncMutex::new(w));
+
+    {
+        let mut wg = w.lock().await;
+        connect(&mut *wg, &mut r, &d.auth, "faultdrill-c").await?;
+        write_frame(
+            &mut *wg,
+            &Header {
+                type_: "Subscribe".into(),
+                request_id: 2,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({
+                    "topic": d.topic,
+                    "subscription": "faultdrill-sub",
+                    "consumerId": 1,
+                    "mode": "Exclusive",
+                })),
+            },
+            &[],
+        )
+        .await?;
+    }
+    let sub = read_frame(&mut r).await?;
+    if let Some(err) = sub.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            if retryable(err) {
+                bail!("subscribe retryable: {err}");
+            }
+            bail!("subscribe failed: {err}");
+        }
+    }
+
+    {
+        let mut wg = w.lock().await;
+        write_frame(
+            &mut *wg,
+            &Header {
+                type_: "Flow".into(),
+                request_id: 0,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({"consumerId": 1, "permits": 1000})),
+            },
+            &[],
+        )
+        .await?;
+    }
+
+    let flow_w = Arc::clone(&w);
+    let stop_consume = Arc::new(AtomicBool::new(false));
+    let stop_flow = Arc::clone(&stop_consume);
+    let flow = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            if stop_flow.load(Ordering::Relaxed) {
+                break;
+            }
+            tick.tick().await;
+            let mut wg = flow_w.lock().await;
+            if write_frame(
+                &mut *wg,
+                &Header {
+                    type_: "Flow".into(),
+                    request_id: 0,
+                    correlation: None,
+                    broker_err: None,
+                    body: Some(json!({"consumerId": 1, "permits": 500})),
+                },
+                &[],
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    while !d.stop_consume.load(Ordering::Relaxed) {
+        let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
+        match wait {
+            Ok(Ok(fr)) if fr.header.type_ == "Message" => {
+                if let Some(id) = MsgId::from_body(fr.header.body.as_ref()) {
+                    d.consumed.insert(id.key());
+                    d.window.consume_ok.fetch_add(1, Ordering::Relaxed);
+                    let mut wg = w.lock().await;
+                    write_frame(
+                        &mut *wg,
+                        &Header {
+                            type_: "Ack".into(),
+                            request_id: 0,
+                            correlation: None,
+                            broker_err: None,
+                            body: Some(json!({
+                                "consumerId": 1,
+                                "cumulative": { "ledgerId": id.ledger, "entryId": id.entry }
+                            })),
+                        },
+                        &[],
+                    )
+                    .await?;
+                }
+            }
+            Ok(Ok(fr)) => {
+                if let Some(err) = fr.header.broker_err.as_deref() {
+                    if retryable(err) {
+                        stop_consume.store(true, Ordering::Relaxed);
+                        flow.abort();
+                        bail!("broker signal {err}");
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                stop_consume.store(true, Ordering::Relaxed);
+                flow.abort();
+                return Err(anyhow!(e));
+            }
+            Err(_) => {}
+        }
+    }
+    stop_consume.store(true, Ordering::Relaxed);
+    flow.abort();
+    Ok(())
+}
+
+async fn connect<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    auth: &str,
+    client: &str,
+) -> anyhow::Result<()> {
+    write_frame(
+        w,
+        &Header {
+            type_: "Connect".into(),
+            request_id: 1,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                "protocolVersion": 1,
+                "clientVersion": client,
+                "authToken": auth,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let connected = read_frame(r).await?;
+    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+        bail!("auth failed");
+    }
+    Ok(())
+}
+
+async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<String> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect bootstrap {addr}"))?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    connect(&mut w, &mut r, auth, "faultdrill-lookup").await?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Lookup".into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({"topic": topic})),
+        },
+        &[],
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    if let Some(err) = fr.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            bail!("lookup failed: {err}");
+        }
+    }
+    let url = fr
+        .header
+        .body
+        .as_ref()
+        .and_then(|b| b.get("brokerUrl"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if url.is_empty() {
+        bail!("lookup returned empty brokerUrl");
+    }
+    Ok(url)
+}
+
+fn parse_duration(s: &str) -> anyhow::Result<Duration> {
+    let s = s.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        return Ok(Duration::from_millis(ms.parse()?));
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        return Ok(Duration::from_secs_f64(sec.parse()?));
+    }
+    if let Some(m) = s.strip_suffix('m') {
+        return Ok(Duration::from_secs_f64(m.parse::<f64>()? * 60.0));
+    }
+    if let Some(h) = s.strip_suffix('h') {
+        return Ok(Duration::from_secs_f64(h.parse::<f64>()? * 3600.0));
+    }
+    Ok(Duration::from_secs(s.parse()?))
 }

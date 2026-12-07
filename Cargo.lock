@@ -489,7 +489,13 @@ name = "faultdrill"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "reqwest",
+ "axum",
+ "dashmap",
+ "futures",
+ "om-wire",
+ "parking_lot",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

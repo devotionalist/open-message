@@ -44,12 +44,15 @@ wait_ok_rate() {
   return 1
 }
 
-echo "==> build + import image (incl. faultdrill)"
 cd "$ROOT"
-"$ROOT/scripts/k8s-up.sh" >/tmp/om-fd-build.log
-# k8s-up already imported image + applied manifests; continue drill below.
-
-kubectl apply -k "$ROOT/deploy/k8s" >/dev/null
+if [[ "${OM_SKIP_BUILD:-}" == "1" ]]; then
+  echo "==> skip image build (OM_SKIP_BUILD=1)"
+  kubectl apply -k "$ROOT/deploy/k8s" >/dev/null
+else
+  echo "==> build + import image (incl. faultdrill)"
+  "$ROOT/scripts/k8s-up.sh" >/tmp/om-fd-build.log
+  # k8s-up already imported image + applied manifests; continue drill below.
+fi
 # Optional: keep OM Meta on OpenKV when comparing meta profiles (default yaml is Oxia).
 if [[ "${OM_META_PROFILE:-}" == "openkv" ]]; then
   kubectl -n "$NS_OM" set env sts/broker \
@@ -59,7 +62,9 @@ if [[ "${OM_META_PROFILE:-}" == "openkv" ]]; then
     OXIA_ADDR- \
     OXIA_PREFIX- >/dev/null
 fi
-kubectl -n "$NS_OM" rollout restart deploy/proxy statefulset/broker
+if [[ "${OM_SKIP_BUILD:-}" == "1" ]]; then
+  kubectl -n "$NS_OM" rollout restart deploy/proxy statefulset/broker
+fi
 kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
 kubectl -n "$NS_OM" rollout status deploy/proxy --timeout=120s
 
@@ -166,7 +171,7 @@ echo "$OL_REC" | grep -q '"produce_ok_rate":1\|"produce_ok_rate":0\.[7-9]' && OL
   echo
   echo "日期：$(date +%Y-%m-%d)"
   echo "Topic：\`$TOPIC\`"
-  echo "脚本：\`scripts/k8s-fault-drill.sh\` + \`cmd/faultdrill\`"
+  echo "脚本：\`scripts/k8s-fault-drill.sh\` + \`bins/faultdrill\`"
   echo
   echo "## 场景与观察"
   echo
@@ -195,9 +200,13 @@ echo "$OL_REC" | grep -q '"produce_ok_rate":1\|"produce_ok_rate":0\.[7-9]' && OL
   echo
   echo "## 缺口"
   echo
-  echo "- 双 bookie 强制删除后：写路径可随 bookie Ready 恢复，但 **consume 位点可能卡住**（dispatcher 遇读失败不前进 / 消费者未粘滞 Owner）。"
-  echo "- Proxy bootstrap 多地址 failover 已加；Subscribe NotOwner→Lookup 已补（SDK）。"
+  if [[ "$SAFETY" -eq 1 ]]; then
+    echo "- 本轮 Safety 通过（Receipt ⊆ 可读）。"
+  else
+    echo "- 双 bookie 强制删除后：写路径可随 bookie Ready 恢复，但 **consume 位点可能卡住**（dispatcher 遇读失败不前进 / 消费者未粘滞 Owner）。"
+  fi
   echo "- 未 Receipt 失败属 accepted risk，不计入 Safety。"
+  echo "- hostPath 单节点局限：不能代替多故障域耐久证明。"
   echo
   if [[ "$SAFETY" -eq 1 && "$LIVE_BROKER" -eq 1 && "$OL_WRITE" -eq 1 ]]; then
     echo "**总评：PASS**"
