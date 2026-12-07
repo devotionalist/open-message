@@ -1,6 +1,7 @@
 /target/
 **/*.rs.bk
 .build/
+.build-linux/
 tmp/
 .DS_Store
 .cursor/
