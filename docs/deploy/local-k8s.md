@@ -26,7 +26,7 @@
 
 | 环境变量 | 默认 |
 |---|---|
-| `BOOKIE_ADDRS` | `bookie-0..7.bookie.open-ledger.svc.cluster.local:3181`（经 [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust) `GrpcBookie`） |
+| `BOOKIE_ADDRS` | `bookie-0..2.bookie.open-ledger.svc.cluster.local:3181`（与 open-ledger STS 副本数对齐；经 [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust) `GrpcBookie`） |
 | `OL_OXIA_PREFIX` | `/open-ledger/`（LedgerMeta，与 `/om/` 隔离） |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
 

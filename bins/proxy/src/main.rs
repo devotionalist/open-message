@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
         listen_addr: listen,
         brokers,
         shutdown_grace: Duration::from_secs(15),
+        ..Config::default()
     });
     p.clone().start().await?;
     tokio::signal::ctrl_c().await.ok();

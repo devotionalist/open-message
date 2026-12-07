@@ -609,6 +609,13 @@ impl Broker {
         let mut consumers: HashMap<u64, (String, String, mpsc::Sender<Delivered>)> = HashMap::new();
         let mut next_prod = 1u64;
         let mut next_cons = 1u64;
+        // Bound in-flight Sends so one connection cannot unbounded-queue OL work.
+        let send_limit = Arc::new(tokio::sync::Semaphore::new(
+            std::env::var("OM_SEND_PIPELINE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64),
+        ));
 
         loop {
             let fr = read_frame(&mut r).await?;
@@ -720,59 +727,69 @@ impl Broker {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
                     let pid = body.get("producerId").and_then(|v| v.as_u64()).unwrap_or(0);
                     let seq = body.get("sequenceId").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let req_id = fr.header.request_id;
                     let (topic, name, idem) = producers
                         .get(&pid)
                         .cloned()
                         .unwrap_or_default();
-                    match self.produce(&topic, &name, seq, idem, &fr.payload).await {
-                        Ok((lid, eid)) => {
-                            let mut w = write.lock().await;
-                            write_frame(
-                                &mut *w,
-                                &Header {
-                                    type_: "SendReceipt".into(),
-                                    request_id: fr.header.request_id,
-                                    correlation: None,
-                                    broker_err: None,
-                                    body: Some(json!({
-                                        "producerId": pid,
-                                        "sequenceId": seq,
-                                        "ledgerId": lid,
-                                        "entryId": eid,
-                                    })),
-                                },
-                                &[],
-                            )
-                            .await?;
+                    let payload = fr.payload;
+                    let b = Arc::clone(&self);
+                    let write = Arc::clone(&write);
+                    let permit = send_limit.clone().acquire_owned().await?;
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let out = b.produce(&topic, &name, seq, idem, &payload).await;
+                        let mut w = write.lock().await;
+                        match out {
+                            Ok((lid, eid)) => {
+                                let _ = write_frame(
+                                    &mut *w,
+                                    &Header {
+                                        type_: "SendReceipt".into(),
+                                        request_id: req_id,
+                                        correlation: None,
+                                        broker_err: None,
+                                        body: Some(json!({
+                                            "producerId": pid,
+                                            "sequenceId": seq,
+                                            "ledgerId": lid,
+                                            "entryId": eid,
+                                        })),
+                                    },
+                                    &[],
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let code = if e.to_string().contains("not owner") {
+                                    "NotOwner"
+                                } else if e.to_string().contains("draining") {
+                                    "Unavailable"
+                                } else if e.to_string().contains("quota") {
+                                    "QuotaExceeded"
+                                } else {
+                                    "Unavailable"
+                                };
+                                let _ = write_frame(
+                                    &mut *w,
+                                    &Header {
+                                        type_: "SendError".into(),
+                                        request_id: req_id,
+                                        correlation: None,
+                                        broker_err: Some(code.into()),
+                                        body: Some(json!({
+                                            "producerId": pid,
+                                            "sequenceId": seq,
+                                            "code": code,
+                                            "message": e.to_string(),
+                                        })),
+                                    },
+                                    &[],
+                                )
+                                .await;
+                            }
                         }
-                        Err(e) => {
-                            let code = if e.to_string().contains("not owner") {
-                                "NotOwner"
-                            } else if e.to_string().contains("draining") {
-                                "Unavailable"
-                            } else {
-                                "Unavailable"
-                            };
-                            let mut w = write.lock().await;
-                            write_frame(
-                                &mut *w,
-                                &Header {
-                                    type_: "SendError".into(),
-                                    request_id: fr.header.request_id,
-                                    correlation: None,
-                                    broker_err: Some(code.into()),
-                                    body: Some(json!({
-                                        "producerId": pid,
-                                        "sequenceId": seq,
-                                        "code": code,
-                                        "message": e.to_string(),
-                                    })),
-                                },
-                                &[],
-                            )
-                            .await?;
-                        }
-                    }
+                    });
                 }
                 "Subscribe" => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));

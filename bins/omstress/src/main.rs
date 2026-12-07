@@ -303,7 +303,7 @@ async fn produce_worker(
 
     let mut stats = WorkerStats::default();
     let mut next_seq = 1u64;
-    let mut in_flight: Vec<Instant> = Vec::new();
+    let mut in_flight: HashMap<u64, Instant> = HashMap::new();
     let mut req = 10u64;
 
     while stats.ok + stats.err < count || !in_flight.is_empty() {
@@ -327,13 +327,16 @@ async fn produce_worker(
                 )
                 .await?;
             }
-            in_flight.push(t);
+            in_flight.insert(req, t);
         }
         if in_flight.is_empty() {
             break;
         }
         let fr = read_frame(&mut r).await?;
-        let started = in_flight.remove(0);
+        let Some(started) = in_flight.remove(&fr.header.request_id) else {
+            tracing::warn!(req=fr.header.request_id, ty=%fr.header.type_, "orphan response");
+            continue;
+        };
         stats.hist.record(started.elapsed().as_micros() as u64);
         match fr.header.type_.as_str() {
             "SendReceipt" => stats.ok += 1,

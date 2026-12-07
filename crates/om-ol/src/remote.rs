@@ -1,79 +1,53 @@
 //! Remote open-ledger via [open-ledger-client](https://github.com/devotionalist/open-ledger-client-rust)
 //! `GrpcBookie` + Oxia LedgerMeta (`OXIA_ADDR`, prefix `/open-ledger/`).
+//!
+//! Hot path mirrors [`PipelineWriter`](open_ledger_client::PipelineWriter):
+//! cached [`LedgerMeta`], background write-set append, contiguous LAC release.
 
 use crate::oxia_meta::OxiaLedgerMetaStore;
 use crate::{Error, OlClient, QuorumPolicy, Result};
 use async_trait::async_trait;
 use open_ledger_client::{
-    append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie, read_entry,
-    recover_ledger, Bookie, BookieId, Ensemble, LedgerId, LedgerMetaStore, MemoryMetaStore, Quorum,
+    advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie,
+    read_entry, recover_ledger, Bookie, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore,
+    Quorum,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 struct WriterSlot {
+    meta: LedgerMeta,
     next_entry: u64,
     lac: i64,
     open: bool,
-}
-
-enum MetaBackend {
-    Oxia(Arc<OxiaLedgerMetaStore>),
-    Memory(Arc<MemoryMetaStore>),
-}
-
-impl MetaBackend {
-    fn as_store(&self) -> &dyn LedgerMetaStore {
-        match self {
-            Self::Oxia(s) => s.as_ref(),
-            Self::Memory(s) => s.as_ref(),
-        }
-    }
-
-    fn alloc_id(&self, local: &AtomicU64) -> Result<u64> {
-        match self {
-            Self::Oxia(s) => s.alloc_ledger_id().map_err(map_err),
-            Self::Memory(_) => Ok(local.fetch_add(1, Ordering::Relaxed)),
-        }
-    }
-
-    fn mark_orphan(&self, id: u64) -> Result<()> {
-        match self {
-            Self::Oxia(s) => s.mark_orphan(id).map_err(map_err),
-            Self::Memory(_) => Ok(()),
-        }
-    }
-
-    fn is_orphan(&self, id: u64) -> Result<bool> {
-        match self {
-            Self::Oxia(s) => s.is_orphan(id).map_err(map_err),
-            Self::Memory(_) => Ok(false),
-        }
-    }
+    pending: BTreeSet<u64>,
+    completed: BTreeSet<u64>,
+    notify: Arc<Notify>,
 }
 
 struct Inner {
-    metas: MetaBackend,
+    metas: Arc<OxiaLedgerMetaStore>,
     bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>>,
     bookie_ids: Vec<BookieId>,
     ens_start: AtomicU64,
-    next_id: AtomicU64,
     writers: Mutex<HashMap<u64, WriterSlot>>,
     orphans: Mutex<HashSet<u64>>,
     offload: Mutex<HashMap<u64, String>>,
     master_key: Vec<u8>,
 }
 
-/// Production OL adapter: dial openledgerd bookies, CAS LedgerMeta via HTTP or memory.
+/// Production OL adapter: dial openledgerd bookies, CAS LedgerMeta via Oxia.
 #[derive(Clone)]
 pub struct RemoteOl {
     inner: Arc<Inner>,
 }
 
 impl RemoteOl {
-    /// Build from `BOOKIE_ADDRS` (+ optional `BOOKIE_IDS`, `OL_META_URL`).
+    /// Build from `BOOKIE_ADDRS` (+ optional `BOOKIE_IDS`).
     pub fn from_env() -> Result<Arc<Self>> {
         let addrs = std::env::var("BOOKIE_ADDRS")
             .map_err(|_| Error::Unavailable("BOOKIE_ADDRS required for remote OL".into()))?;
@@ -106,14 +80,10 @@ impl RemoteOl {
                 addrs.len()
             )));
         }
-        Self::connect(ids, addrs, std::env::var("OL_META_URL").ok())
+        Self::connect(ids, addrs)
     }
 
-    pub fn connect(
-        ids: Vec<BookieId>,
-        addrs: Vec<String>,
-        meta_url: Option<String>,
-    ) -> Result<Arc<Self>> {
+    pub fn connect(ids: Vec<BookieId>, addrs: Vec<String>) -> Result<Arc<Self>> {
         // GrpcBookie::dial builds a nested Tokio runtime; never call it on a
         // worker already driving #[tokio::main].
         let dial_ids = ids.clone();
@@ -129,21 +99,21 @@ impl RemoteOl {
         })
         .join()
         .map_err(|_| Error::Other("dial bookie thread panicked".into()))??;
-        let _ = meta_url;
+
         let addr = std::env::var("OXIA_ADDR")
             .or_else(|_| std::env::var("OL_OXIA_ADDR"))
             .unwrap_or_else(|_| "oxia.open-ledger.svc.cluster.local:6648".into());
         let prefix = std::env::var("OL_OXIA_PREFIX").unwrap_or_else(|_| "/open-ledger/".into());
-        let s = OxiaLedgerMetaStore::connect(&addr, &prefix)
-            .map_err(|e| Error::Unavailable(format!("oxia ledger meta: {e}")))?;
-        let metas = MetaBackend::Oxia(Arc::new(s));
+        let metas = Arc::new(
+            OxiaLedgerMetaStore::connect(&addr, &prefix)
+                .map_err(|e| Error::Unavailable(format!("oxia ledger meta: {e}")))?,
+        );
         Ok(Arc::new(Self {
             inner: Arc::new(Inner {
                 metas,
                 bookies: Arc::new(owned),
                 bookie_ids: ids,
                 ens_start: AtomicU64::new(0),
-                next_id: AtomicU64::new(1),
                 writers: Mutex::new(HashMap::new()),
                 orphans: Mutex::new(HashSet::new()),
                 offload: Mutex::new(HashMap::new()),
@@ -201,10 +171,10 @@ impl OlClient for RemoteOl {
                     .map(|i| inner.bookie_ids[(start + i) % n].clone())
                     .collect::<Ensemble>()
             };
-            let ledger_id = inner.metas.alloc_id(&inner.next_id)?;
+            let ledger_id = inner.metas.alloc_ledger_id().map_err(map_err)?;
             let refs = bookie_refs(&inner.bookies);
-            create_open_ledger(
-                inner.metas.as_store(),
+            let meta = create_open_ledger(
+                inner.metas.as_ref() as &dyn LedgerMetaStore,
                 &refs,
                 ledger_id as LedgerId,
                 q,
@@ -215,9 +185,13 @@ impl OlClient for RemoteOl {
             inner.writers.lock().insert(
                 ledger_id,
                 WriterSlot {
+                    meta,
                     next_entry: 0,
                     lac: -1,
                     open: true,
+                    pending: BTreeSet::new(),
+                    completed: BTreeSet::new(),
+                    notify: Arc::new(Notify::new()),
                 },
             );
             Ok(ledger_id)
@@ -227,31 +201,71 @@ impl OlClient for RemoteOl {
 
     async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
-        blocking(move || {
-            let (entry_id, lac) = {
-                let mut w = inner.writers.lock();
-                let slot = w
-                    .get_mut(&ledger_id)
-                    .ok_or_else(|| Error::Unavailable("no writer".into()))?;
-                if !slot.open {
-                    return Err(Error::Sealed);
-                }
-                (slot.next_entry, slot.lac)
-            };
-            let meta = inner
-                .metas
-                .as_store()
-                .get(ledger_id as LedgerId)
-                .map_err(map_err)?;
-            let refs = bookie_refs(&inner.bookies);
-            append_entry(&refs, &meta, entry_id, lac, &payload).map_err(map_err)?;
-            if let Some(slot) = inner.writers.lock().get_mut(&ledger_id) {
-                slot.next_entry = entry_id + 1;
-                slot.lac = entry_id as i64;
+        let (entry_id, rx, notify) = {
+            let mut writers = inner.writers.lock();
+            let slot = writers
+                .get_mut(&ledger_id)
+                .ok_or_else(|| Error::Unavailable("no writer".into()))?;
+            if !slot.open {
+                return Err(Error::Sealed);
             }
-            Ok(entry_id)
+            let entry_id = slot.next_entry;
+            slot.next_entry = entry_id
+                .checked_add(1)
+                .ok_or_else(|| Error::Other("entry id overflow".into()))?;
+            slot.pending.insert(entry_id);
+            let meta = slot.meta.clone();
+            let lac = slot.lac;
+            let notify = Arc::clone(&slot.notify);
+            let bookies = Arc::clone(&inner.bookies);
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name(format!("ol-add-{ledger_id}-{entry_id}"))
+                .spawn(move || {
+                    let refs = bookie_refs(&bookies);
+                    let res = append_entry(&refs, &meta, entry_id, lac, &payload).map_err(map_err);
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| Error::Other(e.to_string()))?;
+            (entry_id, rx, notify)
+        };
+
+        let qa = tokio::task::spawn_blocking(move || {
+            rx.recv()
+                .unwrap_or_else(|_| Err(Error::Other("append worker dropped".into())))
         })
         .await
+        .map_err(|e| Error::Other(format!("join: {e}")))?;
+
+        if let Err(e) = qa {
+            let mut writers = inner.writers.lock();
+            if let Some(slot) = writers.get_mut(&ledger_id) {
+                slot.pending.remove(&entry_id);
+                slot.notify.notify_waiters();
+            }
+            return Err(e);
+        }
+
+        loop {
+            let released = {
+                let mut writers = inner.writers.lock();
+                let Some(slot) = writers.get_mut(&ledger_id) else {
+                    return Err(Error::Unavailable("writer gone".into()));
+                };
+                if slot.pending.contains(&entry_id) {
+                    slot.pending.remove(&entry_id);
+                    slot.completed.insert(entry_id);
+                    slot.lac = advance_lac(slot.lac, &slot.completed);
+                    slot.completed.retain(|id| (*id as i64) > slot.lac);
+                    slot.notify.notify_waiters();
+                }
+                slot.lac >= entry_id as i64
+            };
+            if released {
+                return Ok(entry_id);
+            }
+            notify.notified().await;
+        }
     }
 
     async fn close(&self, ledger_id: u64) -> Result<i64> {
@@ -260,19 +274,36 @@ impl OlClient for RemoteOl {
             let lac = {
                 let mut w = inner.writers.lock();
                 if let Some(s) = w.get_mut(&ledger_id) {
+                    if !s.pending.is_empty() {
+                        return Err(Error::Unavailable(format!(
+                            "close blocked by {} pending adds",
+                            s.pending.len()
+                        )));
+                    }
                     s.open = false;
                     s.lac
                 } else {
                     inner
                         .metas
-                        .as_store()
+                        .as_ref()
                         .get(ledger_id as LedgerId)
                         .map(|m| m.last_entry_id)
                         .unwrap_or(-1)
                 }
             };
-            close_ledger(inner.metas.as_store(), ledger_id as LedgerId, lac).map_err(map_err)?;
-            Ok(lac)
+            let last = close_ledger(
+                inner.metas.as_ref() as &dyn LedgerMetaStore,
+                ledger_id as LedgerId,
+                lac,
+            )
+            .map_err(map_err)?;
+            if let Some(s) = inner.writers.lock().get_mut(&ledger_id) {
+                if let Ok(meta) = inner.metas.as_ref().get(ledger_id as LedgerId) {
+                    s.meta = meta;
+                }
+                s.lac = last;
+            }
+            Ok(last)
         })
         .await
     }
@@ -281,11 +312,22 @@ impl OlClient for RemoteOl {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let refs = bookie_refs(&inner.bookies);
-            let lac = recover_ledger(inner.metas.as_store(), &refs, ledger_id as LedgerId)
-                .map_err(map_err)?;
-            if let Some(s) = inner.writers.lock().get_mut(&ledger_id) {
+            let lac = recover_ledger(
+                inner.metas.as_ref() as &dyn LedgerMetaStore,
+                &refs,
+                ledger_id as LedgerId,
+            )
+            .map_err(map_err)?;
+            let mut writers = inner.writers.lock();
+            if let Some(s) = writers.get_mut(&ledger_id) {
                 s.open = false;
                 s.lac = lac;
+                s.pending.clear();
+                s.completed.clear();
+                if let Ok(meta) = inner.metas.as_ref().get(ledger_id as LedgerId) {
+                    s.meta = meta;
+                }
+                s.notify.notify_waiters();
             }
             Ok(lac)
         })
@@ -293,13 +335,20 @@ impl OlClient for RemoteOl {
     }
 
     async fn read(&self, ledger_id: u64, entry_id: u64) -> Result<Vec<u8>> {
+        let meta = {
+            let writers = self.inner.writers.lock();
+            writers.get(&ledger_id).map(|s| s.meta.clone())
+        };
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let meta = inner
-                .metas
-                .as_store()
-                .get(ledger_id as LedgerId)
-                .map_err(map_err)?;
+            let meta = match meta {
+                Some(m) => m,
+                None => inner
+                    .metas
+                    .as_ref()
+                    .get(ledger_id as LedgerId)
+                    .map_err(map_err)?,
+            };
             let refs = bookie_refs(&inner.bookies);
             let e = read_entry(&refs, &meta, entry_id).map_err(map_err)?;
             Ok(e.payload)
@@ -309,14 +358,14 @@ impl OlClient for RemoteOl {
 
     async fn mark_orphan(&self, ledger_id: u64) -> Result<()> {
         self.inner.orphans.lock().insert(ledger_id);
-        self.inner.metas.mark_orphan(ledger_id)
+        self.inner.metas.mark_orphan(ledger_id).map_err(map_err)
     }
 
     async fn is_orphan(&self, ledger_id: u64) -> Result<bool> {
         if self.inner.orphans.lock().contains(&ledger_id) {
             return Ok(true);
         }
-        self.inner.metas.is_orphan(ledger_id)
+        self.inner.metas.is_orphan(ledger_id).map_err(map_err)
     }
 
     async fn last_entry_id(&self, ledger_id: u64) -> Result<i64> {
@@ -327,7 +376,7 @@ impl OlClient for RemoteOl {
         blocking(move || {
             Ok(inner
                 .metas
-                .as_store()
+                .as_ref()
                 .get(ledger_id as LedgerId)
                 .map_err(map_err)?
                 .last_entry_id)

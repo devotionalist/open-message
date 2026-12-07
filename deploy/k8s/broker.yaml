@@ -58,7 +58,7 @@ spec:
             - name: MIN_BOOKIES
               value: "3"
             - name: BOOKIE_ADDRS
-              value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181,bookie-3.bookie.open-ledger.svc.cluster.local:3181,bookie-4.bookie.open-ledger.svc.cluster.local:3181,bookie-5.bookie.open-ledger.svc.cluster.local:3181,bookie-6.bookie.open-ledger.svc.cluster.local:3181,bookie-7.bookie.open-ledger.svc.cluster.local:3181"
+              value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181"
           ports:
             - containerPort: 6650
               name: om
