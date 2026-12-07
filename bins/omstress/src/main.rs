@@ -26,18 +26,28 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
+/// Latency histogram of produce round-trips (microseconds).
 #[derive(Default)]
 struct Hist {
     samples: Vec<u64>,
 }
 
 impl Hist {
+    /// Append one latency sample in microseconds.
+    ///
+    /// Steps: push `us` onto `samples`.
     fn record(&mut self, us: u64) {
         self.samples.push(us);
     }
+    /// Absorb another histogram's samples into this one.
+    ///
+    /// Steps: extend `samples` with `other.samples`.
     fn merge(&mut self, other: Hist) {
         self.samples.extend(other.samples);
     }
+    /// Approximate percentile after sorting samples in place.
+    ///
+    /// Steps: empty → 0; else sort → index at `p` of last → return that sample.
     fn percentile(&mut self, p: f64) -> u64 {
         if self.samples.is_empty() {
             return 0;
@@ -46,6 +56,9 @@ impl Hist {
         let idx = ((self.samples.len() as f64 - 1.0) * p).round() as usize;
         self.samples[idx.min(self.samples.len() - 1)]
     }
+    /// Arithmetic mean of samples in microseconds (0 if empty).
+    ///
+    /// Steps: empty → 0; else sum / len as f64.
     fn mean_us(&self) -> f64 {
         if self.samples.is_empty() {
             return 0.0;
@@ -54,6 +67,7 @@ impl Hist {
     }
 }
 
+/// Per-worker produce counters and latency samples.
 #[derive(Default)]
 struct WorkerStats {
     ok: u64,
@@ -176,6 +190,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parse `k` as `u64`, or return `default` if missing/invalid.
+///
+/// Steps: read env → parse u64 → else `default`.
 fn env_u64(k: &str, default: u64) -> u64 {
     std::env::var(k)
         .ok()
@@ -183,6 +200,9 @@ fn env_u64(k: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// True for common truthy env values (`1`, `true`, `yes`).
+///
+/// Steps: read env → match against known truthy spellings.
 fn env_truthy(k: &str) -> bool {
     matches!(
         std::env::var(k).ok().as_deref(),
@@ -190,6 +210,9 @@ fn env_truthy(k: &str) -> bool {
     )
 }
 
+/// Unix-seconds stamp used in reports and unique subscription names.
+///
+/// Steps: `SystemTime::now` since UNIX_EPOCH → seconds string (or `"0"`).
 fn chrono_like() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -198,6 +221,9 @@ fn chrono_like() -> String {
         .unwrap_or_else(|_| "0".into())
 }
 
+/// Parse `OM_OWNER_MAP` (`host=addr,...`) for port-forward rewrites.
+///
+/// Steps: split on `,` → for each `k=v` trim and insert into the map.
 fn parse_owner_map(raw: String) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for part in raw.split(',') {
@@ -212,6 +238,12 @@ fn parse_owner_map(raw: String) -> HashMap<String, String> {
     m
 }
 
+/// Rewrite Owner host via `OM_OWNER_MAP` (short hostname or full host key).
+///
+/// Steps:
+/// 1. Empty map → return `owner` unchanged.
+/// 2. Split host (before `:`) and short hostname (before `.`).
+/// 3. Prefer short-key then full-host map hit; else return original.
 fn rewrite_owner(owner: &str, map: &HashMap<String, String>) -> String {
     if map.is_empty() {
         return owner.to_string();
@@ -224,6 +256,12 @@ fn rewrite_owner(owner: &str, map: &HashMap<String, String>) -> String {
     owner.to_string()
 }
 
+/// Resolve topic Owner `brokerUrl` via bootstrap Lookup.
+///
+/// Steps:
+/// 1. Connect + wire `Connect` (fail on `AuthFailed`).
+/// 2. Send `Lookup` for `topic` and reject non-OK broker errors.
+/// 3. Extract non-empty `brokerUrl` from the response body.
 async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<String> {
     let stream = TcpStream::connect(addr).await?;
     let (r, mut w) = stream.into_split();
@@ -280,6 +318,13 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     Ok(url)
 }
 
+/// Pipelined Sends on one Owner connection; return ok/err and latency hist.
+///
+/// Steps:
+/// 1. Early-return empty stats when `count == 0`.
+/// 2. Connect + Producer handshake for this worker's producer id.
+/// 3. Fill the pipeline with Sends, then drain receipts/errors until all done;
+///    record per-request latency into the histogram.
 async fn produce_worker(
     addr: &str,
     topic: &str,
@@ -353,6 +398,12 @@ async fn produce_worker(
     Ok(stats)
 }
 
+/// Connect + Producer handshake for a stress worker connection.
+///
+/// Steps:
+/// 1. Write `Connect` with auth; reject `AuthFailed`.
+/// 2. Write `Producer` for `topic` / `producer_id`.
+/// 3. Require a non-error ProducerSuccess-style response.
 async fn connect_and_producer<W>(
     w: Arc<Mutex<W>>,
     r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -415,6 +466,12 @@ where
     Ok(())
 }
 
+/// Exclusive subscribe drain until `expect` messages or a timeout; return count.
+///
+/// Steps:
+/// 1. Connect + Subscribe Exclusive with a unique subscription name.
+/// 2. Grant Flow permits and spawn a refresher every 200ms.
+/// 3. Read Messages up to `expect` or 300s: Ack cumulative each, return got count.
 async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow::Result<u64> {
     let stream = TcpStream::connect(addr).await?;
     let (r, mut w) = stream.into_split();

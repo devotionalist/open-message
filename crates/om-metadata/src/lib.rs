@@ -1,4 +1,6 @@
-//! OM metadata: RawStore CAS KV + typed Ownership / Index / Cursor / Idem.
+//! OM metadata facade: CAS [`RawStore`] plus typed Ownership / Index / Cursor / Idem APIs.
+//!
+//! Backends: in-memory (tests), Oxia (default), optional OpenKV HTTP.
 
 mod cursor;
 mod http_store;
@@ -26,12 +28,14 @@ use serde::Serialize;
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Metadata / CAS errors.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("not found")]
     NotFound,
     #[error("version conflict")]
     VersionConflict,
+    /// Logical reject (e.g. not owner, standby not ready) distinct from KV version mismatch.
     #[error("cas rejected")]
     CasRejected,
     #[error(transparent)]
@@ -40,20 +44,40 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Byte-oriented compare-and-swap key/value store.
 #[async_trait]
 pub trait RawStore: Send + Sync {
+    /// Read value and CAS version for `key`.
+    ///
+    /// Steps: lookup key → return `(bytes, version)` or `NotFound`.
     async fn get(&self, key: &str) -> Result<(Vec<u8>, u64)>;
+    /// Compare-and-swap write.
+    ///
+    /// Steps: if current version == `expect_version`, store `value` and bump version;
+    /// otherwise return `VersionConflict`. `expect_version == 0` means create-if-absent.
     async fn cas(&self, key: &str, expect_version: u64, value: Vec<u8>) -> Result<u64>;
+    /// Delete when the stored version matches `expect_version`.
+    ///
+    /// Steps: lookup key → require version match → remove; else `NotFound` / `VersionConflict`.
     async fn delete(&self, key: &str, expect_version: u64) -> Result<()>;
+    /// List keys under `prefix` (backend-defined ordering).
+    ///
+    /// Steps: scan keys with the given prefix → return logical key strings.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
 }
 
+/// Injectable clock for lease expiry (tests may freeze time).
 pub trait Clock: Send + Sync {
+    /// Unix epoch milliseconds for lease math.
+    ///
+    /// Steps: return current time as milliseconds since UNIX epoch.
     fn now_unix_milli(&self) -> i64;
 }
 
+/// Wall-clock implementation of [`Clock`].
 pub struct SystemClock;
 impl Clock for SystemClock {
+    /// Steps: read `SystemTime::now` → duration since UNIX_EPOCH → millis as i64.
     fn now_unix_milli(&self) -> i64 {
         use std::time::{SystemTime, UNIX_EPOCH};
         SystemTime::now()
@@ -63,37 +87,65 @@ impl Clock for SystemClock {
     }
 }
 
+/// Typed metadata API over a shared [`RawStore`] + [`Clock`].
 pub struct Store {
     pub raw: Arc<dyn RawStore>,
     pub clock: Arc<dyn Clock>,
 }
 
 impl Store {
+    /// Wrap an existing raw store and clock.
+    ///
+    /// Steps: store the `Arc`s for typed Ownership / Index / Cursor / Idem helpers.
     pub fn new(raw: Arc<dyn RawStore>, clock: Arc<dyn Clock>) -> Self {
         Self { raw, clock }
     }
 
+    /// Convenience constructor for unit tests.
+    ///
+    /// Steps: allocate [`MemoryStore`] + [`SystemClock`] → [`Store::new`].
     pub fn with_memory() -> Self {
         Self::new(Arc::new(MemoryStore::new()), Arc::new(SystemClock))
     }
 }
 
+/// Key for bundle ownership.
+///
+/// Steps: format `own/{ns}/{bundle_id}`.
 pub fn ownership_key(ns: &str, bundle_id: &str) -> String {
     format!("own/{ns}/{bundle_id}")
 }
+/// Key for topic ledger index.
+///
+/// Steps: format `idx/{tenant}/{ns}/{topic}`.
 pub fn index_key(tenant: &str, ns: &str, topic: &str) -> String {
     format!("idx/{tenant}/{ns}/{topic}")
 }
+/// Key for subscription cursor.
+///
+/// Steps: format `cur/{tenant}/{ns}/{topic}/{sub}`.
 pub fn cursor_key(tenant: &str, ns: &str, topic: &str, sub: &str) -> String {
     format!("cur/{tenant}/{ns}/{topic}/{sub}")
 }
+/// Key for broker node registration.
+///
+/// Steps: format `node/broker/{broker_id}`.
 pub fn node_key(broker_id: &str) -> String {
     format!("node/broker/{broker_id}")
 }
+/// Key for producer idempotency receipts.
+///
+/// Steps: format `idem/{tenant}/{ns}/{topic}/{producer}`.
 pub fn idem_key(tenant: &str, ns: &str, topic: &str, producer: &str) -> String {
     format!("idem/{tenant}/{ns}/{topic}/{producer}")
 }
 
+/// Get JSON value + version from the raw store.
+///
+/// Steps:
+/// 1. `raw.get(key)` for bytes + version.
+/// 2. `serde_json::from_slice` into `T`.
+/// 3. Return `Record { value, version }`.
 pub async fn get_json<T: DeserializeOwned>(raw: &dyn RawStore, key: &str) -> Result<Record<T>> {
     let (b, ver) = raw.get(key).await?;
     let v: T = serde_json::from_slice(&b).map_err(|e| Error::Other(e.into()))?;
@@ -103,6 +155,11 @@ pub async fn get_json<T: DeserializeOwned>(raw: &dyn RawStore, key: &str) -> Res
     })
 }
 
+/// Serialize `v` and CAS at `expect` version.
+///
+/// Steps:
+/// 1. `serde_json::to_vec(v)`.
+/// 2. `raw.cas(key, expect, bytes)` → new version.
 pub async fn cas_json<T: Serialize>(
     raw: &dyn RawStore,
     key: &str,
@@ -114,6 +171,12 @@ pub async fn cas_json<T: Serialize>(
 }
 
 /// Open metadata backend from env (`METADATA_BACKEND`).
+///
+/// Steps:
+/// 1. Read `METADATA_BACKEND` (default `oxia`).
+/// 2. `memory` → [`MemoryStore`]; `oxia` → [`OxiaStore`] from `OXIA_ADDR`/`OXIA_PREFIX`;
+///    `openkv` → [`HttpStore`] from `OPENKV_HTTP`.
+/// 3. Wrap in [`Store`] with [`SystemClock`].
 pub async fn open_from_env() -> Result<Store> {
     let backend = std::env::var("METADATA_BACKEND")
         .unwrap_or_else(|_| "oxia".into())

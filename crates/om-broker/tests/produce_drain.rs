@@ -1,3 +1,8 @@
+//! Integration: idempotent produce, drain rejects new work, and ownership handoff.
+//!
+//! Covers ownership lease exclusivity, drain/unload, and a second broker acquiring
+//! the bundle after the owner unloads.
+
 use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::Store;
 use om_ol::MemoryOl;

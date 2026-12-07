@@ -1,3 +1,6 @@
+//! Topic naming: `tenant/namespace/topic` and the single-bundle id used today.
+
+/// Fully-qualified topic identity used for ownership, index, and wire frames.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TopicName {
     pub tenant: String,
@@ -6,6 +9,12 @@ pub struct TopicName {
 }
 
 impl TopicName {
+    /// Purpose: Parse `tenant/namespace/topic`; rejects empty segments or wrong arity.
+    ///
+    /// Steps:
+    /// 1. Split on `/` and require exactly three non-empty segments.
+    /// 2. On failure return a static error string for callers to wrap.
+    /// 3. On success build [`TopicName`] from tenant, namespace, and topic.
     pub fn parse(s: &str) -> Result<Self, String> {
         let parts: Vec<_> = s.split('/').collect();
         if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
@@ -18,10 +27,16 @@ impl TopicName {
         })
     }
 
+    /// Canonical `tenant/namespace/topic` string form.
+    ///
+    /// Steps: join tenant, namespace, and topic with `/`.
     pub fn as_str(&self) -> String {
         format!("{}/{}/{}", self.tenant, self.namespace, self.topic)
     }
 
+    /// Bundle key for ownership lease (full hash range until multi-bundle lands).
+    ///
+    /// Steps: return the static single-bundle id `00000000-ffffffff`.
     pub fn bundle_id(&self) -> &'static str {
         "00000000-ffffffff"
     }

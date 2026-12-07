@@ -1,8 +1,22 @@
+//! Minimal produce example: Connect → Producer → Send against Proxy or Broker.
+//!
+//! Env:
+//!   OM_SERVICE_URL / BROKER   bootstrap address (default `127.0.0.1:6650`)
+//!   OM_TOPIC                  topic (default `public/default/demo`)
+//!   OM_AUTH_TOKEN             optional auth token
+
 use om_wire::{read_frame, write_frame, Header};
 use serde_json::json;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
 
+/// Purpose: Minimal client demo — Connect, open a Producer, Send one payload.
+///
+/// Steps:
+/// 1. Resolve bootstrap (`OM_SERVICE_URL` / `BROKER`) and topic/auth env.
+/// 2. TCP connect; send Connect (optional auth); fail on AuthFailed.
+/// 3. Send Producer for the topic with idempotency enabled; fail on broker error.
+/// 4. Send one message (`hello-rust`) with `sequenceId=1`; print the receipt frame.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();

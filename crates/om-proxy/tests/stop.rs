@@ -1,6 +1,9 @@
+//! Integration: graceful [`Proxy::stop`] closes the listen socket.
+
 use om_proxy::{Config, Proxy};
 use std::time::Duration;
 
+/// After `stop`, new TCP connects to the former listen address must fail.
 #[tokio::test]
 async fn stop_closes_listener() {
     let p = Proxy::new(Config {

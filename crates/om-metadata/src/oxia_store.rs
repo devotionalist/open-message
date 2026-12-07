@@ -42,6 +42,12 @@ pub struct OxiaKv {
 }
 
 impl OxiaKv {
+    /// Spawn the Oxia/compio bridge thread and wait until the client is ready.
+    ///
+    /// Steps:
+    /// 1. Create request/ready sync channels.
+    /// 2. Spawn named `oxia-om` thread running `run_bridge`.
+    /// 3. Wait up to 30s for ready Ok; fail on timeout or connect error.
     pub fn connect(service_address: impl Into<String>) -> Result<Self> {
         let addr = service_address.into();
         let (tx, rx) = mpsc::sync_channel(256);
@@ -57,6 +63,9 @@ impl OxiaKv {
         Ok(Self { tx })
     }
 
+    /// Send one request to the bridge and block for the reply.
+    ///
+    /// Steps: build oneshot channel → enqueue `Req` → recv result.
     fn call<T>(&self, make: impl FnOnce(SyncSender<Result<T>>) -> Req) -> Result<T> {
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
         self.tx
@@ -67,6 +76,9 @@ impl OxiaKv {
             .map_err(|_| Error::Other(anyhow::anyhow!("oxia bridge closed")))?
     }
 
+    /// Blocking get on the bridge thread.
+    ///
+    /// Steps: enqueue `Req::Get` → map Oxia KeyNotFound / value+version.
     pub fn get_sync(&self, key: &str) -> Result<(Vec<u8>, u64)> {
         self.call(|resp| Req::Get {
             key: key.to_string(),
@@ -74,7 +86,10 @@ impl OxiaKv {
         })
     }
 
+    /// Blocking put with expected version.
+    ///
     /// `expect == 0` means create-only (`expected_record_not_exists`).
+    /// Steps: enqueue `Req::Put` → return new version_id.
     pub fn put_sync(&self, key: &str, expect: u64, value: Vec<u8>) -> Result<u64> {
         self.call(|resp| Req::Put {
             key: key.to_string(),
@@ -84,6 +99,9 @@ impl OxiaKv {
         })
     }
 
+    /// Blocking delete with expected version.
+    ///
+    /// Steps: enqueue `Req::Delete` → map Oxia errors.
     pub fn delete_sync(&self, key: &str, expect: u64) -> Result<()> {
         self.call(|resp| Req::Delete {
             key: key.to_string(),
@@ -92,6 +110,9 @@ impl OxiaKv {
         })
     }
 
+    /// Blocking inclusive key range scan.
+    ///
+    /// Steps: enqueue `Req::Range` → collect `(key, value, version)` rows.
     pub fn range_sync(&self, min: &str, max: &str) -> Result<Vec<(String, Vec<u8>, u64)>> {
         self.call(|resp| Req::Range {
             min: min.to_string(),
@@ -109,6 +130,9 @@ pub struct OxiaStore {
 }
 
 impl OxiaStore {
+    /// Connect and normalize `prefix` to end with `/`.
+    ///
+    /// Steps: normalize prefix → [`OxiaKv::connect`] → log and return store.
     pub fn connect(service_address: &str, prefix: &str) -> Result<Self> {
         let prefix = if prefix.is_empty() {
             "/om/".to_string()
@@ -122,10 +146,16 @@ impl OxiaStore {
         Ok(Self { kv, prefix })
     }
 
+    /// Shared low-level Oxia handle (also used by OL ledger meta).
+    ///
+    /// Steps: return a reference to the bridged [`OxiaKv`].
     pub fn kv(&self) -> &OxiaKv {
         &self.kv
     }
 
+    /// Prefix a logical OM key with the store prefix.
+    ///
+    /// Steps: concatenate `prefix` and `key`.
     fn full(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
     }
@@ -133,6 +163,7 @@ impl OxiaStore {
 
 #[async_trait]
 impl RawStore for OxiaStore {
+    /// Steps: prefix key → `spawn_blocking` → `get_sync`.
     async fn get(&self, key: &str) -> Result<(Vec<u8>, u64)> {
         let s = self.clone();
         let key = self.full(key);
@@ -141,6 +172,7 @@ impl RawStore for OxiaStore {
             .map_err(|e| Error::Other(e.into()))?
     }
 
+    /// Steps: prefix key → `spawn_blocking` → `put_sync` with expect version.
     async fn cas(&self, key: &str, expect_version: u64, value: Vec<u8>) -> Result<u64> {
         let s = self.clone();
         let key = self.full(key);
@@ -149,6 +181,7 @@ impl RawStore for OxiaStore {
             .map_err(|e| Error::Other(e.into()))?
     }
 
+    /// Steps: prefix key → `spawn_blocking` → `delete_sync`.
     async fn delete(&self, key: &str, expect_version: u64) -> Result<()> {
         let s = self.clone();
         let key = self.full(key);
@@ -157,6 +190,7 @@ impl RawStore for OxiaStore {
             .map_err(|e| Error::Other(e.into()))?
     }
 
+    /// Steps: range-scan `[prefix, prefix+\u{ff}]` → strip store prefix from keys.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let s = self.clone();
         let min = self.full(prefix);
@@ -174,6 +208,9 @@ impl RawStore for OxiaStore {
     }
 }
 
+/// Map Oxia client errors onto metadata [`Error`].
+///
+/// Steps: `KeyNotFound` → `NotFound`; `UnexpectedVersionId` → `VersionConflict`; else `Other`.
 fn map_err(err: OxiaError) -> Error {
     match err {
         OxiaError::KeyNotFound => Error::NotFound,
@@ -182,6 +219,12 @@ fn map_err(err: OxiaError) -> Error {
     }
 }
 
+/// Compio runtime loop: connect Oxia, signal ready, then serve `Req` forever.
+///
+/// Steps:
+/// 1. Build compio runtime; connect `OxiaClient`.
+/// 2. Signal ready Ok/Err.
+/// 3. For each request: Get/Put/Delete/Range against the client and reply.
 fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Result<(), String>>) {
     let rt = match compio::runtime::Runtime::new() {
         Ok(rt) => rt,

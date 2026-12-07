@@ -1,3 +1,5 @@
+//! In-memory [`RawStore`] for unit and in-process flow tests.
+
 use crate::{Error, RawStore, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -8,11 +10,15 @@ struct Entry {
     version: u64,
 }
 
+/// Process-local CAS KV. Not durable; not for production.
 pub struct MemoryStore {
     data: Mutex<HashMap<String, Entry>>,
 }
 
 impl MemoryStore {
+    /// Create an empty in-process map.
+    ///
+    /// Steps: allocate a mutex-guarded empty `HashMap`.
     pub fn new() -> Self {
         Self {
             data: Mutex::new(HashMap::new()),
@@ -28,12 +34,17 @@ impl Default for MemoryStore {
 
 #[async_trait]
 impl RawStore for MemoryStore {
+    /// Steps: lock map → clone entry or `NotFound`.
     async fn get(&self, key: &str) -> Result<(Vec<u8>, u64)> {
         let g = self.data.lock();
         let e = g.get(key).ok_or(Error::NotFound)?;
         Ok((e.value.clone(), e.version))
     }
 
+    /// Steps:
+    /// 1. Lock map.
+    /// 2. Missing key: only allow `expect_version == 0`, insert version 1.
+    /// 3. Present: require version match, write value, return `version + 1`.
     async fn cas(&self, key: &str, expect_version: u64, value: Vec<u8>) -> Result<u64> {
         let mut g = self.data.lock();
         match g.get(key) {
@@ -65,6 +76,7 @@ impl RawStore for MemoryStore {
         }
     }
 
+    /// Steps: lock → require key + version match → remove.
     async fn delete(&self, key: &str, expect_version: u64) -> Result<()> {
         let mut g = self.data.lock();
         let e = g.get(key).ok_or(Error::NotFound)?;
@@ -75,6 +87,7 @@ impl RawStore for MemoryStore {
         Ok(())
     }
 
+    /// Steps: lock → filter keys with `starts_with(prefix)` → collect.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let g = self.data.lock();
         Ok(g.keys()

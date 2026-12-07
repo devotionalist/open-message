@@ -1,4 +1,8 @@
-//! Broker: ownership, managed ledger, wire server, admin, drain/stop.
+//! Broker process: ownership lease, managed ledger, wire server, admin, drain/stop.
+//!
+//! Owns namespace bundles via metadata CAS leases, loads topics into
+//! [`managed::ManagedLedger`] + [`dispatcher::Dispatcher`], serves the OM wire
+//! protocol, and exposes HTTP admin for drain / unload / standby promote.
 
 mod admin;
 mod cursor_flush;
@@ -16,17 +20,24 @@ use om_ol::{OlClient, QuorumPolicy};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Runtime configuration for a single broker instance.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub broker_id: String,
+    /// Address advertised in ownership records / Lookup responses.
     pub advertise: String,
     pub listen_addr: String,
+    /// Empty disables the HTTP admin listener.
     pub admin_addr: String,
+    /// When non-empty, wire Connect and admin Bearer auth require this token.
     pub auth_token: String,
+    /// Ownership lease TTL written on acquire / renew.
     pub lease_ttl: Duration,
+    /// How often the renew loop refreshes node heartbeat and bundle leases.
     pub renew_every: Duration,
     pub roll_every: Option<Duration>,
     pub quorum: QuorumPolicy,
+    /// Persist producer idempotency receipts in metadata (in addition to memory).
     pub persist_idem: bool,
     pub min_brokers: usize,
     pub min_bookies: usize,
@@ -51,11 +62,20 @@ impl Default for Config {
     }
 }
 
+/// External dependencies injected at construction (metadata store + OL client).
 pub struct BrokerDeps {
     pub meta: Arc<Store>,
     pub ol: Arc<dyn OlClient>,
 }
 
+/// Purpose: Build [`Config`] from process environment (`BROKER_ID`, `LISTEN_ADDR`, `OL_*`, …).
+///
+/// Steps:
+/// 1. Start from [`Config::default`].
+/// 2. Override `broker_id` from `BROKER_ID` or else `HOSTNAME`.
+/// 3. Set `advertise` from `ADVERTISE_ADDR`, else `{broker_id}{ADVERTISE_SUFFIX}` (default `:6650`).
+/// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` via [`normalize_listen`].
+/// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `PERSIST_IDEM`.
 pub fn env_config() -> Config {
     let mut c = Config::default();
     if let Ok(v) = std::env::var("BROKER_ID") {
@@ -108,6 +128,11 @@ pub fn env_config() -> Config {
     c
 }
 
+/// Purpose: Expand `:port` listen forms to `0.0.0.0:port` for container/K8s binds.
+///
+/// Steps:
+/// 1. If `addr` starts with `:`, prefix `0.0.0.0`.
+/// 2. Otherwise return the address unchanged.
 fn normalize_listen(addr: &str) -> String {
     if addr.starts_with(':') {
         format!("0.0.0.0{addr}")

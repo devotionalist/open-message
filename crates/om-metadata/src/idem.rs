@@ -1,8 +1,17 @@
-use crate::{
-    cas_json, get_json, idem_key, Error, IdemValue, MsgId, Result, Store,
-};
+//! Producer idempotency receipt store (seq → MsgId under Cas).
+
+use crate::{cas_json, get_json, idem_key, Error, IdemValue, MsgId, Result, Store};
 
 impl Store {
+    /// Persist a SendReceipt for `(producer, seq)`. Idempotent if the same MsgId is rewritten.
+    ///
+    /// Steps:
+    /// 1. Build idempotency key; loop up to 16 CAS retries.
+    /// 2. Load `IdemValue` or start empty.
+    /// 3. If `seq` already maps to the same MsgId, return Ok.
+    /// 4. Insert/overwrite receipt; bump `last_seq` when larger.
+    /// 5. If the map exceeds 1024 entries, clear and keep only this receipt.
+    /// 6. CAS; retry on `VersionConflict`.
     pub async fn put_idem_receipt(
         &self,
         tenant: &str,
@@ -36,6 +45,7 @@ impl Store {
             if seq > v.last_seq {
                 v.last_seq = seq;
             }
+            // Bound memory: keep only the latest receipt when the map grows too large.
             if v.receipts.len() > 1024 {
                 let keep = v.receipts.get(&seq_key).cloned();
                 v.receipts.clear();
@@ -52,6 +62,11 @@ impl Store {
         Err(Error::VersionConflict)
     }
 
+    /// Look up a previously stored receipt for `seq`, if any.
+    ///
+    /// Steps:
+    /// 1. `get_json` the producer idempotency record.
+    /// 2. Return `Some(MsgId)` if `seq` is present, `None` if key or seq missing.
     pub async fn lookup_idem(
         &self,
         tenant: &str,
@@ -60,11 +75,7 @@ impl Store {
         producer: &str,
         seq: u64,
     ) -> Result<Option<MsgId>> {
-        match get_json::<IdemValue>(
-            self.raw.as_ref(),
-            &idem_key(tenant, ns, topic, producer),
-        )
-        .await
+        match get_json::<IdemValue>(self.raw.as_ref(), &idem_key(tenant, ns, topic, producer)).await
         {
             Ok(rec) => Ok(rec.value.receipts.get(&seq.to_string()).cloned()),
             Err(Error::NotFound) => Ok(None),

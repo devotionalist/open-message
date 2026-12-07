@@ -30,6 +30,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
+/// Ledger/entry identity used for receipt ⊆ consumed safety checks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct MsgId {
     ledger: u64,
@@ -37,9 +38,15 @@ struct MsgId {
 }
 
 impl MsgId {
+    /// Stable string key (`ledger:entry`) for set membership.
+    ///
+    /// Steps: format `ledger` and `entry` joined by `:`.
     fn key(self) -> String {
         format!("{}:{}", self.ledger, self.entry)
     }
+    /// Parse `ledgerId` / `entryId` from a SendReceipt or Message body.
+    ///
+    /// Steps: require body → read `ledgerId` as u64 → read `entryId` as i64 → build `MsgId`.
     fn from_body(body: Option<&Value>) -> Option<Self> {
         let b = body?;
         let ledger = b.get("ledgerId")?.as_u64()?;
@@ -48,6 +55,7 @@ impl MsgId {
     }
 }
 
+/// Windowed counters for `/stats` (reset on `/phase`).
 struct Window {
     produce_ok: AtomicU64,
     produce_err: AtomicU64,
@@ -58,6 +66,9 @@ struct Window {
 }
 
 impl Window {
+    /// Allocate a zeroed window in phase `"init"`.
+    ///
+    /// Steps: zero counters → stamp `started` now → set phase to `"init"`.
     fn new() -> Self {
         Self {
             produce_ok: AtomicU64::new(0),
@@ -69,6 +80,9 @@ impl Window {
         }
     }
 
+    /// Clear counters and start a named phase window.
+    ///
+    /// Steps: zero produce/consume counters → reset `started` → store phase name.
     fn reset(&self, phase: &str) {
         self.produce_ok.store(0, Ordering::Relaxed);
         self.produce_err.store(0, Ordering::Relaxed);
@@ -78,6 +92,12 @@ impl Window {
         *self.phase.lock() = phase.to_string();
     }
 
+    /// JSON snapshot for HTTP `/stats`.
+    ///
+    /// Steps:
+    /// 1. Load produce ok/err and compute ok-rate (1.0 when total is 0).
+    /// 2. Measure elapsed since window start (floor 1e-9s).
+    /// 3. Emit phase, rates, consume counters, and global receipt/unique counts.
     fn snapshot(&self, receipts: u64, consumed_unique: u64) -> Value {
         let ok = self.produce_ok.load(Ordering::Relaxed);
         let err = self.produce_err.load(Ordering::Relaxed);
@@ -103,18 +123,22 @@ impl Window {
     }
 }
 
+/// Shared drill state: produce/consume loops, stats window, and stop channels.
 struct Drill {
     bootstrap: String,
     topic: String,
     auth: String,
     produce_every: Duration,
     window: Window,
+    /// Successful SendReceipt ids (keys).
     receipts: DashSet<String>,
+    /// Distinct Message ids observed by the consumer.
     consumed: DashSet<String>,
     /// Stop new produces (set first).
     stop_produce: AtomicBool,
     /// Stop consume sessions (set after drain).
     stop_consume: AtomicBool,
+    /// Signaled by HTTP `/stop` to end the duration select early.
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -188,6 +212,11 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// True when every receipt key appears in the consumed set (and receipts non-empty).
+///
+/// Steps:
+/// 1. Fail fast if no receipts yet.
+/// 2. For each receipt key, require membership in `consumed`.
 fn safety_ok(d: &Drill) -> bool {
     if d.receipts.is_empty() {
         return false;
@@ -195,6 +224,12 @@ fn safety_ok(d: &Drill) -> bool {
     d.receipts.iter().all(|r| d.consumed.contains(r.key()))
 }
 
+/// Build the final PASS/FAIL report after produce stop + consume drain.
+///
+/// Steps:
+/// 1. Count receipt keys missing from `consumed`.
+/// 2. Pass only when receipts > 0 and missing == 0.
+/// 3. Format a one-line REPORT JSON plus PASS/FAIL banner.
 fn verify_safety(d: &Drill) -> String {
     let mut missing = 0u64;
     for r in d.receipts.iter() {
@@ -218,6 +253,12 @@ fn verify_safety(d: &Drill) -> String {
     }
 }
 
+/// Serve `/stats`, `/phase`, and `/stop` for the k8s fault-drill script.
+///
+/// Steps:
+/// 1. Normalize `:port` listen forms to `0.0.0.0:port`.
+/// 2. Build axum routes with shared `Drill` state.
+/// 3. Bind and spawn `axum::serve` on a background task.
 async fn spawn_http(drill: Arc<Drill>, addr: &str) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let listen: SocketAddr = if let Some(stripped) = addr.strip_prefix(':') {
         format!("0.0.0.0:{stripped}").parse()?
@@ -235,6 +276,9 @@ async fn spawn_http(drill: Arc<Drill>, addr: &str) -> anyhow::Result<tokio::task
     }))
 }
 
+/// HTTP `/stats`: return the current window snapshot.
+///
+/// Steps: load receipt/unique sizes → `Window::snapshot` → JSON.
 async fn stats_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
     Json(d.window.snapshot(d.receipts.len() as u64, d.consumed.len() as u64))
 }
@@ -244,12 +288,18 @@ struct PhaseQ {
     name: Option<String>,
 }
 
+/// HTTP `/phase`: mark a named fault phase and reset window counters.
+///
+/// Steps: take `name` (default `"unnamed"`) → `window.reset` → ack JSON.
 async fn phase_handler(State(d): State<Arc<Drill>>, Query(q): Query<PhaseQ>) -> Json<Value> {
     let name = q.name.unwrap_or_else(|| "unnamed".into());
     d.window.reset(&name);
     Json(json!({"ok": true, "phase": name}))
 }
 
+/// HTTP `/stop`: halt produce and wake the duration select early.
+///
+/// Steps: set `stop_produce` → fire oneshot `stop_tx` if present → ack JSON.
 async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
     d.stop_produce.store(true, Ordering::SeqCst);
     if let Some(tx) = d.stop_tx.lock().take() {
@@ -258,6 +308,12 @@ async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
+/// Sustained produce until `stop_produce`; record receipts and window counters.
+///
+/// Steps:
+/// 1. Loop while produce is allowed: call `produce_one` with the next sequence.
+/// 2. On receipt: insert key, bump produce_ok, advance seq; on transient/hard fail bump err.
+/// 3. Sleep `produce_every` between attempts (plus extra backoff on hard errors).
 async fn produce_loop(d: Arc<Drill>) {
     let mut seq = 1u64;
     while !d.stop_produce.load(Ordering::Relaxed) {
@@ -280,6 +336,12 @@ async fn produce_loop(d: Arc<Drill>) {
     }
 }
 
+/// One Lookup → Producer → Send; `Ok(None)` means retryable/transient failure.
+///
+/// Steps:
+/// 1. Lookup Owner, Connect, open Producer (return `None` on retryable errors).
+/// 2. Send payload `fault-{seq}` and read the response frame.
+/// 3. Map `SendReceipt` → `MsgId`; treat `SendError` / retryable as `None`.
 async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
     let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
     let stream = TcpStream::connect(&owner)
@@ -347,6 +409,9 @@ async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
     }
 }
 
+/// Reconnecting consume loop until `stop_consume`.
+///
+/// Steps: while consume allowed → run `consume_session` → on error bump consume_err, sleep, retry.
 async fn consume_loop(d: Arc<Drill>) {
     while !d.stop_consume.load(Ordering::Relaxed) {
         if let Err(e) = consume_session(&d).await {
@@ -357,6 +422,12 @@ async fn consume_loop(d: Arc<Drill>) {
     }
 }
 
+/// Single Exclusive subscribe session with periodic Flow and cumulative Ack.
+///
+/// Steps:
+/// 1. Lookup Owner, Connect, Subscribe Exclusive, grant initial Flow permits.
+/// 2. Spawn a Flow refresher every 250ms.
+/// 3. Read Messages (2s timeout): record id, bump consume_ok, Ack cumulative; exit on stop/retryable.
 async fn consume_session(d: &Drill) -> anyhow::Result<()> {
     let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
     let stream = TcpStream::connect(&owner)
@@ -490,6 +561,9 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wire `Connect` handshake; fail on `AuthFailed`.
+///
+/// Steps: write Connect with auth/clientVersion → read Connected → reject `AuthFailed`.
 async fn connect<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -519,6 +593,12 @@ async fn connect<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+/// Resolve topic Owner `brokerUrl` via bootstrap Lookup.
+///
+/// Steps:
+/// 1. Connect to bootstrap and complete wire `Connect`.
+/// 2. Send `Lookup` for `topic` and reject non-OK broker errors.
+/// 3. Extract non-empty `brokerUrl` from the response body.
 async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<String> {
     let stream = TcpStream::connect(addr)
         .await
@@ -558,6 +638,9 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     Ok(url)
 }
 
+/// Parse `80ms` / `120s` / `10m` / `1h` (or bare seconds) into a [`Duration`].
+///
+/// Steps: trim → match unit suffix (`ms`/`s`/`m`/`h`) → else treat as whole seconds.
 fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     let s = s.trim();
     if let Some(ms) = s.strip_suffix("ms") {

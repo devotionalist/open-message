@@ -1,8 +1,17 @@
+//! Managed ledger: topic-scoped open-ledger writer with index CAS and fence/roll.
+//!
+//! On load, recovers (or orphans + resets) the open ledger from metadata, then
+//! creates a new open fragment. Appends roll on fence/seal/unavailable; unload
+//! closes the open ledger and clears the index open pointer.
+
 use om_metadata::Store;
 use om_ol::{OlClient, QuorumPolicy};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+/// Per-topic OL writer bound to a metadata ledger index.
+///
+/// Invariant: `ready && !fenced` iff there is a usable `open_id` for append.
 pub struct ManagedLedger {
     pub tenant: String,
     pub namespace: String,
@@ -16,10 +25,17 @@ pub struct ManagedLedger {
 struct Inner {
     ready: bool,
     open_id: Option<u64>,
+    /// Set during unload / local fence so produce fails fast before OL close completes.
     fenced: bool,
 }
 
 impl ManagedLedger {
+    /// Purpose: Create an unloaded managed ledger bound to metadata + OL for one topic.
+    ///
+    /// Steps:
+    /// 1. Copy tenant/namespace/topic identity strings.
+    /// 2. Initialize inner state as not-ready with no open ledger and not fenced.
+    /// 3. Callers must invoke [`Self::load`] before append.
     pub fn new(
         tenant: &str,
         ns: &str,
@@ -43,17 +59,34 @@ impl ManagedLedger {
         }
     }
 
+    /// True when appends are allowed (loaded and not locally fenced).
+    ///
+    /// Steps: lock inner → `ready && !fenced`.
     pub fn ready(&self) -> bool {
         let g = self.inner.lock();
         g.ready && !g.fenced
     }
 
+    /// Purpose: Mark not-ready without closing OL (first step of unload / drain).
+    ///
+    /// Steps:
+    /// 1. Set `fenced = true` and `ready = false` under the inner lock.
+    /// 2. Subsequent [`Self::append`] calls fail with `"topic not ready"` until a new load/open.
+    ///
+    /// Invariant: local fence precedes wait-inflight and OL close so dual-writer windows shrink.
     pub fn fence_local(&self) {
         let mut g = self.inner.lock();
         g.fenced = true;
         g.ready = false;
     }
 
+    /// Purpose: Fence/recover prior open ledger (or reset index on failure), then open a new one.
+    ///
+    /// Steps:
+    /// 1. Read the topic ledger index from metadata.
+    /// 2. If an `open_ledger_id` exists, `fence_and_recover` it; on failure mark orphan and [`Self::reset_index_and_open`].
+    /// 3. On successful recover (or no open id / NotFound index), call [`Self::open_new`].
+    /// 4. Propagate other metadata errors.
     pub async fn load(&self) -> anyhow::Result<()> {
         match self
             .meta
@@ -81,6 +114,12 @@ impl ManagedLedger {
         }
     }
 
+    /// Purpose: Create an OL ledger and CAS-append it as the topic's open ledger.
+    ///
+    /// Steps:
+    /// 1. OL `create` with the configured quorum policy.
+    /// 2. Metadata `append_open_ledger` to link the new id into the index.
+    /// 3. Store `open_id`, set `ready=true`, clear `fenced`.
     async fn open_new(&self) -> anyhow::Result<()> {
         let id = self.ol.create(self.policy).await?;
         self.meta
@@ -93,6 +132,14 @@ impl ManagedLedger {
         Ok(())
     }
 
+    /// Purpose: Replace a broken index with a fresh ledger (orphan path after fence failure).
+    ///
+    /// Steps:
+    /// 1. Create a new OL ledger.
+    /// 2. CAS the entire index to a single-id chain with that ledger open (`expect` version).
+    /// 3. Mark inner ready with the new `open_id`.
+    ///
+    /// Failure: CAS reject means a concurrent writer updated the index; caller sees the error.
     async fn reset_index_and_open(&self, expect: u64) -> anyhow::Result<()> {
         let id = self.ol.create(self.policy).await?;
         let v = om_metadata::LedgerIndexValue {
@@ -111,6 +158,13 @@ impl ManagedLedger {
         Ok(())
     }
 
+    /// Purpose: Append payload to the open ledger; on fence/seal/unavailable, roll and retry once.
+    ///
+    /// Steps:
+    /// 1. Under lock, require ready+unfenced and a known `open_id`.
+    /// 2. OL append; on success return `(open_id, entry_id)`.
+    /// 3. On Fenced/Sealed/Unavailable: advance ensemble, [`Self::roll`], append once more on the successor.
+    /// 4. Other OL errors propagate without retry.
     pub async fn append(&self, payload: &[u8]) -> anyhow::Result<(u64, u64)> {
         let open_id = {
             let g = self.inner.lock();
@@ -132,6 +186,12 @@ impl ManagedLedger {
         }
     }
 
+    /// Purpose: Close (or fence-recover) the current open ledger and open a successor.
+    ///
+    /// Steps:
+    /// 1. Read the current `open_id` (error if none).
+    /// 2. Attempt OL close; on failure fall back to `fence_and_recover`.
+    /// 3. [`Self::open_new`] to install a fresh open ledger in the index.
     pub async fn roll(&self) -> anyhow::Result<()> {
         let old = {
             let g = self.inner.lock();
@@ -145,6 +205,12 @@ impl ManagedLedger {
         self.open_new().await
     }
 
+    /// Purpose: Fence locally, close/recover the open ledger, and clear the index open pointer.
+    ///
+    /// Steps:
+    /// 1. Under lock: set fenced/not-ready and take `open_id`.
+    /// 2. If an open id existed: OL close (or fence-recover on close failure).
+    /// 3. Best-effort metadata `clear_open_ledger` so a future owner does not inherit a stale open pointer.
     pub async fn close_for_unload(&self) -> anyhow::Result<()> {
         let old = {
             let mut g = self.inner.lock();
@@ -166,14 +232,25 @@ impl ManagedLedger {
         Ok(())
     }
 
+    /// Read one entry from OL by ledger/entry id.
+    ///
+    /// Steps: delegate to [`OlClient::read`] and map errors.
     pub async fn read_entry(&self, ledger_id: u64, entry_id: u64) -> anyhow::Result<Vec<u8>> {
         Ok(self.ol.read(ledger_id, entry_id).await?)
     }
 
+    /// Last committed entry id for a ledger (`-1` if empty), via OL.
+    ///
+    /// Steps: delegate to [`OlClient::last_entry_id`].
     pub async fn last_entry_id(&self, ledger_id: u64) -> anyhow::Result<i64> {
         Ok(self.ol.last_entry_id(ledger_id).await?)
     }
 
+    /// Purpose: Return the ledger id chain from the topic index (empty if no index yet).
+    ///
+    /// Steps:
+    /// 1. Metadata `get_index` for this topic.
+    /// 2. On Ok, return `ledger_ids`; on NotFound return `[]`; other errors propagate.
     pub async fn ledger_ids(&self) -> anyhow::Result<Vec<u64>> {
         match self
             .meta

@@ -1,9 +1,12 @@
+//! Ops flow O1: rolling drain rejects new produces after ownership is drained.
+
 use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::Store;
 use om_ol::MemoryOl;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Produce succeeds, then `drain` causes subsequent produce to fail.
 #[tokio::test]
 async fn o1_rolling_drain() {
     let meta = Arc::new(Store::with_memory());

@@ -1,8 +1,16 @@
-use crate::{
-    cas_json, get_json, ownership_key, Error, OwnershipRecord, Result, Store,
-};
+//! Bundle ownership acquire / renew / unload / standby promote (CAS on OwnershipRecord).
+
+use crate::{cas_json, get_json, ownership_key, Error, OwnershipRecord, Result, Store};
 
 impl Store {
+    /// Try to become owner of `(ns, bundle_id)`.
+    ///
+    /// Steps:
+    /// 1. Read current ownership (or treat missing as empty).
+    /// 2. If another broker holds a non-expired lease, return `CasRejected`.
+    /// 3. Build next record: bump epoch (or keep epoch on same-broker re-acquire),
+    ///    set `lease_expire_at = now + lease_ttl_ms`.
+    /// 4. CAS the record; return `(OwnershipRecord, new_version)`.
     pub async fn try_acquire(
         &self,
         ns: &str,
@@ -42,6 +50,12 @@ impl Store {
         Ok((next, ver))
     }
 
+    /// Extend the lease for the current `(broker_id, epoch)` owner.
+    ///
+    /// Steps:
+    /// 1. Load ownership; reject if `broker_id`/`epoch` mismatch (`CasRejected`).
+    /// 2. Set `lease_expire_at` and `last_renew_at` from the clock.
+    /// 3. CAS and return the updated record.
     pub async fn renew(
         &self,
         ns: &str,
@@ -63,6 +77,11 @@ impl Store {
         Ok(next)
     }
 
+    /// Clear ownership if still held at `(broker_id, epoch)` (drain/unload path).
+    ///
+    /// Steps:
+    /// 1. Load ownership; reject on id/epoch mismatch.
+    /// 2. CAS an empty `OwnershipRecord` at the current version.
     pub async fn unload(
         &self,
         ns: &str,
@@ -80,6 +99,12 @@ impl Store {
         Ok(())
     }
 
+    /// Attach a warm standby to the current owner record.
+    ///
+    /// Steps:
+    /// 1. Load ownership; reject if there is no live owner.
+    /// 2. Set `standby` (ready=true, sync_epoch=owner epoch, assigned_at=now).
+    /// 3. CAS the updated record.
     pub async fn assign_standby(
         &self,
         ns: &str,
@@ -105,6 +130,12 @@ impl Store {
         Ok(())
     }
 
+    /// Promote a ready standby to owner (new epoch, fresh lease).
+    ///
+    /// Steps:
+    /// 1. Load ownership; require a ready `standby` matching `standby_id`.
+    /// 2. Build a new owner record from standby addr, `epoch + 1`, fresh lease.
+    /// 3. CAS (clears previous standby) and return the new ownership.
     pub async fn promote_standby(
         &self,
         ns: &str,
@@ -133,8 +164,13 @@ impl Store {
         Ok(next)
     }
 
+    /// Read current ownership without mutating it.
+    ///
+    /// Steps: get ownership key → deserialize `OwnershipRecord` → return value
+    /// (errors with `NotFound` if absent).
     pub async fn lookup(&self, ns: &str, bundle_id: &str) -> Result<OwnershipRecord> {
-        let rec = get_json::<OwnershipRecord>(self.raw.as_ref(), &ownership_key(ns, bundle_id)).await?;
+        let rec =
+            get_json::<OwnershipRecord>(self.raw.as_ref(), &ownership_key(ns, bundle_id)).await?;
         Ok(rec.value)
     }
 }

@@ -1,8 +1,33 @@
+//! Broker binary: wire server + admin, configured from the environment.
+//!
+//! Env (via `om_broker::env_config` and metadata/OL open helpers):
+//!   BROKER_ID / HOSTNAME     broker identity (default `broker-0`)
+//!   ADVERTISE_ADDR           advertised client address
+//!   ADVERTISE_SUFFIX         suffix when deriving advertise from id (default `:6650`)
+//!   LISTEN_ADDR              wire listen (`:6650` → `0.0.0.0:6650`)
+//!   ADMIN_ADDR               admin HTTP listen
+//!   AUTH_TOKEN               optional shared auth token
+//!   OL_E / OL_QW / OL_QA     open-ledger quorum
+//!   MIN_BOOKIES / MIN_BROKERS readiness floors
+//!   PERSIST_IDEM             persist idempotency keys (`1`/`true`)
+//!   RUST_LOG                 tracing filter
+//!
+//! Also: metadata and open-ledger backends are opened from their own env
+//! (`om_metadata::open_from_env`, `om_ol::open_from_env`).
+
 use om_broker::{env_config, Broker, BrokerDeps};
 use om_metadata::open_from_env;
 use om_ol::open_from_env as open_ol_from_env;
 use std::sync::Arc;
 
+/// Purpose: Run one broker process until SIGINT/SIGTERM.
+///
+/// Steps:
+/// 1. Init JSON tracing from `RUST_LOG`.
+/// 2. Build [`Config`] via [`env_config`].
+/// 3. Open metadata + OL clients from env.
+/// 4. Construct [`Broker`], [`Broker::start`] (wire + renew + admin).
+/// 5. Await shutdown signal, then [`Broker::stop`].
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -27,6 +52,12 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Block until Ctrl-C (or SIGTERM on Unix).
+///
+/// Steps:
+/// 1. Arm async waiters for Ctrl-C and (on Unix) SIGTERM.
+/// 2. `select!` until either signal fires.
+/// 3. Return so the caller can stop the broker.
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.ok();

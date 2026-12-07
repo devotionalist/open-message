@@ -1,3 +1,9 @@
+//! Wire server and broker lifecycle: ownership lease, produce/consume, drain/stop.
+//!
+//! Serves OM framing on the data port, renews bundle leases, and coordinates
+//! managed-ledger load with dispatcher modes. Drain stops accept, waits for
+//! inflight produce, flushes cursors, then unloads owned bundles.
+
 use crate::admin::serve_admin;
 use crate::cursor_flush::CursorFlusher;
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
@@ -19,12 +25,15 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+/// Locally held ownership lease for one namespace bundle.
 struct OwnedBundle {
     namespace: String,
     bundle_id: String,
+    /// Ownership epoch required for renew / unload CAS.
     epoch: u64,
 }
 
+/// Loaded topic: managed ledger + dispatcher bound to an ownership epoch.
 struct TopicRuntime {
     name: TopicName,
     ml: Arc<ManagedLedger>,
@@ -33,21 +42,26 @@ struct TopicRuntime {
     epoch: u64,
 }
 
+/// In-memory idempotency receipt for `(producer_name, sequence_id)`.
 struct Dedup {
     seq: u64,
     ledger_id: u64,
     entry_id: u64,
 }
 
+/// Broker process handle: lease renew, wire serve, produce path, drain/stop.
 pub struct Broker {
     cfg: Config,
     meta: Arc<Store>,
     ol: Arc<dyn OlClient>,
+    /// Serving | Draining | Stopped.
     status: Mutex<String>,
     owned: Mutex<HashMap<String, OwnedBundle>>,
     topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,
     seq_dedup: Mutex<HashMap<String, Dedup>>,
+    /// Cleared on drain so new TCP accepts are dropped.
     accepting: AtomicBool,
+    /// In-flight produce calls; drain waits until zero.
     inflight: AtomicI64,
     produce_ok: AtomicU64,
     produce_err: AtomicU64,
@@ -61,6 +75,13 @@ pub struct Broker {
 }
 
 impl Broker {
+    /// Purpose: Construct a broker handle with empty ownership/topic maps and a live cursor flusher.
+    ///
+    /// Steps:
+    /// 1. Create a [`CursorFlusher`] bound to the injected metadata store.
+    /// 2. Initialize status to `"Serving"`, `accepting=true`, and zero counters.
+    /// 3. Install default quota limiter and load manager (density cap 100).
+    /// 4. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
         let flush = CursorFlusher::new(Arc::clone(&deps.meta));
         Arc::new(Self {
@@ -85,10 +106,24 @@ impl Broker {
         })
     }
 
+    /// Runtime configuration for this broker instance.
+    ///
+    /// Steps: return the borrowed [`Config`] installed at construction.
     pub fn cfg(&self) -> &Config {
         &self.cfg
     }
 
+    /// Purpose: Bring the broker online—register the node, accept wire clients, renew leases, and optionally start admin HTTP.
+    ///
+    /// Steps:
+    /// 1. Write a Serving heartbeat into metadata (`put_node`).
+    /// 2. Bind the data TCP listener on `cfg.listen_addr`.
+    /// 3. Store a oneshot stop sender so [`Self::stop`] can tear down the accept loop.
+    /// 4. Spawn the accept loop: while not stopped, accept connections; drop new sockets when `accepting` is false (drain); otherwise spawn [`Self::serve_conn`].
+    /// 5. Spawn [`Self::renew_loop`] for node heartbeat + owned-bundle lease renewals.
+    /// 6. If `admin_addr` is non-empty, spawn the HTTP admin server.
+    ///
+    /// Failure: bind / `put_node` errors abort start; accept errors log and end the accept task.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         self.meta
             .put_node(
@@ -153,6 +188,16 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Keep the broker node heartbeat fresh and renew every owned-bundle lease until Stopped.
+    ///
+    /// Steps:
+    /// 1. Tick on `cfg.renew_every`.
+    /// 2. Exit when status is `"Stopped"`; continue renewing while Serving or Draining so unload can finish safely.
+    /// 3. Heartbeat `put_node` with the current status string.
+    /// 4. Snapshot owned `(namespace, bundle_id, epoch)` tuples.
+    /// 5. For each, CAS-renew the lease; on failure, unload that bundle (fence topics, release ownership).
+    ///
+    /// Invariant: renew uses the epoch captured at acquire/promote; a failed renew implies another owner or expired lease.
     async fn renew_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.cfg.renew_every);
         loop {
@@ -202,6 +247,15 @@ impl Broker {
         }
     }
 
+    /// Purpose: User-transparent stop path—reject new work, finish inflight produce, flush cursors, unload owned bundles.
+    ///
+    /// Steps:
+    /// 1. Idempotent: return Ok if already Draining or Stopped.
+    /// 2. Flip status to `"Draining"` and clear `accepting` so new TCP accepts are dropped.
+    /// 3. Publish Draining heartbeat via `put_node`.
+    /// 4. [`Self::wait_inflight`] until produce counters hit zero (or timeout).
+    /// 5. Force [`CursorFlusher::flush_now`] so cumulative acks are persisted before unload.
+    /// 6. Snapshot owned bundles and [`Self::unload_bundle`] each (errors logged, drain still returns Ok).
     pub async fn drain(&self) -> anyhow::Result<()> {
         {
             let mut st = self.status.lock();
@@ -239,6 +293,13 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Fully stop the broker after drain—halt cursor flush, close accept, mark node Stopped.
+    ///
+    /// Steps:
+    /// 1. Run [`Self::drain`] (best-effort; errors ignored so stop always proceeds).
+    /// 2. Stop the cursor flusher background loop.
+    /// 3. Signal the accept loop via the oneshot stop sender (if still present).
+    /// 4. Set local status to `"Stopped"` and publish Stopped via `put_node`.
     pub async fn stop(&self) -> anyhow::Result<()> {
         let _ = self.drain().await;
         self.flush.stop();
@@ -261,6 +322,13 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Busy-wait until inflight produce reaches zero so drain/unload can fence safely.
+    ///
+    /// Steps:
+    /// 1. Poll `inflight` up to 2000 times (~10s at 5ms sleep).
+    /// 2. Return early when the counter is zero; otherwise continue until the poll budget is exhausted.
+    ///
+    /// Edge: after timeout, unload still proceeds; lingering produces may fail with fenced/not-ready.
     async fn wait_inflight(&self) {
         for _ in 0..2000 {
             if self.inflight.load(Ordering::Relaxed) == 0 {
@@ -270,6 +338,14 @@ impl Broker {
         }
     }
 
+    /// Purpose: Ensure this broker holds the ownership lease for the topic's bundle and return the epoch.
+    ///
+    /// Steps:
+    /// 1. Reject with `"draining"` unless status is Serving (produce/load must not start during drain).
+    /// 2. If `owned` already has `{namespace}/{bundle_id}`, return its epoch.
+    /// 3. Otherwise `try_acquire` the lease in metadata with this broker id/advertise and configured TTL.
+    /// 4. On success, insert into `owned` and return the new epoch.
+    /// 5. On `CasRejected`, bump `not_owner` and bail `"not owner"`; other metadata errors propagate.
     pub async fn ensure_owner(&self, tn: &TopicName) -> anyhow::Result<u64> {
         if self.status.lock().as_str() != "Serving" {
             anyhow::bail!("draining");
@@ -308,6 +384,16 @@ impl Broker {
         }
     }
 
+    /// Purpose: Return a ready topic runtime, loading managed ledger + Exclusive dispatcher on first use.
+    ///
+    /// Steps:
+    /// 1. [`Self::ensure_owner`] to obtain/confirm the bundle lease epoch.
+    /// 2. If `topics` already has a ready runtime for this key, return it.
+    /// 3. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor).
+    /// 4. Spawn an Exclusive [`Dispatcher`] bound to the ledger and metadata.
+    /// 5. Insert into `topics`, observe topic density in the load manager, return the runtime.
+    ///
+    /// Failure: ownership or ledger load errors propagate to callers (produce / Subscribe / etc.).
     async fn get_or_load_topic(&self, tn: &TopicName) -> anyhow::Result<Arc<TopicRuntime>> {
         let epoch = self.ensure_owner(tn).await?;
         let key = tn.as_str();
@@ -339,6 +425,16 @@ impl Broker {
         Ok(rt)
     }
 
+    /// Purpose: Tear down all topics in a bundle and release the ownership lease (drain / renew-fail / admin unload).
+    ///
+    /// Steps:
+    /// 1. Remove the bundle from `owned` and collect matching topic runtimes from `topics`.
+    /// 2. [`ManagedLedger::fence_local`] each topic so new appends fail fast.
+    /// 3. Wait for inflight produce to settle.
+    /// 4. Stop each dispatcher and [`ManagedLedger::close_for_unload`] (close OL, clear open pointer).
+    /// 5. If this broker held the lease, metadata `unload` with the recorded epoch.
+    ///
+    /// Invariant: fence-before-wait-before-close avoids dual-writer races during ownership handoff.
     pub async fn unload_bundle(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
         let bk = format!("{ns}/{bundle_id}");
         let (owned, to_close) = {
@@ -374,6 +470,11 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Register this broker as standby for a bundle (metadata-only; no local topic load).
+    ///
+    /// Steps:
+    /// 1. Call metadata `assign_standby` with broker id and advertise address.
+    /// 2. Propagate conflict / store errors to the admin caller.
     pub async fn assign_standby(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
         self.meta
             .assign_standby(ns, bundle_id, &self.cfg.broker_id, &self.cfg.advertise)
@@ -381,6 +482,13 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Promote this standby to owner and record the new lease epoch locally.
+    ///
+    /// Steps:
+    /// 1. Metadata `promote_standby` CAS (must already be standby; TTL refreshed).
+    /// 2. Insert/replace `{ns}/{bundle_id}` in `owned` with the returned epoch.
+    ///
+    /// Edge: topics are not auto-loaded; the next produce/subscribe path calls [`Self::get_or_load_topic`].
     pub async fn promote_standby(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
         let rec = self
             .meta
@@ -402,6 +510,12 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Ensure ownership and load for every partition of a base topic (`base-partition-{0..n-1}`).
+    ///
+    /// Steps:
+    /// 1. Parse the base topic name.
+    /// 2. For `i` in `0..n`, build `{topic}-partition-{i}` and [`Self::get_or_load_topic`].
+    /// 3. Stop on the first load/ownership failure.
     pub async fn ensure_partitioned_topic(&self, base: &str, n: i32) -> anyhow::Result<()> {
         let tn = TopicName::parse(base).map_err(|e| anyhow::anyhow!(e))?;
         for i in 0..n {
@@ -415,6 +529,12 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Mark candidate ledger ids as OL orphans when they are absent from the topic index.
+    ///
+    /// Steps:
+    /// 1. Parse the topic and load its ledger index (treat NotFound as empty linked set).
+    /// 2. For each candidate id not in `ledger_ids`, call OL `mark_orphan`.
+    /// 3. Bump `orphan_marked` and return `(count, orphan_ids)`.
     pub async fn reconcile_orphans(
         &self,
         topic: &str,
@@ -443,6 +563,11 @@ impl Broker {
         Ok((orphans.len() as i32, orphans))
     }
 
+    /// Purpose: Decide whether scaling in to `brokers_after` still satisfies the namespace min-broker policy.
+    ///
+    /// Steps:
+    /// 1. Load namespace policy; fill `min_brokers` from broker config when unset (0).
+    /// 2. Delegate to [`allow_scale_in`].
     pub fn can_scale_in(&self, ns: &str, brokers_after: i32) -> bool {
         let mut p = self.quota.policy(ns);
         if p.min_brokers == 0 {
@@ -451,10 +576,18 @@ impl Broker {
         allow_scale_in(&p, brokers_after)
     }
 
+    /// Install or replace the in-memory namespace quota/backlog policy.
+    ///
+    /// Steps: forward to [`Limiter::set_policy`].
     pub fn set_policy(&self, ns: &str, p: Policy) {
         self.quota.set_policy(ns, p);
     }
 
+    /// Purpose: Return namespace policy with broker-level `min_brokers` filled when the stored value is unset.
+    ///
+    /// Steps:
+    /// 1. Read policy from the quota limiter (default if missing).
+    /// 2. If `min_brokers == 0`, substitute `cfg.min_brokers`.
     pub fn policy(&self, ns: &str) -> Policy {
         let mut p = self.quota.policy(ns);
         if p.min_brokers == 0 {
@@ -463,10 +596,20 @@ impl Broker {
         p
     }
 
+    /// Snapshot of load-manager density alerts.
+    ///
+    /// Steps: delegate to [`LoadManager::alerts`].
     pub fn load_alerts(&self) -> Vec<crate::loadmgr::Alert> {
         self.load.alerts()
     }
 
+    /// Purpose: Resolve the broker advertise address that currently owns a topic's bundle.
+    ///
+    /// Steps:
+    /// 1. Parse the topic name and metadata-lookup the bundle lease.
+    /// 2. If a non-empty owner exists and the lease has not expired, return `broker_addr` (or local advertise if addr empty).
+    /// 3. Otherwise attempt [`Self::ensure_owner`]; on success return this broker's advertise address.
+    /// 4. If acquire fails, bail `"unavailable"`.
     pub async fn lookup(&self, topic: &str) -> anyhow::Result<String> {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         match self.meta.lookup(&tn.namespace, tn.bundle_id()).await {
@@ -490,6 +633,19 @@ impl Broker {
         }
     }
 
+    /// Purpose: Append a message on the topic owner path with optional producer idempotency.
+    ///
+    /// Steps:
+    /// 1. Parse the topic; bump `inflight` (decremented by [`InflightGuard`] on all exits).
+    /// 2. Reject when status is not Serving (`"draining"`).
+    /// 3. If idempotent: check durable metadata receipt (when `persist_idem`) then in-memory `seq_dedup`; on hit return prior `(ledger, entry)`.
+    /// 4. Enforce backlog + publish-rate quota; reject with `"quota"` when exceeded.
+    /// 5. [`Self::get_or_load_topic`] and require managed ledger `ready`.
+    /// 6. Append via managed ledger; on success update backlog accounting.
+    /// 7. Record idempotency receipt in memory (evict map if >4096) and optionally persist to metadata.
+    /// 8. Poke the dispatcher, bump `produce_ok`, return `(ledger_id, entry_id)`.
+    ///
+    /// Failure: ownership, not-ready, OL, and quota errors bump `produce_err` before returning.
     pub async fn produce(
         &self,
         topic: &str,
@@ -584,6 +740,11 @@ impl Broker {
         Ok((lid, eid))
     }
 
+    /// Purpose: Build compact JSON counters for admin `/stats` and `/metrics`.
+    ///
+    /// Steps:
+    /// 1. Snapshot owned-bundle count and status string under their locks.
+    /// 2. Emit brokerId, status, owned, produceOk/Err, notOwner, topics, idempotentHit, orphanMarked.
     pub fn stats_json(&self) -> String {
         let owned = self.owned.lock().len();
         let status = self.status.lock().clone();
@@ -601,6 +762,21 @@ impl Broker {
         .to_string()
     }
 
+    /// Purpose: Per-connection OM wire loop—dispatch Connect / Lookup / Producer / Send / Subscribe / Flow / Ack frames.
+    ///
+    /// Steps:
+    /// 1. Split the TCP stream; allocate per-connection producer/consumer maps and a Send pipeline semaphore (`OM_SEND_PIPELINE`, default 64).
+    /// 2. Read frames forever; for each type:
+    ///    - **Connect**: optional Bearer auth vs `auth_token`; reply Connected or AuthFailed.
+    ///    - **Ping**: reply Pong.
+    ///    - **Lookup**: [`Self::lookup`] → LookupResponse (`brokerUrl` or Unavailable).
+    ///    - **Producer**: parse topic, [`Self::get_or_load_topic`], assign `producerId`, remember idempotency flag; reply ProducerSuccess / NotOwner / Unavailable.
+    ///    - **Send**: look up producer state, acquire send permit, spawn [`Self::produce`]; write SendReceipt or SendError (NotOwner / Unavailable / QuotaExceeded).
+    ///    - **Subscribe**: load topic, build [`ConsumerState`] (mode/priority/keyRanges), attach to dispatcher; spawn Message writer task; reply SubscribeSuccess or ConsumerBusy / NotOwner.
+    ///    - **Flow**: add permits on the topic dispatcher for `consumerId`.
+    ///    - **Ack**: enqueue cumulative cursor via flusher + dispatcher ack; individual acks clear pending; reply AckResponse.
+    ///    - **other**: UnsupportedVersion error echo.
+    /// 3. Connection ends when `read_frame` fails (peer close / IO error).
     async fn serve_conn(self: Arc<Self>, stream: TcpStream) -> anyhow::Result<()> {
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
@@ -997,14 +1173,16 @@ impl Broker {
     }
 }
 
+/// Decrements `inflight` when a produce future completes (success or error).
 struct InflightGuard<'a>(&'a AtomicI64);
 impl Drop for InflightGuard<'_> {
+    /// Steps: subtract one from the shared inflight counter (Relaxed).
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-// silence unused import
+// Keep Frame / write-half flush symbols referenced for compile-time wire coupling.
 #[allow(dead_code)]
 fn _frame(_f: Frame) {}
 #[allow(dead_code)]

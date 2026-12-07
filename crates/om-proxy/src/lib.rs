@@ -1,5 +1,10 @@
 //! Proxy: client ingress, Lookup cache/singleflight, forward to topic Owner (design/14).
-//! Data frames are forwarded as raw wire bytes (no re-encode).
+//!
+//! Clients connect here instead of talking to brokers directly. The proxy:
+//! - bootstraps against configured brokers and caches `Lookup` → Owner URLs
+//! - opens per-session Owner connections after `Producer` / `Subscribe`
+//! - forwards data frames as raw wire bytes (no re-encode)
+//! - invalidates cache entries on `NotOwner` so clients recover after ownership moves
 
 use om_wire::{read_raw_frame, write_frame, write_raw, Header, RawFrame};
 use parking_lot::Mutex as SyncMutex;
@@ -13,11 +18,16 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex, Notify};
 
+/// Runtime configuration for a [`Proxy`] instance.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// TCP listen address for client ingress (e.g. `0.0.0.0:6650`).
     pub listen_addr: String,
+    /// Bootstrap broker addresses used for Connect / Lookup.
     pub brokers: Vec<String>,
+    /// Max wait for in-flight client sessions during [`Proxy::stop`].
     pub shutdown_grace: Duration,
+    /// TTL for cached topic → Owner URL entries.
     pub lookup_ttl: Duration,
 }
 
@@ -32,13 +42,18 @@ impl Default for Config {
     }
 }
 
+/// TTL cache of topic → Owner broker URL with singleflight for concurrent lookups.
 struct LookupCache {
     ttl: Duration,
     entries: SyncMutex<HashMap<String, (String, Instant)>>,
+    /// Topics with an in-progress Lookup; waiters share the same [`Notify`].
     inflight: SyncMutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl LookupCache {
+    /// Create an empty cache with the given entry TTL.
+    ///
+    /// Steps: store `ttl` → initialize empty `entries` and `inflight` maps.
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
@@ -47,6 +62,12 @@ impl LookupCache {
         }
     }
 
+    /// Return a cached Owner URL if present and not expired.
+    ///
+    /// Steps:
+    /// 1. Lock `entries` and look up `topic`.
+    /// 2. If the stamp is within TTL, clone and return the URL.
+    /// 3. If expired, remove the entry and return `None`; missing → `None`.
     fn get(&self, topic: &str) -> Option<String> {
         let mut g = self.entries.lock();
         match g.get(topic) {
@@ -59,17 +80,28 @@ impl LookupCache {
         }
     }
 
+    /// Insert or refresh the Owner URL for `topic`.
+    ///
+    /// Steps: lock `entries` → insert `(url, now)` under `topic`.
     fn put(&self, topic: &str, url: &str) {
         self.entries
             .lock()
             .insert(topic.to_string(), (url.to_string(), Instant::now()));
     }
 
+    /// Drop all cache entries that point at `url` (e.g. after `NotOwner`).
+    ///
+    /// Steps: lock `entries` → `retain` only rows whose stored URL differs from `url`.
     fn invalidate_url(&self, url: &str) {
         self.entries.lock().retain(|_, (u, _)| u != url);
     }
 
-    /// Returns `Ok(notify)` when this caller leads the lookup, `Err(notify)` when joining.
+    /// Begin singleflight for `topic`: lead (`Ok`) or join waiters (`Err`).
+    ///
+    /// Steps:
+    /// 1. Lock `inflight` and check for an existing [`Notify`].
+    /// 2. If present, return `Err(clone)` so the caller waits.
+    /// 3. Otherwise insert a new `Notify` and return `Ok` (this caller leads).
     fn begin_inflight(&self, topic: &str) -> Result<Arc<Notify>, Arc<Notify>> {
         let mut g = self.inflight.lock();
         if let Some(n) = g.get(topic) {
@@ -81,6 +113,9 @@ impl LookupCache {
         }
     }
 
+    /// Clear the inflight marker and wake waiters after a Lookup completes.
+    ///
+    /// Steps: remove `topic` from `inflight` → if found, `notify_waiters`.
     fn finish_inflight(&self, topic: &str) {
         if let Some(n) = self.inflight.lock().remove(topic) {
             n.notify_waiters();
@@ -91,6 +126,7 @@ impl LookupCache {
 type SharedWrite = Arc<Mutex<OwnedWriteHalf>>;
 type OwnerConns = Arc<Mutex<HashMap<String, SharedWrite>>>;
 
+/// Per-client-session routing tables (producer/consumer id → Owner URL, topic → URL).
 #[derive(Default)]
 struct SessionMaps {
     producers: HashMap<u64, String>,
@@ -99,6 +135,12 @@ struct SessionMaps {
 }
 
 impl SessionMaps {
+    /// Record topic ownership and optional producer/consumer id bindings.
+    ///
+    /// Steps:
+    /// 1. If `producer_id` is non-zero, map it → `url`.
+    /// 2. If `consumer_id` is non-zero, map it → `url`.
+    /// 3. Always map `topic` → `url`.
     fn bind_topic(&mut self, topic: String, url: String, producer_id: Option<u64>, consumer_id: Option<u64>) {
         if let Some(pid) = producer_id.filter(|&id| id != 0) {
             self.producers.insert(pid, url.clone());
@@ -109,6 +151,12 @@ impl SessionMaps {
         self.topics.insert(topic, url);
     }
 
+    /// Resolve a route URL from an id binding, else any topic Owner, else bootstrap.
+    ///
+    /// Steps:
+    /// 1. Prefer the caller-supplied `by_id` URL when present.
+    /// 2. Else take any value from `topics`.
+    /// 3. Else fall back to `boot_addr`.
     fn route_url(&self, by_id: Option<&String>, boot_addr: &str) -> String {
         by_id
             .cloned()
@@ -116,6 +164,9 @@ impl SessionMaps {
             .unwrap_or_else(|| boot_addr.to_string())
     }
 
+    /// Remove all bindings that point at `url`.
+    ///
+    /// Steps: `retain` on `topics` / `producers` / `consumers` keeping only other URLs.
     fn clear_url(&mut self, url: &str) {
         self.topics.retain(|_, u| u != url);
         self.producers.retain(|_, u| u != url);
@@ -123,6 +174,7 @@ impl SessionMaps {
     }
 }
 
+/// Client-facing proxy process: accept clients, cache Lookups, forward to Owners.
 pub struct Proxy {
     cfg: Config,
     stopping: AtomicBool,
@@ -134,6 +186,9 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// Build a new proxy from `cfg` (not yet listening).
+    ///
+    /// Steps: copy lookup TTL → zero active/stopping → empty bound/stop channel → wrap in `Arc`.
     pub fn new(cfg: Config) -> Arc<Self> {
         let ttl = cfg.lookup_ttl;
         Arc::new(Self {
@@ -147,10 +202,20 @@ impl Proxy {
         })
     }
 
+    /// Bound listen address after a successful [`Self::start`], if any.
+    ///
+    /// Steps: lock `bound` → clone the stored address string.
     pub fn listen_addr(&self) -> Option<String> {
         self.bound.lock().clone()
     }
 
+    /// Bind the listen socket and accept client connections until [`Self::stop`].
+    ///
+    /// Steps:
+    /// 1. Bind `listen_addr` and record the local address in `bound`.
+    /// 2. Install a oneshot stop channel into `stop_tx`.
+    /// 3. Spawn the accept loop: on stop signal exit; on accept, reject if stopping,
+    ///    else spawn `serve_client` and track `active` / `drained`.
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
         let addr = listener.local_addr()?.to_string();
@@ -193,6 +258,12 @@ impl Proxy {
         Ok(())
     }
 
+    /// Stop accepting, wake the accept loop, and wait for sessions up to `shutdown_grace`.
+    ///
+    /// Steps:
+    /// 1. Set `stopping` and fire the oneshot stop signal (if still present).
+    /// 2. Dial the bound address once to unblock a stuck `accept`.
+    /// 3. If `active == 0`, return; else wait for `drained` or grace timeout.
     pub async fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         if let Some(tx) = self.stop_tx.lock().take() {
@@ -212,12 +283,21 @@ impl Proxy {
         }
     }
 
+    /// Dial a broker/Owner with a short connect timeout.
+    ///
+    /// Steps: `connect` with 2s timeout → enable TCP_NODELAY → return stream.
     async fn dial(&self, addr: &str) -> anyhow::Result<TcpStream> {
         let s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await??;
         let _ = s.set_nodelay(true);
         Ok(s)
     }
 
+    /// Round-robin across configured brokers until one accepts.
+    ///
+    /// Steps:
+    /// 1. Pick a time-based start index into `brokers`.
+    /// 2. Try `dial` on each broker in order from that index.
+    /// 3. Return the first success `(stream, addr)`, or the last error.
     async fn dial_bootstrap(&self) -> anyhow::Result<(TcpStream, String)> {
         let n = self.cfg.brokers.len();
         let start = (std::time::SystemTime::now()
@@ -236,6 +316,15 @@ impl Proxy {
         Err(last)
     }
 
+    /// Serve one client session: Connect on bootstrap, then route control/data frames.
+    ///
+    /// Steps:
+    /// 1. Dial a bootstrap broker and split client + bootstrap halves.
+    /// 2. Require first client frame is `Connect`; forward it and return `Connected`
+    ///    (fail on `AuthFailed`).
+    /// 3. Spawn a bootstrap-reader task that caches LookupResponses and mirrors to client.
+    /// 4. Loop on client frames: Lookup / Producer / Subscribe / Send / Flow|Ack →
+    ///    handlers; all other types passthrough to bootstrap.
     async fn serve_client(self: Arc<Self>, client: TcpStream) -> anyhow::Result<()> {
         let (bootstrap, boot_addr) = self.dial_bootstrap().await?;
         tracing::debug!(broker=%boot_addr, "client bootstrap");
@@ -325,6 +414,12 @@ impl Proxy {
         }
     }
 
+    /// Ensure an Owner connection for the frame's topic, bind ids, then forward raw bytes.
+    ///
+    /// Steps:
+    /// 1. `ensure_owner` for the frame topic (Lookup + open Owner conn if needed).
+    /// 2. Bind producer or consumer id → Owner URL in session maps.
+    /// 3. Forward the original raw frame bytes to that Owner write half.
     async fn forward_bound(
         self: &Arc<Self>,
         fr: &RawFrame,
@@ -352,6 +447,12 @@ impl Proxy {
         forward_to(owners, &url, &fr.raw).await
     }
 
+    /// Serve Lookup from cache / singleflight waiters, or forward to bootstrap.
+    ///
+    /// Steps:
+    /// 1. If cache hit, synthesize `LookupResponse` to the client and return.
+    /// 2. `begin_inflight`: leaders fall through; joiners wait then retry cache.
+    /// 3. Forward the original Lookup raw frame to bootstrap (response path caches).
     async fn handle_lookup(
         &self,
         fr: &RawFrame,
@@ -377,6 +478,12 @@ impl Proxy {
         write_locked(boot_w, &fr.raw).await
     }
 
+    /// Resolve topic Owner and open a session Owner connection if missing.
+    ///
+    /// Steps:
+    /// 1. If session already maps topic → URL and the Owner conn exists, return it.
+    /// 2. Otherwise `lookup_owner` (cache / singleflight / dedicated Lookup).
+    /// 3. `open_owner_if_needed`, record topic → URL, return URL.
     async fn ensure_owner(
         self: &Arc<Self>,
         topic: &str,
@@ -400,7 +507,12 @@ impl Proxy {
         Ok(url)
     }
 
-    /// Short-lived bootstrap connection for Owner resolution (keeps client stream clean).
+    /// Short-lived bootstrap path for Owner resolution (keeps client stream clean).
+    ///
+    /// Steps:
+    /// 1. Return immediately on cache hit.
+    /// 2. Leaders: `fetch_owner` then `finish_inflight`.
+    /// 3. Joiners: poll cache until notified or 3s timeout.
     async fn lookup_owner(
         &self,
         topic: &str,
@@ -434,6 +546,12 @@ impl Proxy {
         }
     }
 
+    /// Connect + Lookup on a dedicated bootstrap socket; cache the Owner URL.
+    ///
+    /// Steps:
+    /// 1. Dial bootstrap and send `Connect` (reuse client auth body when present).
+    /// 2. Send `Lookup` for `topic` and require `LookupResponse`.
+    /// 3. `ingest_lookup` into cache → return cached `brokerUrl`.
     async fn fetch_owner(
         &self,
         topic: &str,
@@ -474,6 +592,13 @@ impl Proxy {
             .ok_or_else(|| anyhow::anyhow!("lookup returned empty brokerUrl for {topic}"))
     }
 
+    /// Open a Connect'd Owner connection and pump responses back to the client.
+    ///
+    /// Steps:
+    /// 1. No-op if an Owner write half for `url` already exists.
+    /// 2. Dial Owner, send `Connect`, fail on `AuthFailed`.
+    /// 3. Spawn a reader that binds ProducerSuccess/SubscribeSuccess ids, invalidates
+    ///    on `NotOwner`, and mirrors every frame to the client; insert write half.
     async fn open_owner_if_needed(
         self: &Arc<Self>,
         url: &str,
@@ -550,17 +675,26 @@ impl Proxy {
     }
 }
 
+/// Whether a binding frame is `Producer` or `Subscribe`.
 enum Binding {
     Producer,
     Consumer,
 }
 
+/// Write raw bytes under the shared write-half mutex.
+///
+/// Steps: lock write half → `write_raw` → unlock.
 async fn write_locked(w: &SharedWrite, raw: &[u8]) -> anyhow::Result<()> {
     let mut wg = w.lock().await;
     write_raw(&mut *wg, raw).await?;
     Ok(())
 }
 
+/// Write to the Owner connection when available; otherwise fall back to bootstrap.
+///
+/// Steps:
+/// 1. If `url` differs from bootstrap and an Owner write half exists, write there.
+/// 2. Otherwise write to the bootstrap connection.
 async fn write_to_owner_or_boot(
     owners: &OwnerConns,
     boot_w: &SharedWrite,
@@ -576,6 +710,9 @@ async fn write_to_owner_or_boot(
     write_locked(boot_w, raw).await
 }
 
+/// Forward raw bytes to a required Owner connection (error if missing).
+///
+/// Steps: lock owners → clone write half for `url` → `write_locked`.
 async fn forward_to(owners: &OwnerConns, url: &str, raw: &[u8]) -> anyhow::Result<()> {
     let w = owners
         .lock()
@@ -586,6 +723,12 @@ async fn forward_to(owners: &OwnerConns, url: &str, raw: &[u8]) -> anyhow::Resul
     write_locked(&w, raw).await
 }
 
+/// Cache `brokerUrl` from a LookupResponse and finish any inflight waiters.
+///
+/// Steps:
+/// 1. Read `topic` (and optional non-empty `brokerUrl`) from the body.
+/// 2. On non-empty URL, `put` into the lookup cache.
+/// 3. `finish_inflight` for the topic so singleflight waiters wake.
 fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
     let topic = body_str(&fr.header.body, "topic").unwrap_or_default();
     if let Some(url) = body_str(&fr.header.body, "brokerUrl") {
@@ -596,11 +739,17 @@ fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
     cache.finish_inflight(&topic);
 }
 
+/// Detect `NotOwner` from header `broker_err` or body `code`.
+///
+/// Steps: compare `broker_err` and body `code` against `"NotOwner"`.
 fn is_not_owner(fr: &RawFrame) -> bool {
     fr.header.broker_err.as_deref() == Some("NotOwner")
         || body_str(&fr.header.body, "code").as_deref() == Some("NotOwner")
 }
 
+/// Synthesize a cache-hit `LookupResponse` back to the client.
+///
+/// Steps: lock client write → emit `LookupResponse` with `topic` + `brokerUrl`.
 async fn reply_lookup(
     client_w: &SharedWrite,
     request_id: u64,
@@ -621,6 +770,9 @@ async fn reply_lookup(
     Ok(())
 }
 
+/// Build a minimal wire [`Header`] (no correlation / broker_err).
+///
+/// Steps: fill `type_`, `request_id`, and optional JSON `body`.
 fn hdr(type_: &str, request_id: u64, body: Option<Value>) -> Header {
     Header {
         type_: type_.into(),
@@ -631,6 +783,9 @@ fn hdr(type_: &str, request_id: u64, body: Option<Value>) -> Header {
     }
 }
 
+/// Read a string field from an optional JSON body.
+///
+/// Steps: get `key` → require string → clone to owned `String`.
 fn body_str(body: &Option<Value>, key: &str) -> Option<String> {
     body.as_ref()
         .and_then(|b| b.get(key))
@@ -638,6 +793,9 @@ fn body_str(body: &Option<Value>, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Read a u64 field from an optional JSON body.
+///
+/// Steps: get `key` → require u64 → return value.
 fn body_u64(body: &Option<Value>, key: &str) -> Option<u64> {
     body.as_ref()
         .and_then(|b| b.get(key))

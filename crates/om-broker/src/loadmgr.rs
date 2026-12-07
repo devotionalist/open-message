@@ -3,6 +3,7 @@
 use parking_lot::Mutex;
 use serde::Serialize;
 
+/// Recorded when a broker's loaded topic count exceeds the density threshold.
 #[derive(Clone, Serialize)]
 pub struct Alert {
     pub at_unix_ms: i64,
@@ -11,6 +12,7 @@ pub struct Alert {
     pub message: String,
 }
 
+/// Suggested left/right bundle range split for an overloaded namespace bundle.
 #[derive(Clone, Serialize)]
 pub struct SplitSuggestion {
     pub namespace: String,
@@ -20,12 +22,18 @@ pub struct SplitSuggestion {
     pub reason: String,
 }
 
+/// Tracks topic density and emits unload/split hints for operators.
 pub struct LoadManager {
     max_topics: i32,
     alerts: Mutex<Vec<Alert>>,
 }
 
 impl LoadManager {
+    /// Purpose: Create a load manager with a topic-density threshold.
+    ///
+    /// Steps:
+    /// 1. If `max_topics == 0`, fall back to 100.
+    /// 2. Start with an empty alert list.
     pub fn new(max_topics: i32) -> Self {
         Self {
             max_topics: if max_topics == 0 { 100 } else { max_topics },
@@ -33,6 +41,11 @@ impl LoadManager {
         }
     }
 
+    /// Purpose: Append an alert when `topic_count` exceeds the configured density cap.
+    ///
+    /// Steps:
+    /// 1. No-op when `topic_count <= max_topics`.
+    /// 2. Otherwise push an alert with current unix-ms timestamp and a split/unload hint message.
     pub fn observe(&self, broker_id: &str, topic_count: i32) {
         if topic_count <= self.max_topics {
             return;
@@ -48,10 +61,19 @@ impl LoadManager {
         });
     }
 
+    /// Snapshot of recorded density alerts.
+    ///
+    /// Steps: lock alert list → clone vector for admin/HTTP readers.
     pub fn alerts(&self) -> Vec<Alert> {
         self.alerts.lock().clone()
     }
 
+    /// Purpose: Placeholder mid-range split of the full hash space for an overloaded bundle.
+    ///
+    /// Steps:
+    /// 1. Echo namespace and bundle id.
+    /// 2. Suggest left `00000000-7fffffff` and right `80000000-ffffffff`.
+    /// 3. Attach a density/load reason string for operators.
     pub fn suggest_split(&self, ns: &str, bundle_id: &str) -> SplitSuggestion {
         SplitSuggestion {
             namespace: ns.into(),

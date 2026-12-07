@@ -1,8 +1,11 @@
-use crate::{
-    cas_json, get_json, index_key, Error, LedgerIndexValue, Record, Result, Store,
-};
+//! Topic ledger-index CAS (open ledger chain under `/om/` index keys).
+
+use crate::{cas_json, get_json, index_key, Error, LedgerIndexValue, Record, Result, Store};
 
 impl Store {
+    /// Fetch the ledger index for a topic.
+    ///
+    /// Steps: build index key → `get_json` → return `Record<LedgerIndexValue>`.
     pub async fn get_index(
         &self,
         tenant: &str,
@@ -12,6 +15,9 @@ impl Store {
         get_json(self.raw.as_ref(), &index_key(tenant, ns, topic)).await
     }
 
+    /// Replace the entire index value at an expected version.
+    ///
+    /// Steps: CAS JSON at the topic index key with `expect` version; return new version.
     pub async fn cas_index(
         &self,
         tenant: &str,
@@ -29,6 +35,13 @@ impl Store {
         .await
     }
 
+    /// Append `new_id` to the chain and mark it as the sole open ledger (idempotent re-entry).
+    ///
+    /// Steps:
+    /// 1. Load index or create empty; retry CAS up to 16 times.
+    /// 2. If `new_id` already listed and already open → Ok.
+    /// 3. If listed but not open → set `open_ledger_id` / hint OPEN.
+    /// 4. Else push `new_id`, set open fields, CAS.
     pub async fn append_open_ledger(
         &self,
         tenant: &str,
@@ -38,7 +51,7 @@ impl Store {
     ) -> Result<()> {
         let key = index_key(tenant, ns, topic);
         for _ in 0..16 {
-            let (expect, mut v) = match get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await {
+            let (expect, v) = match get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await {
                 Ok(rec) => {
                     let mut v = rec.value;
                     if v.ledger_ids.iter().any(|id| *id == new_id) {
@@ -75,6 +88,12 @@ impl Store {
         Err(Error::VersionConflict)
     }
 
+    /// Clear `open_ledger_id` when rolling/closing `closed_id`.
+    ///
+    /// Steps:
+    /// 1. Load index (fail if missing).
+    /// 2. If current open id equals `closed_id`, clear it and set hint NONE.
+    /// 3. CAS the (possibly unchanged) value at the loaded version.
     pub async fn clear_open_ledger(
         &self,
         tenant: &str,

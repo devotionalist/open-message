@@ -1,12 +1,17 @@
+//! Shared metadata value types (Ownership, ledger index, cursor, idempotency).
+
 use serde::{Deserialize, Serialize};
 
+/// Message / cursor position within a topic's ledger chain.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
     pub ledger_id: u64,
+    /// `-1` means "before the first entry" of `ledger_id`.
     pub entry_id: i64,
 }
 
+/// Warm-standby assignment on an ownership record (promote path).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StandbyInfo {
@@ -20,6 +25,7 @@ pub struct StandbyInfo {
     pub assigned_at: i64,
 }
 
+/// Bundle ownership lease: who may write, until when, optional standby.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnershipRecord {
@@ -35,6 +41,7 @@ pub struct OwnershipRecord {
     pub standby: Option<StandbyInfo>,
 }
 
+/// Per-topic ledger chain + which ledger is currently open for append.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerIndexValue {
@@ -47,6 +54,7 @@ pub struct LedgerIndexValue {
     pub truncated_before: Option<u64>,
 }
 
+/// Subscription cursor: cumulative mark-delete plus optional individual acks.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorValue {
@@ -55,6 +63,7 @@ pub struct CursorValue {
     pub individual_acks: Vec<Position>,
 }
 
+/// Broker node registration for membership / isolation groups.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BrokerNode {
@@ -65,12 +74,14 @@ pub struct BrokerNode {
     pub isolation_groups: Vec<String>,
 }
 
+/// Value plus optimistic-concurrency version from the underlying KV.
 #[derive(Debug, Clone)]
 pub struct Record<T> {
     pub value: T,
     pub version: u64,
 }
 
+/// Durable message id used in idempotent producer receipts.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MsgId {
@@ -78,6 +89,7 @@ pub struct MsgId {
     pub entry_id: u64,
 }
 
+/// Producer idempotency window: last sequence and seq→MsgId receipts.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IdemValue {
@@ -86,6 +98,11 @@ pub struct IdemValue {
     pub receipts: std::collections::HashMap<String, MsgId>,
 }
 
+/// Returns true if `a` is strictly after `b` in ledger/entry order.
+///
+/// Steps:
+/// 1. If ledger ids differ, compare ledger_id only.
+/// 2. Else compare entry_id (allows negative "before first" marks).
 pub fn position_after(a: &Position, b: &Position) -> bool {
     if a.ledger_id != b.ledger_id {
         return a.ledger_id > b.ledger_id;

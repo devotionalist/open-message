@@ -1,6 +1,21 @@
+//! Proxy binary: client ingress that Lookups and forwards to topic Owners.
+//!
+//! Env:
+//!   LISTEN_ADDR       client listen address (default `:6650` → `0.0.0.0:6650`)
+//!   DEFAULT_BROKER    comma-separated bootstrap brokers (default `127.0.0.1:6651`)
+//!   RUST_LOG          tracing filter
+
 use om_proxy::{Config, Proxy};
 use std::time::Duration;
 
+/// Purpose: Run the OM proxy process until SIGINT/SIGTERM-style ctrl-c.
+///
+/// Steps:
+/// 1. Init JSON tracing from `RUST_LOG`.
+/// 2. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`).
+/// 3. Parse comma-separated `DEFAULT_BROKER` bootstrap list.
+/// 4. Construct [`Proxy`] with 15s shutdown grace and start accept loop.
+/// 5. Await ctrl-c, then [`Proxy::stop`].
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()

@@ -1,18 +1,29 @@
 //! Coalesce cumulative acks and CasAdvance every 50ms.
+//!
+//! Wire Ack paths enqueue the highest position per subscription; the flusher
+//! batches metadata CAS advances so hot consumers do not CAS on every ack.
 
 use om_metadata::{position_after, Position, Store};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Background coalescer for subscription cursor advances.
 pub struct CursorFlusher {
     meta: Arc<Store>,
+    /// Keyed by `tenant/ns/topic/sub` → highest pending cumulative position.
     pend: Mutex<HashMap<String, Position>>,
     stop: tokio::sync::Notify,
     stopped: std::sync::atomic::AtomicBool,
 }
 
 impl CursorFlusher {
+    /// Purpose: Construct a flusher and spawn the 50ms coalescing loop immediately.
+    ///
+    /// Steps:
+    /// 1. Allocate empty pending map and stop notify.
+    /// 2. Spawn [`Self::loop_run`] on Tokio.
+    /// 3. Return the shared `Arc` used by produce/ack and drain paths.
     pub fn new(meta: Arc<Store>) -> Arc<Self> {
         let f = Arc::new(Self {
             meta,
@@ -25,6 +36,14 @@ impl CursorFlusher {
         f
     }
 
+    /// Purpose: Keep only the farthest cumulative position for each subscription key.
+    ///
+    /// Steps:
+    /// 1. Build key `tenant/ns/topic/sub`.
+    /// 2. If a pending position exists, replace it only when `pos` is after the current one.
+    /// 3. Otherwise insert `pos` as the first pending advance for that key.
+    ///
+    /// Invariant: coalesce never moves a cursor backwards relative to queued positions.
     pub fn enqueue(&self, tenant: &str, ns: &str, topic: &str, sub: &str, pos: Position) {
         let k = format!("{tenant}/{ns}/{topic}/{sub}");
         let mut g = self.pend.lock();
@@ -37,16 +56,31 @@ impl CursorFlusher {
         }
     }
 
+    /// Purpose: Drain pending advances immediately (used before unload during drain).
+    ///
+    /// Steps:
+    /// 1. Delegate to [`Self::flush_all`] so metadata CAS runs before ownership release.
     pub async fn flush_now(&self) {
         self.flush_all().await;
     }
 
+    /// Purpose: Signal the background loop to exit after a final flush.
+    ///
+    /// Steps:
+    /// 1. Set `stopped`.
+    /// 2. Notify waiters so the loop wakes, flushes, and breaks.
     pub fn stop(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.stop.notify_waiters();
     }
 
+    /// Purpose: Periodically flush pending cursor advances until stop is requested.
+    ///
+    /// Steps:
+    /// 1. On each 50ms tick, call [`Self::flush_all`].
+    /// 2. On stop notify: flush once more and exit.
+    /// 3. Also exit if `stopped` was set between ticks (with a final flush).
     async fn loop_run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
         loop {
@@ -64,6 +98,12 @@ impl CursorFlusher {
         }
     }
 
+    /// Purpose: Take the pending map and CAS-advance each subscription cursor in metadata.
+    ///
+    /// Steps:
+    /// 1. `mem::take` the pending HashMap under the lock (new enqueues start a fresh map).
+    /// 2. Split each key into tenant/ns/topic/sub; skip malformed keys.
+    /// 3. Best-effort `cas_advance` (errors ignored so one bad sub does not block others).
     async fn flush_all(&self) {
         let batch = std::mem::take(&mut *self.pend.lock());
         for (k, pos) in batch {
