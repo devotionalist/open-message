@@ -1129,17 +1129,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "metakv"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "om-metakv",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1239,20 +1228,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "om-metakv"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "om-ol"
 version = "0.1.0"
 dependencies = [
@@ -1261,7 +1236,6 @@ dependencies = [
  "om-metadata",
  "open-ledger-client",
  "parking_lot",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1310,6 +1284,19 @@ dependencies = [
  "om-wire",
  "serde_json",
  "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "omstress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "om-wire",
+ "serde_json",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -1841,9 +1828,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",

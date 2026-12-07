@@ -17,7 +17,7 @@ cargo build --release
 cargo test
 ```
 
-二进制：`broker` / `proxy` / `faultdrill` / `omexample`（`metakv` 仅本地/兼容，默认部署不用）。
+二进制：`broker` / `proxy` / `faultdrill` / `omexample` / `omstress`。
 
 ---
 
@@ -43,6 +43,7 @@ k8s：
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh
+./scripts/k8s-stress.sh          # 单 partition produce 基线 → tmp/ops-records/
 ./scripts/k8s-fault-drill.sh
 ```
 

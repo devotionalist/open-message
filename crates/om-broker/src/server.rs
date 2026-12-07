@@ -793,7 +793,7 @@ impl Broker {
                                 cid = next_cons;
                                 next_cons += 1;
                             }
-                            let (tx, mut rx) = mpsc::channel::<Delivered>(64);
+                            let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
                             let priority = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                             let key_ranges = body
                                 .get("keyRanges")

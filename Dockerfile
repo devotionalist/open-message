@@ -8,14 +8,14 @@ WORKDIR /w
 COPY open-ledger-client-rust ./open-ledger-client-rust
 COPY open-message ./open-message
 WORKDIR /w/open-message
-RUN cargo build --release -p broker -p proxy -p metakv -p faultdrill -p omexample
+RUN cargo build --release -p broker -p proxy -p faultdrill -p omexample -p omstress
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /w/open-message/target/release/broker /usr/local/bin/broker
 COPY --from=builder /w/open-message/target/release/proxy /usr/local/bin/proxy
-COPY --from=builder /w/open-message/target/release/metakv /usr/local/bin/metakv
 COPY --from=builder /w/open-message/target/release/faultdrill /usr/local/bin/faultdrill
 COPY --from=builder /w/open-message/target/release/omexample /usr/local/bin/omexample
+COPY --from=builder /w/open-message/target/release/omstress /usr/local/bin/omstress
 ENV RUST_LOG=info
 ENTRYPOINT ["/usr/local/bin/broker"]

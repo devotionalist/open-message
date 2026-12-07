@@ -120,17 +120,6 @@ pub async fn open_from_env() -> Result<Store> {
         .to_lowercase();
     let raw: Arc<dyn RawStore> = match backend.as_str() {
         "memory" => Arc::new(MemoryStore::new()),
-        "metakv" | "http" => {
-            let url = std::env::var("METAKV_URL")
-                .or_else(|_| std::env::var("OXIA_ADDR"))
-                .unwrap_or_else(|_| "http://127.0.0.1:6700".into());
-            let url = if url.starts_with("http") {
-                url
-            } else {
-                format!("http://{url}")
-            };
-            Arc::new(HttpStore::new(url))
-        }
         "oxia" | "" => {
             let addr = std::env::var("OXIA_ADDR")
                 .unwrap_or_else(|_| "oxia.open-ledger.svc.cluster.local:6648".into());

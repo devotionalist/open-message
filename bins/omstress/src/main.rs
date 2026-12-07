@@ -1,0 +1,553 @@
+//! Single-partition produce (+ optional consume) stress harness.
+//!
+//! Env:
+//!   OM_SERVICE_URL / BROKER   bootstrap (Proxy or Broker)
+//!   OM_TOPIC                  topic
+//!   OM_AUTH_TOKEN             optional
+//!   OM_MSG_COUNT              default 20000
+//!   OM_MSG_BYTES              default 256
+//!   OM_CONCURRENCY            parallel owner connections (default 8)
+//!   OM_PIPELINE               in-flight Sends per connection (default 32)
+//!   OM_CONSUME                1 = drain consume after produce
+//!   OM_REPORT                 JSON summary path
+//!   OM_OWNER_MAP              rewrite owner host, e.g.
+//!                             `broker-0=127.0.0.1:16651,broker-1=127.0.0.1:16652`
+
+use anyhow::{anyhow, bail, Context};
+use futures::future::join_all;
+use om_wire::{read_frame, write_frame, Header};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct Hist {
+    samples: Vec<u64>,
+}
+
+impl Hist {
+    fn record(&mut self, us: u64) {
+        self.samples.push(us);
+    }
+    fn merge(&mut self, other: Hist) {
+        self.samples.extend(other.samples);
+    }
+    fn percentile(&mut self, p: f64) -> u64 {
+        if self.samples.is_empty() {
+            return 0;
+        }
+        self.samples.sort_unstable();
+        let idx = ((self.samples.len() as f64 - 1.0) * p).round() as usize;
+        self.samples[idx.min(self.samples.len() - 1)]
+    }
+    fn mean_us(&self) -> f64 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        self.samples.iter().sum::<u64>() as f64 / self.samples.len() as f64
+    }
+}
+
+#[derive(Default)]
+struct WorkerStats {
+    ok: u64,
+    err: u64,
+    hist: Hist,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let bootstrap = std::env::var("OM_SERVICE_URL")
+        .or_else(|_| std::env::var("BROKER"))
+        .unwrap_or_else(|_| "127.0.0.1:6650".into());
+    let topic = std::env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/stress".into());
+    let auth = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
+    let msg_count: u64 = env_u64("OM_MSG_COUNT", 20_000);
+    let msg_bytes: usize = env_u64("OM_MSG_BYTES", 256) as usize;
+    let concurrency: usize = env_u64("OM_CONCURRENCY", 8) as usize;
+    let pipeline: usize = env_u64("OM_PIPELINE", 32).max(1) as usize;
+    let do_consume = env_truthy("OM_CONSUME");
+    let report = std::env::var("OM_REPORT").ok().map(PathBuf::from);
+    let owner_map = parse_owner_map(std::env::var("OM_OWNER_MAP").unwrap_or_default());
+
+    let owner = lookup_owner(&bootstrap, &auth, &topic).await?;
+    let target = rewrite_owner(&owner, &owner_map);
+    println!("lookup owner={owner} target={target}");
+
+    let payload = vec![b'x'; msg_bytes];
+    let per = msg_count / concurrency as u64;
+    let rem = msg_count % concurrency as u64;
+
+    println!(
+        "omstress bootstrap={bootstrap} topic={topic} count={msg_count} bytes={msg_bytes} conc={concurrency} pipeline={pipeline} consume={do_consume}"
+    );
+
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for i in 0..concurrency {
+        let n = per + if (i as u64) < rem { 1 } else { 0 };
+        let target = target.clone();
+        let topic = topic.clone();
+        let auth = auth.clone();
+        let payload = payload.clone();
+        handles.push(tokio::spawn(async move {
+            produce_worker(&target, &topic, &auth, i as u64, n, &payload, pipeline).await
+        }));
+    }
+    let results = join_all(handles).await;
+    let produce_secs = t0.elapsed().as_secs_f64().max(1e-9);
+
+    let mut ok = 0u64;
+    let mut err = 0u64;
+    let mut hist = Hist::default();
+    for r in results {
+        let st = r.context("join worker")??;
+        ok += st.ok;
+        err += st.err;
+        hist.merge(st.hist);
+    }
+    let produce_qps = ok as f64 / produce_secs;
+    let p50 = hist.percentile(0.50) as f64 / 1000.0;
+    let p99 = hist.percentile(0.99) as f64 / 1000.0;
+    let mean = hist.mean_us() / 1000.0;
+
+    println!(
+        "produce ok={ok} err={err} secs={produce_secs:.3} qps={produce_qps:.1} latency_ms mean={mean:.3} p50={p50:.3} p99={p99:.3}"
+    );
+
+    let mut consume_ok = 0u64;
+    let mut consume_secs = 0.0f64;
+    let mut consume_qps = 0.0f64;
+    if do_consume {
+        let t1 = Instant::now();
+        consume_ok = consume_all(&target, &topic, &auth, ok).await?;
+        consume_secs = t1.elapsed().as_secs_f64().max(1e-9);
+        consume_qps = consume_ok as f64 / consume_secs;
+        println!("consume ok={consume_ok} secs={consume_secs:.3} qps={consume_qps:.1}");
+        if consume_ok < ok {
+            bail!("consume shortfall: got {consume_ok} want {ok}");
+        }
+    }
+
+    if let Some(path) = report {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = json!({
+            "stamp": chrono_like(),
+            "bootstrap": bootstrap,
+            "owner": owner,
+            "target": target,
+            "topic": topic,
+            "msgCount": msg_count,
+            "msgBytes": msg_bytes,
+            "concurrency": concurrency,
+            "pipeline": pipeline,
+            "produce": {
+                "ok": ok,
+                "err": err,
+                "secs": produce_secs,
+                "qps": produce_qps,
+                "latencyMs": { "mean": mean, "p50": p50, "p99": p99 }
+            },
+            "consume": if do_consume {
+                json!({ "ok": consume_ok, "secs": consume_secs, "qps": consume_qps })
+            } else {
+                json!(null)
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&body)?)?;
+        println!("report {}", path.display());
+    }
+
+    if err > 0 {
+        bail!("produce errors: {err}");
+    }
+    Ok(())
+}
+
+fn env_u64(k: &str, default: u64) -> u64 {
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_truthy(k: &str) -> bool {
+    matches!(
+        std::env::var(k).ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn chrono_like() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".into())
+}
+
+fn parse_owner_map(raw: String) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    m
+}
+
+fn rewrite_owner(owner: &str, map: &HashMap<String, String>) -> String {
+    if map.is_empty() {
+        return owner.to_string();
+    }
+    let host = owner.split(':').next().unwrap_or(owner);
+    let short = host.split('.').next().unwrap_or(host);
+    if let Some(v) = map.get(short).or_else(|| map.get(host)) {
+        return v.clone();
+    }
+    owner.to_string()
+}
+
+async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<String> {
+    let stream = TcpStream::connect(addr).await?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Connect".into(),
+            request_id: 1,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                "protocolVersion": 1,
+                "clientVersion": "omstress",
+                "authToken": auth,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let connected = read_frame(&mut r).await?;
+    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+        bail!("auth failed");
+    }
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Lookup".into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({"topic": topic})),
+        },
+        &[],
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    if let Some(err) = fr.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            bail!("lookup failed: {err}");
+        }
+    }
+    let url = fr
+        .header
+        .body
+        .as_ref()
+        .and_then(|b| b.get("brokerUrl"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if url.is_empty() {
+        bail!("lookup returned empty brokerUrl");
+    }
+    Ok(url)
+}
+
+async fn produce_worker(
+    addr: &str,
+    topic: &str,
+    auth: &str,
+    worker_id: u64,
+    count: u64,
+    payload: &[u8],
+    pipeline: usize,
+) -> anyhow::Result<WorkerStats> {
+    if count == 0 {
+        return Ok(WorkerStats::default());
+    }
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect {addr}"))?;
+    let (r, w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    let w = Arc::new(Mutex::new(w));
+
+    connect_and_producer(w.clone(), &mut r, auth, topic, worker_id + 1).await?;
+
+    let mut stats = WorkerStats::default();
+    let mut next_seq = 1u64;
+    let mut in_flight: Vec<Instant> = Vec::new();
+    let mut req = 10u64;
+
+    while stats.ok + stats.err < count || !in_flight.is_empty() {
+        while in_flight.len() < pipeline && next_seq <= count {
+            let seq = next_seq;
+            next_seq += 1;
+            req += 1;
+            let t = Instant::now();
+            {
+                let mut wg = w.lock().await;
+                write_frame(
+                    &mut *wg,
+                    &Header {
+                        type_: "Send".into(),
+                        request_id: req,
+                        correlation: None,
+                        broker_err: None,
+                        body: Some(json!({"producerId": worker_id + 1, "sequenceId": seq})),
+                    },
+                    payload,
+                )
+                .await?;
+            }
+            in_flight.push(t);
+        }
+        if in_flight.is_empty() {
+            break;
+        }
+        let fr = read_frame(&mut r).await?;
+        let started = in_flight.remove(0);
+        stats.hist.record(started.elapsed().as_micros() as u64);
+        match fr.header.type_.as_str() {
+            "SendReceipt" => stats.ok += 1,
+            "SendError" => {
+                stats.err += 1;
+                tracing::warn!(body=?fr.header.body, err=?fr.header.broker_err, "send error");
+            }
+            other => {
+                stats.err += 1;
+                tracing::warn!(%other, "unexpected frame");
+            }
+        }
+    }
+    Ok(stats)
+}
+
+async fn connect_and_producer<W>(
+    w: Arc<Mutex<W>>,
+    r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    auth: &str,
+    topic: &str,
+    producer_id: u64,
+) -> anyhow::Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    {
+        let mut wg = w.lock().await;
+        write_frame(
+            &mut *wg,
+            &Header {
+                type_: "Connect".into(),
+                request_id: 1,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({
+                    "protocolVersion": 1,
+                    "clientVersion": "omstress",
+                    "authToken": auth,
+                })),
+            },
+            &[],
+        )
+        .await?;
+    }
+    let connected = read_frame(r).await?;
+    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+        bail!("auth failed");
+    }
+    {
+        let mut wg = w.lock().await;
+        write_frame(
+            &mut *wg,
+            &Header {
+                type_: "Producer".into(),
+                request_id: 2,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({
+                    "topic": topic,
+                    "producerName": format!("stress-{producer_id}"),
+                    "producerId": producer_id,
+                    "enableIdempotency": false,
+                })),
+            },
+            &[],
+        )
+        .await?;
+    }
+    let prod = read_frame(r).await?;
+    if let Some(err) = prod.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            bail!("producer failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow::Result<u64> {
+    let stream = TcpStream::connect(addr).await?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Connect".into(),
+            request_id: 1,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                "protocolVersion": 1,
+                "clientVersion": "omstress-consume",
+                "authToken": auth,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let _ = read_frame(&mut r).await?;
+
+    write_frame(
+        &mut w,
+        &Header {
+            type_: "Subscribe".into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                "topic": topic,
+                "subscription": format!("stress-sub-{}", chrono_like()),
+                "consumerId": 1,
+                "mode": "Exclusive",
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let sub = read_frame(&mut r).await?;
+    if let Some(err) = sub.header.broker_err.as_deref() {
+        if err != "OK" && !err.is_empty() {
+            bail!("subscribe failed: {err}");
+        }
+    }
+
+    let got = Arc::new(AtomicU64::new(0));
+    let w = Arc::new(Mutex::new(w));
+    {
+        let mut wg = w.lock().await;
+        write_frame(
+            &mut *wg,
+            &Header {
+                type_: "Flow".into(),
+                request_id: 0,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({"consumerId": 1, "permits": 10_000})),
+            },
+            &[],
+        )
+        .await?;
+    }
+    let flow_w = Arc::clone(&w);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tick.tick().await;
+            let mut wg = flow_w.lock().await;
+            if write_frame(
+                &mut *wg,
+                &Header {
+                    type_: "Flow".into(),
+                    request_id: 0,
+                    correlation: None,
+                    broker_err: None,
+                    body: Some(json!({"consumerId": 1, "permits": 2000})),
+                },
+                &[],
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while got.load(Ordering::Relaxed) < expect {
+        if Instant::now() > deadline {
+            break;
+        }
+        let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
+        match wait {
+            Ok(Ok(fr)) if fr.header.type_ == "Message" => {
+                let n = got.fetch_add(1, Ordering::Relaxed) + 1;
+                let lid = fr
+                    .header
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("ledgerId"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let eid = fr
+                    .header
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("entryId"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let mut wg = w.lock().await;
+                write_frame(
+                    &mut *wg,
+                    &Header {
+                        type_: "Ack".into(),
+                        request_id: 0,
+                        correlation: None,
+                        broker_err: None,
+                        body: Some(json!({
+                            "consumerId": 1,
+                            "cumulative": { "ledgerId": lid, "entryId": eid }
+                        })),
+                    },
+                    &[],
+                )
+                .await?;
+                if n % 100 == 0 {
+                    tracing::info!(n, expect, "consume progress");
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(anyhow!(e)),
+            Err(_) => {}
+        }
+    }
+    Ok(got.load(Ordering::Relaxed))
+}
