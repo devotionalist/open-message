@@ -1,0 +1,18 @@
+[package]
+name = "broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "broker"
+path = "src/main.rs"
+
+[dependencies]
+om-broker = { workspace = true }
+om-metadata = { workspace = true }
+om-ol = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

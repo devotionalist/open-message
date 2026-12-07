@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: open-message
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: open-message
+      - uses: actions/checkout@v4
+        with:
+          repository: devotionalist/open-ledger-client-rust
+          path: open-ledger-client-rust
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tests -- --test-threads=4
+      - name: Build bins
+        run: cargo build -p broker -p proxy -p metakv -p faultdrill -p omexample

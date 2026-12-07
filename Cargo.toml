@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/om-wire",
+    "crates/om-metadata",
+    "crates/om-ol",
+    "crates/om-broker",
+    "crates/om-proxy",
+    "crates/om-metakv",
+    "crates/om-tests",
+    "bins/broker",
+    "bins/proxy",
+    "bins/metakv",
+    "bins/faultdrill",
+    "bins/omexample",
+]
+default-members = [
+    "bins/broker",
+    "bins/proxy",
+    "bins/metakv",
+    "bins/faultdrill",
+    "bins/omexample",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["devotionalist"]
+
+[workspace.dependencies]
+om-wire = { path = "crates/om-wire" }
+om-metadata = { path = "crates/om-metadata" }
+om-ol = { path = "crates/om-ol" }
+om-broker = { path = "crates/om-broker" }
+om-proxy = { path = "crates/om-proxy" }
+om-metakv = { path = "crates/om-metakv" }
+# Same tree as https://github.com/devotionalist/open-ledger-client-rust (rev f4092df).
+# Prefer sibling checkout for local/Docker builds; CI may substitute a git source.
+open-ledger-client = { path = "../open-ledger-client-rust" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+anyhow = "1"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
+dashmap = "6"
+parking_lot = "0.12"
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
+prometheus = "0.13"
+oxia-client = "0.2"
+compio = { version = "0.19", features = ["macros", "time"] }

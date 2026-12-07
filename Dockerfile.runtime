@@ -1,0 +1,6 @@
+# Prefer multi-stage Dockerfile. This runtime image expects prebuilt binaries in .build/
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY .build/broker .build/proxy .build/metakv .build/omexample .build/faultdrill /usr/local/bin/
+ENV RUST_LOG=info
+ENTRYPOINT ["/usr/local/bin/broker"]

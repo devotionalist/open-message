@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+.build/
+tmp/
+.DS_Store
+.cursor/
+# Process artifacts (docs/STRUCTURE.md): keep local only
+docs/implementation-plan.md
+docs/roles/
+docs/ops/records/

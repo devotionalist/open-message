@@ -1,0 +1,25 @@
+[package]
+name = "om-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "open-message Broker library"
+
+[dependencies]
+om-wire = { workspace = true }
+om-metadata = { workspace = true }
+om-ol = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+axum = { workspace = true }
+futures = { workspace = true }
+prometheus = { workspace = true }
+dashmap = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
