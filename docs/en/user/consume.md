@@ -1,0 +1,72 @@
+# Consume messages
+
+> Language: [中文](../../user/consume.md) | **English**
+
+## 1. Basic model
+
+| Concept | Meaning |
+|---|---|
+| Topic | One logical log (may be multi-shard/partition) |
+| Subscription | One consumption progress; **multiple subscriptions each get the full stream** (pub-sub) |
+| Consumer | A connection on a subscription |
+| Cursor | That subscription’s position (cluster-side); you advance it via Ack |
+
+```text
+Subscribe(topic, subscription, mode, initialPosition)
+→ Flow(permits)          # tell Broker how many it may push
+← Message …
+→ Ack / Flow again
+```
+
+With no `Flow` (permits=0) the Broker **will not** push messages.
+
+## 2. How to pick among four modes
+
+| Mode | Consumers | Order | Ack | Typical use |
+|---|---|---|---|---|
+| **Exclusive** | Exactly 1 | Global order within partition | Cumulative | Single-active pipeline |
+| **Failover** | Many; only active receives | Same as Exclusive | Cumulative | Ordered + consumer HA |
+| **Shared** | Many; competing | **No** global order | **Must** individual | Work queue, scale consumers |
+| **Key_Shared** | Many; sticky by key | **Same key ordered** | individual (per impl) | Parallel by user/order while keeping order |
+
+Selection pitfalls:
+
+- Want “multi-instance HA and global order” → Failover, not Shared.  
+- Using Shared but sending cumulative Ack → wrong; will lose or stall the cursor.  
+- Multi-subscription ≠ Shared; that is multiple groups each getting the full stream.
+
+## 3. Initial position
+
+| initialPosition | Behavior |
+|---|---|
+| Latest | Start from new messages after subscription create (common) |
+| Earliest | Start from the earliest retained message |
+
+Whether an existing subscription’s start can be changed: follow SDK/release notes.
+
+## 4. Ack and redelivery
+
+| Action | Notes |
+|---|---|
+| Ack | Processing done; cursor may advance / record in individual set |
+| Disconnect without Ack | Message may redeliver to another consumer (Shared) or same cursor (Exclusive/Failover) |
+| Nack / ackTimeout | If SDK supports: enter redelivery; may switch Consumer (Shared) |
+
+**at-least-once**: business handling must tolerate duplicates, or rely on produce idempotency + business dedupe keys.
+
+## 5. Failover notes
+
+- Only active receives; standby is connected but does not receive.  
+- After active disconnects, auto-switch to next priority consumer; brief empty window possible.  
+- Unacked messages redeliver to the new active.
+
+## 6. Key_Shared notes
+
+- Same key sticks to the same consumer (policy: sticky / auto_split, per SDK).  
+- Consumer add/remove may rebalance key ranges; brief duplication or delay possible during rebalance.  
+- Strategy for messages without a key: see release notes (do not assume).
+
+## 7. Next steps
+
+Errors and failover → [errors-and-retries.md](./errors-and-retries.md)  
+Duplication/loss bounds → [delivery-semantics.md](./delivery-semantics.md)

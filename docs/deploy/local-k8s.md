@@ -1,5 +1,7 @@
 # 本地 K8s 测试部署（hostPath CSI）
 
+> Language: **中文** | [English](../en/deploy/local-k8s.md)
+
 用于：**Chaos 故障测试**、**带流量运维演练**、**客户验收**。  
 
 一键部署与验收：

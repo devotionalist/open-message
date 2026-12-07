@@ -1,5 +1,7 @@
 # Runbook：缩容 Broker（可照做）
 
+> Language: **中文** | [English](../../en/ops/runbooks/scale-in.md)
+
 ## 步骤
 
 1. 查隔离护栏：

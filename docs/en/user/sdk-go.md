@@ -1,0 +1,78 @@
+# Go SDK (customer face)
+
+> Language: [中文](../../user/sdk-go.md) | **English**
+
+Spec: [../design/33-customer-usage.md](../design/33-customer-usage.md).  
+Official library: [open-message-client-go](../../../../open-message-client-go) (also Java / Rust / TypeScript sibling libraries).  
+Example: `examples/produce-consume`.
+
+## Install
+
+```bash
+go get github.com/devotionalist/open-message-client-go@latest
+```
+
+For local development you may:
+
+```text
+replace github.com/devotionalist/open-message-client-go => ../open-message-client-go
+```
+
+## Connect
+
+```go
+import om "github.com/devotionalist/open-message-client-go"
+
+c, err := om.Connect(ctx, om.Config{
+  ServiceURL: "proxy.example:6650", // production default Proxy; do not enumerate Brokers
+  AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
+  MaxPending: 1000,
+  MaxRetries: 8,
+})
+```
+
+`ServiceURL` is `host:port` (scheme `om://` is described in ops docs; SDK currently dials TCP).
+
+## Produce
+
+```go
+p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true) // last arg = idempotency
+ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
+// Only a Receipt (no error) counts as success; failures → errors-and-retries
+```
+
+While the same Owner is alive, with idempotency on, the same `sequence_id` does not double-append (M2). **Do not** claim exact-once after crash failover (see [delivery-semantics](./delivery-semantics.md)).
+
+## Consume
+
+```go
+co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
+_ = co.Flow(ctx, 10)
+msg, err := co.Receive(ctx)
+_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+```
+
+## Other languages
+
+| Language | Library | Example |
+|---|---|---|
+| Go | `open-message-client-go` | `examples/produce-consume` |
+| Java | `open-message-client-java` | `…/examples/ProduceConsume` |
+| Rust | `open-message-client-rust` | `examples/produce_consume` |
+| TypeScript | `open-message-client-typescript` | `examples/produce-consume.mts` |
+
+Four-language one-shot acceptance against local Broker (host port-forward `broker-0`; cannot resolve in-cluster Owner DNS):
+
+```bash
+./scripts/sdk-accept-all.sh
+```
+
+## Local K8s acceptance
+
+```bash
+./scripts/k8s-up.sh
+./scripts/k8s-customer-accept.sh   # in-cluster Go image → Proxy
+./scripts/sdk-accept-all.sh        # host-side four SDKs → broker-0
+```
+
+Expected output includes `customer-acceptance: PASS` / `sdk-accept-all: PASS`.

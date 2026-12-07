@@ -1,5 +1,7 @@
 # 错误与重试
 
+> Language: **中文** | [English](../en/user/errors-and-retries.md)
+
 切主与失败窗口说明（设计侧）：[../design/15-availability-failover-window.md](../design/15-availability-failover-window.md)。  
 错误码权威：[../design/21-wire-protocol.md](../design/21-wire-protocol.md) §5。
 

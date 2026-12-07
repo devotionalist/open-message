@@ -1,5 +1,7 @@
 # Broker 生命周期细章（加载 · 服务 · 卸载 · 自愈）
 
+> Language: **中文** | [English](../en/design/09-broker-lifecycle.md)
+
 通则：[00-principles.md](./00-principles.md)。关联：[05-routing-bundle.md](./05-routing-bundle.md)、[06-fencing-consistency.md](./06-fencing-consistency.md)。
 
 ## 1. 为何合理

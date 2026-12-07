@@ -1,5 +1,7 @@
 # 设计文档目录（L1–L4）
 
+> Language: **中文** | [English](../en/design/README.md)
+
 **总入口**：[../README.md](../README.md)（分层导航）。  
 **组织规则**：[../STRUCTURE.md](../STRUCTURE.md)。  
 本页只排 `docs/design/*`：**编号 ≠ 阅读顺序**；按层与域递进。

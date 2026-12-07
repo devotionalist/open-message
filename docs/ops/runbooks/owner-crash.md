@@ -1,5 +1,7 @@
 # Runbook：Owner 崩溃（冷切）
 
+> Language: **中文** | [English](../../en/ops/runbooks/owner-crash.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2。设计：[15](../../design/15-availability-failover-window.md)、[09](../../design/09-broker-lifecycle.md)、[11](../../design/11-ledger-recovery-deep.md)。演练：O7。
 
 ## 1. 症状

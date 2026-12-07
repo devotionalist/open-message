@@ -1,5 +1,7 @@
 # Proxy 细章
 
+> Language: **中文** | [English](../en/design/14-proxy.md)
+
 通则：[00-principles.md](./00-principles.md)。关联：[05-routing-bundle.md](./05-routing-bundle.md)、[08-client-backpressure.md](./08-client-backpressure.md)、[13-flows-and-diagrams.md](./13-flows-and-diagrams.md)。
 
 ## 1. 为何合理（含「为何需要」）

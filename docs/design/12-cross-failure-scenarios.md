@@ -1,5 +1,7 @@
 # 深挖：跨组件组合故障推演
 
+> Language: **中文** | [English](../en/design/12-cross-failure-scenarios.md)
+
 把 Ledger / Meta / Ownership / Client 串在一起，验证「可自愈」不是单章自说自话。
 
 ## 0. 为何合理

@@ -1,5 +1,7 @@
 # 测试策略：单元 · 流程 · 集成 · 故障 · 压力
 
+> Language: **中文** | [English](../en/design/31-test-strategy.md)
+
 故障/压力落点：`test/chaos`、`test/opsdrill`、`test/stress`；剧本要求见下文与 [32](./32-operations.md)。  
 部署面：[../deploy/local-k8s.md](../deploy/local-k8s.md)。  
 工程四性：[30-engineering-quality.md](./30-engineering-quality.md)。

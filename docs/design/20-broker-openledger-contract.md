@@ -1,5 +1,7 @@
 # Broker ↔ open-ledger 集成契约（已定）
 
+> Language: **中文** | [English](../en/design/20-broker-openledger-contract.md)
+
 上游权责：[19-open-ledger-integration.md](./19-open-ledger-integration.md)。  
 open-ledger API：其仓库 `docs/design.md`（Bookie API + Client quorum）。  
 合理性模板：[37](./37-design-rationale.md)。

@@ -1,5 +1,7 @@
 # 生产消息
 
+> Language: **中文** | [English](../en/user/produce.md)
+
 ## 1. 成功的定义
 
 | 结果 | 含义 | 你该怎么做 |

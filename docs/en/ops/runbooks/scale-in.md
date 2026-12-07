@@ -1,0 +1,18 @@
+# Runbook: scale-in Broker (follow-along)
+
+> Language: [中文](../../../ops/runbooks/scale-in.md) | **English**
+
+## Steps
+
+1. Check isolation guardrails:
+```bash
+TOKEN=dev-token
+kubectl -n open-message exec broker-0 -- wget -qO- \
+  --header="Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8080/admin/v1/brokers/scale-in-check?ns=default&after=1"
+# allowed=false forbids scaling to 1 (when min_brokers≥2)
+```
+2. `POST /admin/v1/brokers/drain` on the target node.  
+3. Confirm bundles appear in other nodes' `stats`.  
+4. `kubectl -n open-message scale statefulset/broker --replicas=N` (N≥min).  
+5. Verify no rogue owners; traffic recovers.

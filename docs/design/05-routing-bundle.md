@@ -1,5 +1,7 @@
 # 查找与路由：Bundle / Partition 细章
 
+> Language: **中文** | [English](../en/design/05-routing-bundle.md)
+
 主文档：§16。通则：[00-principles.md](./00-principles.md)。
 
 ## 1. 为何合理

@@ -1,5 +1,7 @@
 # Runbook：OL Meta 故障
 
+> Language: **中文** | [English](../../en/ops/runbooks/ol-meta-outage.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2；双 Meta：[27](../../design/27-dual-meta-ops.md)。
 
 ## 1. 症状

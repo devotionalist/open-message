@@ -1,5 +1,7 @@
 # 运维手册入口
 
+> Language: **中文** | [English](../en/ops/README.md)
+
 **层属 L5。** 文档总入口：[../README.md](../README.md)。  
 规格（L4）：[../design/32-operations.md](../design/32-operations.md)。  
 测试拓扑（非生产）：[../deploy/local-k8s.md](../deploy/local-k8s.md)。

@@ -1,5 +1,7 @@
 # Runbook：滚动升级
 
+> Language: **中文** | [English](../../en/ops/runbooks/rolling-upgrade.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §10。
 
 ## 1. 症状

@@ -1,5 +1,7 @@
 # 可用性：Broker 宕机/重启时的不可用窗口
 
+> Language: **中文** | [English](../en/design/15-availability-failover-window.md)
+
 关联：[06-fencing-consistency.md](./06-fencing-consistency.md)、[09-broker-lifecycle.md](./09-broker-lifecycle.md)、[14-proxy.md](./14-proxy.md)、[08-client-backpressure.md](./08-client-backpressure.md)。  
 合理性模板：[37](./37-design-rationale.md)。
 

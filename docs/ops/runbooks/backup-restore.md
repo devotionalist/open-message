@@ -1,5 +1,7 @@
 # Runbook：备份与恢复
 
+> Language: **中文** | [English](../../en/ops/runbooks/backup-restore.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §9。演练：O14。
 
 ## 1. 症状

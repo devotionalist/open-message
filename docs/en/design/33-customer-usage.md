@@ -1,0 +1,135 @@
+# Customer usage spec: what external docs must state clearly
+
+> Language: [中文](../../design/33-customer-usage.md) | **English**
+
+User-facing landing: [../user/README.md](../user/README.md).  
+Internal design (customers **must not** be required to read first): 08 / 14 / 15 / 18 / 21 / 23.
+
+**Purpose**: Ensure application teams can integrate from user docs + SDK alone; failover/retry/idempotency promises stay honest; forbid treating internal chapters as usage guides.
+
+---
+
+## 1. Doc layering
+
+| Layer | Audience | Landing | Forbid |
+|---|---|---|---|
+| **Usage guide** | App developers | `docs/user/*` | Depending on Bundle epoch, OL Meta, Bookie lists, Orphan, Standby streams |
+| **SDK / examples** | Same | Code repo `examples/` (once implemented) | Examples depending on undocumented behavior |
+| **Protocol reference** | SDK authors | [21](./21-wire-protocol.md) | Frame format as the only business onboarding material |
+| **Cluster ops** | Operators | [32](./32-operations.md) / ops | Mixing with application integration guides |
+
+Customer-role acceptance: **can send/receive in scope using only `docs/user` + SDK README**.
+
+---
+
+## 2. Minimum usage-guide TOC (must be written)
+
+| Chapter | Answers | User doc |
+|---|---|---|
+| Getting started | Where to connect, send one, receive one, Ack | [getting-started](../user/getting-started.md) |
+| Produce | Receipt, pending, how to enable idempotency | [produce](../user/produce.md) |
+| Consume | How to pick the four modes, Ack/Flow | [consume](../user/consume.md) |
+| Errors and retries | What retries, what failover looks like | [errors-and-retries](../user/errors-and-retries.md) |
+| Delivery semantics | at-least-once / idempotency stages / what it is not | [delivery-semantics](../user/delivery-semantics.md) |
+| Connect and auth | Proxy default, token/mTLS | getting-started §auth |
+| Limits and quotas | Message size, backpressure, quota full | produce / errors |
+
+Missing chapter ⇒ matching capability must not be labeled “customer-ready”.
+
+---
+
+## 3. External semantic promises (honesty table)
+
+Must appear in user docs (wording may be colloquial; **bounds must not widen**):
+
+| Stage | May tell customers | Must not say |
+|---|---|---|
+| **M1** | At-least-once; no Receipt = uncertain | Exact-once / exactly-once |
+| **M2** | With idempotency on: same `(producer_name, sequence_id)` does not double-append while the same Owner stays alive | Still exact-once after crash failover |
+| **M3** | With idempotency on: cross-Owner failover still dedupes acknowledged seq | “Default exactly-once with no config” |
+
+| Fact | User docs must acknowledge |
+|---|---|
+| Broker failover (crash) | Brief failure/timeout; app should retry; planned Drain near-transparent |
+| Receipt received | Reached Qa, readable; ≠ business processed once (unless idempotency in place) |
+| No Receipt | Uncertain; resend may duplicate (by stage) |
+| Multi-subscription | Multiple subscriptions on one topic = each group gets the full stream (pub-sub) |
+| Shared | No in-partition global order; requires individual ack |
+
+Authoritative detail: [23](./23-producer-idempotency.md), [15](./15-availability-failover-window.md), [18](./18-dispatch-modes.md).
+
+---
+
+## 4. Customer-visible contract (stable face)
+
+Applications should depend only on:
+
+| Item | Convention summary |
+|---|---|
+| Entry | **Production default via Proxy** (single service URL); direct Broker only for intranet/dev |
+| Lookup | Address changes via Lookup / SDK auto-refresh; do not hardcode Owner IP |
+| MessageID | `(ledgerId, entryId[, batchIndex])`; carried on Receipt |
+| Produce backpressure | `maxPending`; full → block or fail (SDK configurable) |
+| Consume backpressure | `Flow(permits)`; no permits → no push |
+| Subscription modes | Exclusive / Failover / Shared / Key_Shared |
+| Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
+| Auth | token or mTLS; failure codes clear |
+
+**Invisible / must not depend on**: ownership epoch, LedgerMeta, ensemble, orphan, Standby internal protocol, Admin forced ledger delete.
+
+---
+
+## 5. SDK default behavior (spec requirements)
+
+Once implemented, SDKs must satisfy (write into user docs “default behavior”):
+
+```text
+1. Connect: default Proxy URL; Connect carries protocol_version
+2. Retryable errors: bounded backoff + jitter (NotOwner / Timeout / Unavailable / disconnect)
+3. NotOwner / Fenced: do not hammer Send on the same connection; Lookup then migrate
+4. No Receipt: do not callback business “success”
+5. Idempotency: explicit enable; requires stable producer_name + monotonic sequence_id
+6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual
+```
+
+Bare protocol clients without default retry must be marked “advanced / bring your own retry” in docs.
+
+---
+
+## 6. Milestones and “customer-ready”
+
+| Stage | User-doc minimum |
+|---|---|
+| M1 | In-process/example send-recv; at-least-once; draft error classification |
+| M2 | Proxy connect notes; M2 idempotency bounds; Failover; error table and retries; example Produce→Consume→Ack |
+| M3 | Shared/Key_Shared selection guide; cross-failover idempotency; auth; batch/limit notes |
+
+External promises match [user/](../user/README.md); production grade in [36](./36-production-grade-bar.md).
+
+---
+
+## 7. Experience defects and gaps
+
+Customer ticket template: customer.md §8. Common bounce-backs:
+
+- Must read internal design chapters to integrate  
+- Docs say exactly-once but milestone not there  
+- Failover with no retry guidance  
+- Error codes not actionable  
+- Examples mismatch behavior  
+
+→ Experience ticket → fix `docs/user` / SDK / design change if needed (via audit).
+
+---
+
+## 8. Related docs
+
+| Doc | Purpose |
+|---|---|
+| [../user/README.md](../user/README.md) | Usage-guide entry |
+| [08](./08-client-backpressure.md) / [21](./21-wire-protocol.md) | Protocol and backpressure (SDK authors) |
+| [18](./18-dispatch-modes.md) | Dispatch semantics authority |
+| [23](./23-producer-idempotency.md) | Idempotency stages |
+| [14](./14-proxy.md) / [15](./15-availability-failover-window.md) | Proxy / failover window |
+| [32](./32-operations.md) | Ops (not the customer main path) |
+| [34](./34-architecture-goals.md) | Architecture definition and bounds of “user-transparent” |

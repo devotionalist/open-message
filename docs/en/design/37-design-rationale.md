@@ -1,0 +1,172 @@
+# Design rationale (mandatory)
+
+> Language: [中文](../../design/37-design-rationale.md) | **English**
+
+**Decided**: every **role design, flow design, component design, and feature design** must include a **rationale** in authoritative docs; without it, must not freeze and must not mark production-grade complete ([36](./36-production-grade-bar.md)).  
+Chat “because…” does not count; it must land in `docs/design/*` / `architecture` / `docs/user` (external semantics) at the matching place.
+
+Audit dimension: [28 §3.1](./28-design-audit-requirements.md).  
+Goal alignment: [34](./34-architecture-goals.md); hard constraints: [00](./00-principles.md).
+
+---
+
+## 0. Scope
+
+| Category | What counts as “one design” | Where rationale lives |
+|---|---|---|
+| **Responsibility boundaries** | Who does / does not in components/flows | [35](./35-component-roles.md); cross-role gates in L4 |
+| **Roles (within components)** | Proxy, Owner, Standby, AR, each Store… | [35](./35-component-roles.md) each role includes “why it exists”; chapters may deepen |
+| **Flows** | Every ID in [13](./13-flows-and-diagrams.md) catalog | This section or matching chapter “why sound” + diagram |
+| **Components** | Broker, Meta, Bookie, SDK… | Component chapter §“Why sound”; summary may be in 35 |
+| **Features** | Chapter capabilities (idempotency, Offload, four modes…) | That chapter §“Why sound”; cross-chapter features in 29 problem→solution table |
+
+---
+
+## 1. Minimum rationale template (must be checkable)
+
+Each design body must be able to answer (heading may be “Why sound” or equivalent):
+
+```text
+1. Problem to solve (if not done, who hurts, what breaks)
+2. Why this option (which of 00 hard constraints / 34 four goals)
+3. Explicitly rejected alternatives (at least 1) and why rejected
+4. Cost and accepted risks (windows, duplicates, ops burden, etc.)
+5. How to accept that “soundness holds” (tests/drills/invariants; may point to scenario IDs)
+```
+
+**Fail examples**: only “refer to Pulsar” with no problem; mechanisms only, no cost; no rejected alternative.
+
+**Pass intuition**: a reader can judge without reading implementation “why not dual-primary / why not move disks / why Proxy is mandatory.”
+
+---
+
+## 2. Specialized requirements by object type
+
+### 2.1 Role design
+
+| Role class | Must answer |
+|---|---|
+| Component roles | If this role did not exist, who would wrongly take the duty? What edges are forbidden? |
+
+### 2.2 Flow design
+
+| Must answer |
+|---|
+| Which invariant does this flow guard (single primary, Qa, unique tail, at-least-once…)? |
+| How are half-step failures compensated (00 §4)? |
+| How is user feel (transparent / retryable) explained (34 §4 / 33)? |
+
+### 2.3 Component design
+
+| Must answer |
+|---|
+| Where is authoritative state? Why not elsewhere? |
+| How does parallelism rise on scale-out; are historical message bodies moved (00 §5)? |
+| Does the OM/OL boundary violate [19](./19-open-ledger-integration.md)? |
+
+### 2.4 Feature design
+
+| Must answer |
+|---|
+| Milestone ownership and external promises honest (esp. idempotency)? |
+| Orthogonal to existing features or overlapping? How is overlap resolved? |
+| With the feature off by default, do hard constraints still hold? |
+
+---
+
+## 3. Relation to existing docs
+
+| Existing habit | Status |
+|---|---|
+| Chapter `## 1. Why sound` (01–09 etc.) | **Keep and treat as the pass template**; new chapters must be equal or stronger |
+| [29](./29-architecture-spec-catalog.md) problem→solution table | Feature/problem-level summary; **does not replace** full five questions in the chapter |
+| [13](./13-flows-and-diagrams.md) | Every flow ID needs a rationale pointer (this section or chapter) |
+| [35](./35-component-roles.md) | Every component role needs at least one sentence of “why it exists” |
+
+Older chapters missing “Why sound”: list as audit Important; must not claim production-grade freeze for that chapter until filled.
+
+---
+
+## 4. Gates
+
+| Gate | Condition |
+|---|---|
+| Design freeze | Every role/flow/component/feature in scope has rationale (this template’s five questions) |
+| Audit 28 §3.1 | No rationale = finding on the rationale dimension |
+| Production-grade 36 | “Complete” includes rationale; mechanism lists alone are not production-grade design |
+| New PR (design) | Checklist includes “wrote why sound / listed rejected alternatives” |
+
+---
+
+## 5. Architect self-check
+
+```text
+[ ] New component role → 35 includes rationale
+[ ] New flow → 13 registered + why this order/compensation
+[ ] New component → chapter or 35 includes authority placement reason
+[ ] New feature → chapter five questions + 29 table row (if new problem)
+[ ] Rejected alternatives written; costs written; acceptance pointers written
+```
+
+Missing matching L4 gates → must not claim production-grade; see [36](./36-production-grade-bar.md).
+
+---
+
+## 6. Component-role rationale (summary; detail [35](./35-component-roles.md))
+
+| Role | If absent | Why this function | Rejected alternative |
+|---|---|---|---|
+| **Proxy** | Address storms; hard to expose Owners on public net | Unified entry + forward; no durable messages | “Stateless ⇒ no gateway needed” |
+| **Owner** | Dual-write forks | Single-writer ordering + Qa Receipt | Multi-active successful writes |
+| **Standby** | Long cold-cut window | Warm-up shortens RTO; still Fence | Dual Primary |
+| **ManagedLedger** | Business entangled with storage | Only orchestrates chain + assigns order; Meta in OL | Broker self-manages LedgerMeta |
+| **OL Client/Bookie/AR** | No durability closed loop | Storage authority and under-replication repair | Rebuild AR inside Broker |
+| **Ownership/Index/Cursor Store** | State dies with process | External, movable, shardable | Broker-local authoritative disk |
+| **Dispatcher** | Four modes cannot unify | Multi-subscription semantics on one log | Separate storage per mode |
+| **SDK** | Users self-write retries, error-prone | Default retry + idempotency fields | Bare protocol as default |
+| **Admin/LoadManager** | Can only kill process to migrate | Controlled Unload/density | SSH-edit Meta |
+
+---
+
+## 7. Flow rationale (summary; diagrams in [13](./13-flows-and-diagrams.md))
+
+| ID | Flow | Guards | Why this order | Rejected alternative |
+|---|---|---|---|---|
+| P1 | Produce | Receipt only after Qa | Lookup→Owner→Append→Qa | Succeed before Qa |
+| C1 | Consume+Ack | Position external; permits backpressure | Push after Flow; Ack flushes Cursor | Push without permits |
+| F1 | Cold ownership switch | At most one primary; unique tail | Lease→Acquire→Fence→Recover→Ready | Old primary keeps writing successfully |
+| F2 | Drain/Unload | Planned nearly transparent | Stop writes before release | Default kill -9 |
+| R1 | Fence+Recover | Globally same lastEntryId | OL algorithm authoritative | Broker guesses Bookie local tail |
+| L1 | Three-step ledger roll | Cross-system non-atomic, compensable | Close/Create→then hang Index | Single CAS across OM+OL |
+| PX | Proxy path | User-transparent entry | Cached Lookup+forward | Apps enumerate Brokers |
+| ID | Idempotency | Retries do not duplicate (staged) | seq dedup; M3 into Meta | Default claim exactly-once |
+| WS | Promote | Shorten window, still single primary | Early detect+CAS+Fence | Wait full TTL or skip Fence |
+| OR | MarkOrphan | Prevent disk leak without false delete | Explicit mark+grace | Sample Index then delete |
+| OF | Offload | Hot path does not write object store | Unload after CLOSED; location in OL | Primary-write object store |
+| DM | Dual-Meta reconcile | Gaps discoverable in non-atomic world | Full-ref diff | Pretend two Metas are atomic |
+| UX | User-transparent | Apps do not manually fix cluster | SDK retry+Proxy | Require apps change Owner IP |
+| S1–S3/SI | Scale in/out | Add nodes raise concurrency without moving history | Migrate ownership / new ledgers | Move historical message bodies |
+
+---
+
+## 8. Feature rationale (aligned with [29](./29-architecture-spec-catalog.md))
+
+Feature-level “problem → why this solution” uses **29 §2** as catalog; each row’s chapter must have full five questions (or §1 template here).  
+New features: add a 29 row + chapter “Why sound” first, then implement.
+
+**Chapters already with `## 1. Why sound`** (01–09 etc.): treat as pass; audit spot-checks that five questions are complete.  
+**Only “why needed / goals”** (e.g. 14, 15, 23): next edit must upgrade to five-question template, or explicitly cite the matching row in this chapter.
+
+---
+
+## 9. Related docs
+
+| Doc | Use |
+|---|---|
+| [00](./00-principles.md) | Hard constraints and checklists |
+| [28](./28-design-audit-requirements.md) | Rationale-dimension audit |
+| [29](./29-architecture-spec-catalog.md) | Problem → solution catalog |
+| [13](./13-flows-and-diagrams.md) | Flows and diagrams |
+| [35](./35-component-roles.md) | Component roles |
+| [34](./34-architecture-goals.md) | Goal alignment |
+| [36](./36-production-grade-bar.md) | Production-grade includes design completeness |

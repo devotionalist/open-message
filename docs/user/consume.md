@@ -1,5 +1,7 @@
 # 消费消息
 
+> Language: **中文** | [English](../en/user/consume.md)
+
 ## 1. 基本模型
 
 | 概念 | 含义 |

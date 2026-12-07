@@ -1,5 +1,7 @@
 # 主存储：open-message ↔ open-ledger vs Pulsar/BookKeeper
 
+> Language: **中文** | [English](../en/design/17-storage-vs-bookkeeper.md)
+
 一句话：**语义对齐 BookKeeper；实现为独立仓 open-ledger。账本元数据由 open-ledger 自管，Broker 不参与。**
 
 **实现仓库**：[open-ledger](../../../open-ledger/)（Rust）。  

@@ -1,5 +1,7 @@
 # 投递语义（诚实承诺）
 
+> Language: **中文** | [English](../en/user/delivery-semantics.md)
+
 本页是对客户的**语义合同**。内部细节：[../design/23-producer-idempotency.md](../design/23-producer-idempotency.md)。
 
 ## 1. 一句话

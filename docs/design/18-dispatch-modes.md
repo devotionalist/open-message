@@ -1,5 +1,7 @@
 # 消费分发设计：常规消息分发模式
 
+> Language: **中文** | [English](../en/design/18-dispatch-modes.md)
+
 通则：[00-principles.md](./00-principles.md)。游标细节：[04-cursor-subscription.md](./04-cursor-subscription.md)。背压：[08-client-backpressure.md](./08-client-backpressure.md)。
 
 ## 0. 为何合理

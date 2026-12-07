@@ -1,5 +1,7 @@
 # 设计合理性说明（强制）
 
+> Language: **中文** | [English](../en/design/37-design-rationale.md)
+
 **已定**：凡**角色设计、流程设计、组件设计、功能设计**，必须在权威文档中给出**合理性说明**；无说明不得冻结、不得标生产级完成（[36](./36-production-grade-bar.md)）。  
 聊天里的「因为……」不算数，须落入 `docs/design/*` / `architecture` / `docs/user`（对外语义）对应落点。
 

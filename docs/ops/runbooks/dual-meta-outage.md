@@ -1,5 +1,7 @@
 # Runbook：双 Meta 同时故障
 
+> Language: **中文** | [English](../../en/ops/runbooks/dual-meta-outage.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2；[27](../../design/27-dual-meta-ops.md)。演练：O1 / O13。
 
 ## 1. 症状

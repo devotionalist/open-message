@@ -1,5 +1,7 @@
 # 设计审计要求
 
+> Language: **中文** | [English](../en/design/28-design-audit-requirements.md)
+
 通则：[00-principles.md](./00-principles.md)。  
 范围：`docs/architecture.md`、`docs/design/*`、`docs/deploy/*`，以及依赖仓 [open-ledger](../../../open-ledger/) 中与 Broker 契约相关的章节（至少 `docs/design.md` §3/§6.4/§9/§10）。
 

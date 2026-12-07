@@ -1,5 +1,7 @@
 # 深挖：Ledger 写路径、LAC、换 Ensemble
 
+> Language: **中文** | [English](../en/design/10-ledger-write-path.md)
+
 上游：[01-ledger.md](./01-ledger.md)。通则：[00-principles.md](./00-principles.md)。  
 **执行体**：quorum / fragment CAS 均在 **open-ledger Client** 内；Broker ManagedLedger 只调 Client 并维护 LAC/Receipt 语义。
 

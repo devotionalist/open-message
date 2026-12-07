@@ -1,5 +1,7 @@
 # Bookie 复制与 AutoRecovery
 
+> Language: **中文** | [English](../en/design/03-autorecovery.md)
+
 主文档：architecture §14。通则：[00-principles.md](./00-principles.md)。  
 **已定**：AutoRecovery **由 open-ledger 实现与运维**，open-message Broker **不实现 Auditor/Worker**。详见 [19-open-ledger-integration.md](./19-open-ledger-integration.md) 与 open-ledger `docs/design.md` §9。
 

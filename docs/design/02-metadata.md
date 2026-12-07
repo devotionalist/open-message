@@ -1,5 +1,7 @@
 # Metadata 细章（分片 · CAS · 租约 · 高并发）
 
+> Language: **中文** | [English](../en/design/02-metadata.md)
+
 主文档：§5、§13。通则：[00-principles.md](./00-principles.md)。  
 **范围（已定）**：本章只描述 **open-message 业务元数据**。单本 **LedgerMeta / Bookie 注册 / AutoRecovery** 由 [open-ledger](../../../open-ledger/) 自管，见 [19-open-ledger-integration.md](./19-open-ledger-integration.md)。
 

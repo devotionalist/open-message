@@ -1,5 +1,7 @@
 # 开发工程品质：高性能 · 高可用 · 高鲁棒 · 高复用
 
+> Language: **中文** | [English](../en/design/30-engineering-quality.md)
+
 设计规格：[29-architecture-spec-catalog.md](./29-architecture-spec-catalog.md)。  
 本文件规定：**实现时如何保证四性**；违反视为实现缺陷或设计缺口（不得静默牺牲正确性换「快」）。
 

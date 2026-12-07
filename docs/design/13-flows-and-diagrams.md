@@ -1,5 +1,7 @@
 # 端到端流程：设计图与时序图（总册）
 
+> Language: **中文** | [English](../en/design/13-flows-and-diagrams.md)
+
 **地位**：架构侧**流程与设计图权威总册**。细章可有局部图；与本册冲突时，以本册 + 该细章文字不变量为准，并开传播修正。  
 四目标：[34](./34-architecture-goals.md)。  
 **权责**：[19](./19-open-ledger-integration.md)、[20](./20-broker-openledger-contract.md)。

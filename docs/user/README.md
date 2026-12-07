@@ -1,5 +1,7 @@
 # open-message 使用说明
 
+> Language: **中文** | [English](../en/user/README.md)
+
 **层属 L5（客户落地）。** 文档总入口：[../README.md](../README.md)。  
 面向**应用开发者 / SDK 集成方**。规格门禁（L4）：[../design/33-customer-usage.md](../design/33-customer-usage.md)。  
 生产级：对外能力退出前本文档须达可集成标准（[../design/36-production-grade-bar.md](../design/36-production-grade-bar.md) §1.6）。  

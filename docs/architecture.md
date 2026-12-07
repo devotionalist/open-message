@@ -1,5 +1,7 @@
 # open-message 架构设计文档
 
+> Language: **中文** | [English](./en/architecture.md)
+
 **文档层属 L2（架构总览）。** 总入口与分层阅读：[README.md](./README.md)；组织规则：[STRUCTURE.md](./STRUCTURE.md)。  
 先读 L1（[design/00](./design/00-principles.md) / [34](./design/34-architecture-goals.md) / [37](./design/37-design-rationale.md)），细节进 L3 细章；本文件保持摘要与指针。
 

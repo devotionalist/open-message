@@ -1,5 +1,7 @@
 # 订阅与 Cursor 细章
 
+> Language: **中文** | [English](../en/design/04-cursor-subscription.md)
+
 主文档：§15。通则：[00-principles.md](./00-principles.md)。  
 **分发模式 / Dispatcher**（Exclusive·Failover·Shared·Key_Shared）：[18-dispatch-modes.md](./18-dispatch-modes.md)。
 

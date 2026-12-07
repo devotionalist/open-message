@@ -1,5 +1,7 @@
 # 多租户 / 配额 / 隔离 细章
 
+> Language: **中文** | [English](../en/design/07-multitenancy.md)
+
 主文档：§18。通则：[00-principles.md](./00-principles.md)。
 
 ## 1. 为何合理

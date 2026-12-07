@@ -1,5 +1,7 @@
 # Runbook：Bookie 故障
 
+> Language: **中文** | [English](../../en/ops/runbooks/bookie-down.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2。设计：[03](../../design/03-autorecovery.md)、[11](../../design/11-ledger-recovery-deep.md)。
 
 ## 1. 症状

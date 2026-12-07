@@ -1,5 +1,7 @@
 # 客户使用规格：对外说明必须写清什么
 
+> Language: **中文** | [English](../en/design/33-customer-usage.md)
+
 用户可读落盘：[../user/README.md](../user/README.md)。  
 内部设计（客户**不应**被要求先读）：08 / 14 / 15 / 18 / 21 / 23。
 

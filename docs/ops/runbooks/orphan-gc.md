@@ -1,5 +1,7 @@
 # Runbook：Orphan GC（可照做）
 
+> Language: **中文** | [English](../../en/ops/runbooks/orphan-gc.md)
+
 ## 原则
 
 - **禁止**抽样 Index 导出后直接删盘。  

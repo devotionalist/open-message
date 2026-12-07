@@ -4,8 +4,12 @@
 Broker **无消息权威盘**；消息体在 **open-ledger**（Bookie）；业务元数据在 **Oxia**（`/om/`，与 OL LedgerMeta `/open-ledger/` 隔离）。
 
 **实现语言：Rust**（Cargo workspace）。  
-**目标合同**：[docs/design/34-architecture-goals.md](./docs/design/34-architecture-goals.md)  
-**硬约束**：[docs/design/00-principles.md](./docs/design/00-principles.md)
+**文档（中文权威）**：[docs/README.md](./docs/README.md)  
+**Docs (English mirror)**：[docs/en/README.md](./docs/en/README.md)  
+**目标合同**：[docs/design/34-architecture-goals.md](./docs/design/34-architecture-goals.md) · [EN](./docs/en/design/34-architecture-goals.md)  
+**硬约束**：[docs/design/00-principles.md](./docs/design/00-principles.md) · [EN](./docs/en/design/00-principles.md)
+
+English docs under `docs/en/` mirror Chinese paths; Chinese remains authoritative for design invariants.
 
 ---
 

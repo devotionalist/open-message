@@ -1,0 +1,91 @@
+# Broker ↔ open-ledger integration contract (decided)
+
+> Language: [中文](../../design/20-broker-openledger-contract.md) | **English**
+
+Upstream duties: [19-open-ledger-integration.md](./19-open-ledger-integration.md).  
+open-ledger API: that repo’s `docs/design.md` (Bookie API + Client quorum).  
+Rationale template: [37](./37-design-rationale.md).
+
+## 0. Why this is sound
+
+| Q | A |
+|---|---|
+| Problem | If two-repo boundary is only verbal → ledgerId/ensemble/errors/Orphan will drift |
+| Choice | Written contract: id allocation/ensemble/Offload/MarkOrphan/error mapping all locked |
+| Rejected | Broker local id allocation; Broker maintains bookie list into Meta |
+| Cost | Client adapter layer must expose full API |
+| Acceptance | 20 §7 |
+
+## 1. Call relationship
+
+```text
+ManagedLedger (open-message)
+    │  open-ledger Client（Go adapter or official client）
+    ├── Create / Close / Fence / Recover / AddEntry / Read / Delete
+    ├── MarkOrphan(ledgerId)   // roll/attach permanently failed; see 22; writes OL Meta orphan mark
+    │       → write/read **open-ledger Metadata**（LedgerMeta）+ Bookie gRPC
+    └── then Cas this-repo LedgerIndex（id chain only）
+```
+
+**Decided**: Client API **must** expose `MarkOrphan`; Broker **banned** from self-scanning Bookie dirs to delete.
+
+Broker **does not** assemble quorum directly; always via Client. Bookie process is **openledgerd** (not this repo’s `cmd/bookie`).
+
+## 2. Who allocates ledgerId (decided)
+
+| Role | Duty |
+|---|---|
+| **open-ledger Client** | Allocates cluster-unique `ledgerId` (impl: Client calls OL Meta allocator / snowflake / sequence key; details in open-ledger) |
+| **Broker** | **Does not** locally generate authoritative id; after Create succeeds, takes `ledgerId` then writes LedgerIndex |
+
+Ban Broker and OL each allocating their own ids causing conflicts.
+
+## 3. Who chooses ensemble (decided)
+
+| Role | Duty |
+|---|---|
+| **open-ledger Client** | Chooses ensemble from E/Qw/Qa, bookie registry, affinity/isolation tags (if any); writes into **OL LedgerMeta.fragments** |
+| **Broker** | Only passes policy intent (e.g. namespace persistency E/Qw/Qa, isolation preference); **does not** maintain bookie lists into Meta itself |
+
+On write failure fragment change: Client changes ensemble and CAS **OL LedgerMeta**; Broker sees no detail, only AddEntry error/retry result.
+
+## 4. Where OffloadLocation hangs (decided)
+
+| Field | Location |
+|---|---|
+| **OffloadLocation** | **open-ledger LedgerMeta** (CLOSED only) |
+| LedgerIndex | **Does not store** OffloadLocation |
+
+Read path: Broker via Client Read; if offloaded, **open-ledger read path** fetches cold (or Client returns need-cold-read); Broker does not parse object URIs.  
+Upload job: M3 in open-ledger or side worker writes OL LedgerMeta; see [24-offload.md](./24-offload.md).  
+Orphan: Create not attached to chain → [22-orphan-gc.md](./22-orphan-gc.md).
+
+## 5. Error mapping (visible to Broker)
+
+| open-ledger / Client | Broker → Client (wire) | Meaning |
+|---|---|---|
+| Fenced | `Fenced` / retryable class | **Same Owner**: mini-roll per [03](./03-autorecovery.md); **non-Owner**: Lookup |
+| Sealed / closed | Trigger roll | Should change ledger |
+| Not enough Qa / timeout | `Timeout` / `Unavailable` | Uncertain; idempotency see [23](./23-producer-idempotency.md) |
+| Conflict entry | `Internal` / must not silently succeed | Same id different payload |
+| Meta Cas conflict | Retry inside Client; if surfaced → `Unavailable` | |
+| Insufficient Bookies / stuck IN_RECOVERY | `Unavailable` | Back off Recover; see [11](./11-ledger-recovery-deep.md) §3.1 |
+| Cannot choose ensemble | `Unavailable` | |
+
+Receipt **only** after Client confirms Qa durable; Broker must not Receipt early.
+
+## 6. Processes and ports (deploy)
+
+| Process | Repo | Notes |
+|---|---|---|
+| `openledgerd` | open-ledger | Bookie gRPC (default e.g. `:3181`) |
+| `openledger-autorecovery` | open-ledger | AR sidecar |
+| `broker` | open-message | Only Client connects to addresses above |
+| Oxia (or other) | May share cluster | **Key-prefix isolation** OM vs OL |
+
+## 7. Acceptance
+
+1. This repo has no `led/` LedgerMeta key; no `cmd/bookie`.  
+2. ledgerId returned by Create is consistent before/after writing Index.  
+3. Kill Bookie: Broker only sees Client errors; AR is not inside Broker.  
+4. After Index Cas permanently abandons attach, must call `MarkOrphan`; OL Meta shows orphan mark; no Broker local replica-delete bypass.  

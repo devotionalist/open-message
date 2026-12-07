@@ -1,5 +1,7 @@
 # 运维规格：安装 · 部署 · 扩缩容 · 演练 · 可观测 · 恢复
 
+> Language: **中文** | [English](../en/design/32-operations.md)
+
 Runbook 落盘目录：[../ops/README.md](../ops/README.md)。  
 演练要求见本文 §6；故障场景对照 [31](./31-test-strategy.md)。原始输出写本地 `tmp/ops-records/`，不进 docs。  
 本地测试拓扑：[../deploy/local-k8s.md](../deploy/local-k8s.md)（**非生产等价**）。

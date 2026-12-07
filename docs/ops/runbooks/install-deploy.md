@@ -1,5 +1,7 @@
 # Runbook：安装与首次部署
 
+> Language: **中文** | [English](../../en/ops/runbooks/install-deploy.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §2–§3。
 
 ## 1. 症状与指标

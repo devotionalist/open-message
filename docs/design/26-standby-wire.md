@@ -1,5 +1,7 @@
 # Warm Standby 同步协议（薄章；M3）
 
+> Language: **中文** | [English](../en/design/26-standby-wire.md)
+
 上游：[16-warm-standby.md](./16-warm-standby.md)、[21-wire-protocol.md](./21-wire-protocol.md)。  
 **能力必做**；排期在阶段一（优雅切主、重试、幂等、租约、滚本）达标之后。
 

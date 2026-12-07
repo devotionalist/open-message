@@ -1,5 +1,7 @@
 # open-message ↔ open-ledger 集成与权责（已定）
 
+> Language: **中文** | [English](../en/design/19-open-ledger-integration.md)
+
 通则：[00-principles.md](./00-principles.md)。对照 Pulsar/BK：[17-storage-vs-bookkeeper.md](./17-storage-vs-bookkeeper.md)。  
 open-ledger 设计：仓库内 `docs/design.md` / `docs/architecture.md`。
 

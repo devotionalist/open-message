@@ -1,5 +1,7 @@
 # Runbook：扩容
 
+> Language: **中文** | [English](../../en/ops/runbooks/scale-out.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §4。演练：O2/O4/O5/O6。
 
 ## 1. 症状

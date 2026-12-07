@@ -1,0 +1,105 @@
+# open-message ↔ open-ledger integration and duties (decided)
+
+> Language: [中文](../../design/19-open-ledger-integration.md) | **English**
+
+Principles: [00-principles.md](./00-principles.md). Vs Pulsar/BK: [17-storage-vs-bookkeeper.md](./17-storage-vs-bookkeeper.md).  
+open-ledger design: `docs/design.md` / `docs/architecture.md` in that repo.
+
+## 0. Why this is sound
+
+| Q | A |
+|---|---|
+| Problem | If Broker also manages a LedgerMeta copy → dual-write and AR/Recover forks |
+| Choice | OL self-manages ledger Meta/AR; OM only business Meta; Broker orchestrates via Client |
+| Rejected | Implement Bookie/AR in this repo; single CAS across OM+OL |
+| Cost | Three-step roll is non-atomic; needs MarkOrphan/reconciliation |
+| Acceptance | Chapter 19 bans; no `led/` in this repo, no `cmd/bookie` |
+
+## 1. Decided principles
+
+**open-ledger manages its own metadata; Broker does not participate.**  
+**Broker only manages open-message’s own metadata** (Ownership / logical log chain / Cursor / policy, etc.).
+
+Isomorphic with Pulsar:
+
+| Pulsar | This project |
+|---|---|
+| BookKeeper Metadata + AutoRecovery | **open-ledger** (storage metadata on Oxia etc. + AR) |
+| Pulsar Metadata + ManagedLedger | **open-message** Metadata + Broker ManagedLedger |
+| BK Client inside Broker | **open-ledger client** inside Broker |
+
+```text
+open-message Broker
+  ├── open-message Metadata（Oxia / OpenKV）
+  │     Ownership / LedgerIndex(chain) / Cursor / Broker Node / policy / Schema…
+  └── open-ledger Client
+        ├── gRPC → Bookie（entry bytes）
+        └── read/write open-ledger self-managed Metadata（LedgerMeta / registry / AR queue）
+              ▲
+              │ Broker does not write these keys directly
+```
+
+Full component role catalog (all roles inside/outside Broker): [35-component-roles.md](./35-component-roles.md).
+
+## 2. Duty table
+
+| Data / capability | Authority location | Who writes | What Broker does |
+|---|---|---|---|
+| Entry bytes, Journal | open-ledger Bookie | Bookie | Add/Read via Client |
+| Per-ledger **LedgerMeta** (E/Qw/Qa, state, fragments, lastEntryId, masterKey, **OffloadLocation?**) | **open-ledger Metadata** | **open-ledger Client** (Create/Close/Recover) | **Does not** write LedgerMeta into open-message Meta |
+| Bookie registry / heartbeat / underreplicated / AR election | **open-ledger Metadata** | Bookie / AR | Does not participate |
+| **AutoRecovery** | open-ledger (Auditor + Worker) | AR sidecar | Does not implement or schedule |
+| Topic→ledger **chain** (`ledgerIds[]`, `openLedgerId`) | **open-message Metadata · LedgerIndex** | **ManagedLedger** | Cas maintains chain |
+| Ownership / Cursor / subscription / NS policy | open-message Metadata | Broker | Own job |
+| Broker node registry | open-message Metadata · NodeStore | Broker | Own job |
+| Fence + Recover algorithm | open-ledger Client + its Metadata | Client executes | On Owner switch **calls** Client Recover/Close/Create, then updates LedgerIndex |
+| **MarkOrphan** | open-ledger LedgerMeta | **OL Client** | Call when attach-to-chain permanently fails; see [20](./20-broker-openledger-contract.md), [22](./22-orphan-gc.md); ban Broker self-scanning disks to delete |
+| OffloadLocation | open-ledger LedgerMeta | OL / offload worker | Broker does not write; read via Client |
+| ledgerId allocation / ensemble | open-ledger Client | Client | Only passes E/Qw/Qa etc. policy; see [20](./20-broker-openledger-contract.md) |
+
+## 3. Broker bans
+
+1. Persist ensemble / Qw/Qa / fragment / CLOSED.lastEntryId in open-message Metadata (that is open-ledger LedgerMeta).  
+2. Implement or deploy a second AutoRecovery parallel to open-ledger.  
+3. Use local disk as message WAL or authoritative ledger state.  
+4. Bypass Client and guess “local max entryId on some Bookie = ledger tail.”
+
+## 4. ManagedLedger interaction (conceptual)
+
+```text
+Produce:
+  Client.AddEntry(openLedgerId, …)     // open-ledger: write Bookie + touch its Meta when needed
+  success → Receipt; failure retry / roll by error
+
+Roll / ownership change:  **ordered three steps** (decided; see design/02 §3.1)
+  1. Client.Fence+Recover or Close(old)   // open-ledger Meta
+  2. Client.Create(new)                  // open-ledger Meta
+  3. Cas LedgerIndex attach new id       // only this step writes open-message Meta
+  Ban fantasizing “single atomic CasCloseAndAppend across OL Meta + OM Index”
+
+Consume:
+  Read LedgerIndex to locate (ledgerId, entryId) → Client.Read
+```
+
+`LedgerIndex.openStateHint` is a cache hint only; **authoritative OPEN/CLOSED is open-ledger LedgerMeta**.
+
+## 5. Metadata backends may separate
+
+| Use | Suggestion |
+|---|---|
+| open-message business Meta | `METADATA_BACKEND=oxia\|openkv` (this repo config) |
+| open-ledger ledger Meta | open-ledger’s own Oxia config (may share cluster with **different namespace/prefix** to avoid key clash) |
+
+Same Oxia cluster allowed; key-prefix isolation **required** (e.g. `/om/` vs `/open-ledger/`).
+
+## 6. Related chapters
+
+- Business Meta: [02](./02-metadata.md); AR and same-owner roll: [03](./03-autorecovery.md)  
+- Contract: [20](./20-broker-openledger-contract.md); Orphan: [22](./22-orphan-gc.md)  
+- Dual Meta reconciliation / face-split faults: [27](./27-dual-meta-ops.md)  
+
+## 7. Acceptance
+
+1. Kill Broker: open-ledger LedgerMeta / entries not lost; new Owner only calls Client Recover + reads this-repo Cursor/Index.  
+2. Kill Bookie: open-ledger AR repairs replicas; Broker has no AR code path.  
+3. After successful roll: open-message Index and open-ledger LedgerMeta ledgerId sets consistent (Index ⊆ created ledgers); no this-repo `led/` keys.  

@@ -1,5 +1,7 @@
 # 深挖：Fence、Recover、尾部收敛
 
+> Language: **中文** | [English](../en/design/11-ledger-recovery-deep.md)
+
 上游：[01-ledger.md](./01-ledger.md)、[06-fencing-consistency.md](./06-fencing-consistency.md)、[10-ledger-write-path.md](./10-ledger-write-path.md)。  
 **算法权威**：[open-ledger `docs/design.md` §6.4 Recover](../../../open-ledger/docs/design.md)（含全 fragment fence、`maxLac+1` 前向扫描、fence-on-read / BK #2614）。  
 **执行体**：Fence / Recover / CAS LedgerMeta **全部在 open-ledger Client**；Broker 只编排 `Client.Recover` 后 Cas 本仓 LedgerIndex。

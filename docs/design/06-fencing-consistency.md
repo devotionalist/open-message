@@ -1,5 +1,7 @@
 # 一致性与 Fencing 时序细章
 
+> Language: **中文** | [English](../en/design/06-fencing-consistency.md)
+
 主文档：§17。通则：[00-principles.md](./00-principles.md)。关联：[01-ledger.md](./01-ledger.md)、[02-metadata.md](./02-metadata.md)、[09-broker-lifecycle.md](./09-broker-lifecycle.md)。
 
 ## 1. 为何合理

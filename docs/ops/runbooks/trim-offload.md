@@ -1,5 +1,7 @@
 # Runbook：Trim / Offload
 
+> Language: **中文** | [English](../../en/ops/runbooks/trim-offload.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2。设计：[01](../../design/01-ledger.md) Trim、[24](../../design/24-offload.md)。
 
 ## 1. 症状

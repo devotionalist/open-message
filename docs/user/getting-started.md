@@ -1,5 +1,7 @@
 # 快速开始
 
+> Language: **中文** | [English](../en/user/getting-started.md)
+
 规格：[../design/33-customer-usage.md](../design/33-customer-usage.md)。
 
 ## 1. 你需要什么

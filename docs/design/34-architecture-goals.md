@@ -1,5 +1,7 @@
 # 架构目标：高可用 · 高并发 · 强数据一致性 · 故障/运维对用户无感
 
+> Language: **中文** | [English](../en/design/34-architecture-goals.md)
+
 硬约束：[00-principles.md](./00-principles.md)。  
 规格目录：[29-architecture-spec-catalog.md](./29-architecture-spec-catalog.md)。
 

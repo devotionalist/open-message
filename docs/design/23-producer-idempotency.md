@@ -1,5 +1,7 @@
 # 生产幂等（已定；分里程碑承诺）
 
+> Language: **中文** | [English](../en/design/23-producer-idempotency.md)
+
 上游：[08-client-backpressure.md](./08-client-backpressure.md)、[15-availability-failover-window.md](./15-availability-failover-window.md)、[21-wire-protocol.md](./21-wire-protocol.md)。  
 **客户可读摘要**（禁止超本文承诺）：[../user/delivery-semantics.md](../user/delivery-semantics.md)；规格门禁：[33-customer-usage.md](./33-customer-usage.md)。  
 合理性模板：[37](./37-design-rationale.md)。

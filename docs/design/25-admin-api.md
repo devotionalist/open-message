@@ -1,5 +1,7 @@
 # Admin / 控制面 API（薄章）
 
+> Language: **中文** | [English](../en/design/25-admin-api.md)
+
 上游：[05-routing-bundle.md](./05-routing-bundle.md)、[09-broker-lifecycle.md](./09-broker-lifecycle.md)、[07-multitenancy.md](./07-multitenancy.md)。
 
 ## 0. 为何合理

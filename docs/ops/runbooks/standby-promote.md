@@ -1,5 +1,7 @@
 # Runbook：热备升主（Promote）
 
+> Language: **中文** | [English](../../en/ops/runbooks/standby-promote.md)
+
 规格：[../../design/32-operations.md](../../design/32-operations.md) §8.2。设计：[16](../../design/16-warm-standby.md)、[15](../../design/15-availability-failover-window.md)、[06](../../design/06-fencing-consistency.md)。
 
 ## 1. 症状

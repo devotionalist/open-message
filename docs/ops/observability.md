@@ -1,5 +1,7 @@
 # 可观测性目录（骨架）
 
+> Language: **中文** | [English](../en/ops/observability.md)
+
 规格：[../design/32-operations.md](../design/32-operations.md) §7。  
 实现打点对齐开发 [30](../design/30-engineering-quality.md)。
 

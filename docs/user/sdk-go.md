@@ -1,5 +1,7 @@
 # Go SDK（客户面）
 
+> Language: **中文** | [English](../en/user/sdk-go.md)
+
 规格：[../design/33-customer-usage.md](../design/33-customer-usage.md)。  
 官方库：[open-message-client-go](../../../open-message-client-go)（另有 Java / Rust / TypeScript 兄弟库）。  
 示例：`examples/produce-consume`。

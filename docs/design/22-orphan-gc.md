@@ -1,5 +1,7 @@
 # Orphan ledger GC（已定）
 
+> Language: **中文** | [English](../en/design/22-orphan-gc.md)
+
 上游：[02-metadata.md](./02-metadata.md) §3.1、[12-cross-failure-scenarios.md](./12-cross-failure-scenarios.md)、[19-open-ledger-integration.md](./19-open-ledger-integration.md)。  
 执行仓：**open-ledger**（见其 `docs/design.md` §10）；本仓只定义**判定与协作**。  
 合理性模板：[37](./37-design-rationale.md)。

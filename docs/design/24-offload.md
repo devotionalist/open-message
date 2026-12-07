@@ -1,5 +1,7 @@
 # Ledger Offload（薄章；M3 实装）
 
+> Language: **中文** | [English](../en/design/24-offload.md)
+
 上游：[architecture §3](../architecture.md)、[20-broker-openledger-contract.md](./20-broker-openledger-contract.md)、[22-orphan-gc.md](./22-orphan-gc.md)。
 
 ## 0. 为何合理

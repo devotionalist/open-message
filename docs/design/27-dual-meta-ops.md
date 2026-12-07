@@ -1,5 +1,7 @@
 # 双 Meta 运维与对账（已定）
 
+> Language: **中文** | [English](../en/design/27-dual-meta-ops.md)
+
 合理性模板：[37](./37-design-rationale.md)。
 
 ## 0. 为何合理

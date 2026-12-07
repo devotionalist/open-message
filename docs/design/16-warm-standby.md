@@ -1,5 +1,7 @@
 # Warm Standby（热备 Broker）细章
 
+> Language: **中文** | [English](../en/design/16-warm-standby.md)
+
 上游问题：[15-availability-failover-window.md](./15-availability-failover-window.md)。  
 关联：[06-fencing-consistency.md](./06-fencing-consistency.md)、[09-broker-lifecycle.md](./09-broker-lifecycle.md)、[02-metadata.md](./02-metadata.md)、[01-ledger.md](./01-ledger.md)。
 

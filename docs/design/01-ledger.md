@@ -1,5 +1,7 @@
 # Ledger（账本）细章
 
+> Language: **中文** | [English](../en/design/01-ledger.md)
+
 主文档：§4。通则：[00-principles.md](./00-principles.md)。  
 **实现仓**：[open-ledger](../../../open-ledger/)（Rust Bookie / Journal / Client）。  
 **已定**：LedgerMeta 与 AutoRecovery 由 open-ledger **自管**；Broker 只维护 `LedgerIndex` 链。见 [19-open-ledger-integration.md](./19-open-ledger-integration.md)。

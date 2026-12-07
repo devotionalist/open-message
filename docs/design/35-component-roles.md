@@ -1,5 +1,7 @@
 # 组件角色与职能（架构权威）
 
+> Language: **中文** | [English](../en/design/35-component-roles.md)
+
 总览图：[../architecture.md](../architecture.md) §7；流程总册：[13](./13-flows-and-diagrams.md)；OM↔OL 权责：[19](./19-open-ledger-integration.md)。
 
 **目的**：把集群里**每一个角色**的职能写成可验收合同——做什么、不做什么、权威状态在哪、与谁协作。新增组件必须先在本文挂号。  

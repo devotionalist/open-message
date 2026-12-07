@@ -1,5 +1,7 @@
 # 架构设计规格目录
 
+> Language: **中文** | [English](../en/design/29-architecture-spec-catalog.md)
+
 本文回答：**架构设计遵循什么规格、有哪些、解决什么问题、如何解决、行业参考是什么**。  
 审计如何验收这些规格见 [28](./28-design-audit-requirements.md)。
 

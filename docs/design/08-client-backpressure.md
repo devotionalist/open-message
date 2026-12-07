@@ -1,5 +1,7 @@
 # 客户端协议与背压 细章
 
+> Language: **中文** | [English](../en/design/08-client-backpressure.md)
+
 主文档：§19。通则：[00-principles.md](./00-principles.md)。
 
 ## 1. 为何合理

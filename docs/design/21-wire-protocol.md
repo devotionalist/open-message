@@ -1,5 +1,7 @@
 # 客户端 / Proxy 二进制协议（已定骨架）
 
+> Language: **中文** | [English](../en/design/21-wire-protocol.md)
+
 细章配合：[08-client-backpressure.md](./08-client-backpressure.md)、[14-proxy.md](./14-proxy.md)。  
 目标：解锁 M2 真实 SDK + Proxy；语义与 architecture §19 一致。
 

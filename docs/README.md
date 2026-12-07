@@ -1,6 +1,9 @@
 # open-message 文档中心
 
-**唯一总入口。** 组织规则：[STRUCTURE.md](./STRUCTURE.md)。  
+> Language: **中文** | [English](./en/README.md)
+
+**唯一总入口（中文权威）。** 组织规则：[STRUCTURE.md](./STRUCTURE.md)。  
+英文镜像入口：[en/README.md](./en/README.md)。  
 不以聊天为权威；结论落入对应层正文。
 
 **产品定位**：超大规模 · 高并发 · 高可用 · 高吞吐消息系统；Broker/Proxy/Bookie/Meta **均可在线扩容**（不搬历史消息体）。仓库总览与核心能力见 [../README.md](../README.md)。
