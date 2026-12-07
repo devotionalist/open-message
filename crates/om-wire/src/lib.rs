@@ -39,6 +39,14 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Parsed frame plus original on-wire bytes (for proxy passthrough).
+#[derive(Debug, Clone)]
+pub struct RawFrame {
+    pub header: Header,
+    pub payload: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
 pub fn retryable(code: &str) -> bool {
     matches!(
         code,
@@ -68,12 +76,22 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     payload: &[u8],
 ) -> Result<()> {
     let buf = encode(header, payload)?;
-    w.write_all(&buf).await?;
-    w.flush().await?;
-    Ok(())
+    write_raw(w, &buf).await
+}
+
+pub async fn write_raw<W: AsyncWrite + Unpin>(w: &mut W, raw: &[u8]) -> Result<()> {
+    // No per-frame flush: TCP_NODELAY callers still get low latency from small writes.
+    w.write_all(raw).await.map_err(Into::into)
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame> {
+    let RawFrame {
+        header, payload, ..
+    } = read_raw_frame(r).await?;
+    Ok(Frame { header, payload })
+}
+
+pub async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawFrame> {
     let mut pref = [0u8; 7];
     r.read_exact(&mut pref).await?;
     let magic = u16::from_be_bytes([pref[0], pref[1]]);
@@ -96,7 +114,14 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame> {
     let header: Header = serde_json::from_slice(&body[2..2 + hlen])
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let payload = body[2 + hlen..].to_vec();
-    Ok(Frame { header, payload })
+    let mut raw = Vec::with_capacity(7 + total);
+    raw.extend_from_slice(&pref);
+    raw.extend_from_slice(&body);
+    Ok(RawFrame {
+        header,
+        payload,
+        raw,
+    })
 }
 
 #[cfg(test)]

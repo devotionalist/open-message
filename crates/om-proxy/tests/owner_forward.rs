@@ -1,0 +1,222 @@
+//! Proxy must Lookup Owner and forward Producer/Send there (not only bootstrap).
+
+use om_proxy::{Config, Proxy};
+use om_wire::{read_raw_frame, write_frame, Header};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::BufReader;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream};
+
+#[tokio::test]
+async fn producer_send_reaches_owner_not_bootstrap() {
+    let owner_hits = Arc::new(AtomicUsize::new(0));
+    let boot_data_hits = Arc::new(AtomicUsize::new(0));
+
+    let owner_addr = spawn_owner(Arc::clone(&owner_hits)).await;
+    let bootstrap = spawn_bootstrap(Arc::clone(&boot_data_hits), owner_addr).await;
+
+    let proxy = Proxy::new(Config {
+        listen_addr: "127.0.0.1:0".into(),
+        brokers: vec![bootstrap],
+        shutdown_grace: Duration::from_millis(200),
+        lookup_ttl: Duration::from_secs(30),
+    });
+    proxy.clone().start().await.unwrap();
+    let proxy_addr = proxy.listen_addr().unwrap();
+
+    let stream = TcpStream::connect(&proxy_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+
+    write_frame(
+        &mut w,
+        &hdr(
+            "Connect",
+            1,
+            json!({"protocolVersion": 1, "clientVersion": "t"}),
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_raw_frame(&mut r).await.unwrap().header.type_,
+        "Connected"
+    );
+
+    write_frame(
+        &mut w,
+        &hdr(
+            "Producer",
+            2,
+            json!({
+                "topic": "public/default/t1",
+                "producerName": "p",
+                "producerId": 7,
+                "enableIdempotency": false
+            }),
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_raw_frame(&mut r).await.unwrap().header.type_,
+        "ProducerSuccess"
+    );
+
+    write_frame(
+        &mut w,
+        &hdr("Send", 3, json!({"producerId": 7, "sequenceId": 1})),
+        b"hi",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_raw_frame(&mut r).await.unwrap().header.type_,
+        "SendReceipt"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        owner_hits.load(Ordering::SeqCst) >= 2,
+        "owner should see Producer + Send, got {}",
+        owner_hits.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        boot_data_hits.load(Ordering::SeqCst),
+        0,
+        "bootstrap must not receive Producer/Send"
+    );
+
+    proxy.stop().await;
+}
+
+fn hdr(type_: &str, request_id: u64, body: Value) -> Header {
+    Header {
+        type_: type_.into(),
+        request_id,
+        correlation: None,
+        broker_err: None,
+        body: Some(body),
+    }
+}
+
+async fn reply(w: &mut OwnedWriteHalf, type_: &str, request_id: u64, body: Option<Value>) {
+    let _ = write_frame(
+        w,
+        &Header {
+            type_: type_.into(),
+            request_id,
+            correlation: None,
+            broker_err: None,
+            body,
+        },
+        &[],
+    )
+    .await;
+}
+
+async fn spawn_owner(hits: Arc<AtomicUsize>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((c, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                let (r, mut w) = c.into_split();
+                let mut r = BufReader::new(r);
+                while let Ok(fr) = read_raw_frame(&mut r).await {
+                    match fr.header.type_.as_str() {
+                        "Connect" => {
+                            reply(&mut w, "Connected", fr.header.request_id, None).await;
+                        }
+                        "Producer" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let pid = fr
+                                .header
+                                .body
+                                .as_ref()
+                                .and_then(|b| b.get("producerId"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1);
+                            reply(
+                                &mut w,
+                                "ProducerSuccess",
+                                fr.header.request_id,
+                                Some(json!({"producerId": pid, "producerName": "p"})),
+                            )
+                            .await;
+                        }
+                        "Send" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            reply(
+                                &mut w,
+                                "SendReceipt",
+                                fr.header.request_id,
+                                Some(json!({
+                                    "producerId": 7,
+                                    "sequenceId": 1,
+                                    "ledgerId": 1,
+                                    "entryId": 0
+                                })),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_bootstrap(data_hits: Arc<AtomicUsize>, owner_url: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((c, _)) = listener.accept().await {
+            let data_hits = Arc::clone(&data_hits);
+            let owner_url = owner_url.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = c.into_split();
+                let mut r = BufReader::new(r);
+                while let Ok(fr) = read_raw_frame(&mut r).await {
+                    match fr.header.type_.as_str() {
+                        "Connect" => {
+                            reply(&mut w, "Connected", fr.header.request_id, None).await;
+                        }
+                        "Lookup" => {
+                            let topic = fr
+                                .header
+                                .body
+                                .as_ref()
+                                .and_then(|b| b.get("topic"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            reply(
+                                &mut w,
+                                "LookupResponse",
+                                fr.header.request_id,
+                                Some(json!({
+                                    "topic": topic,
+                                    "brokerUrl": owner_url
+                                })),
+                            )
+                            .await;
+                        }
+                        "Producer" | "Send" => {
+                            data_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
