@@ -7,6 +7,7 @@
 mod admin;
 mod cursor_flush;
 mod dispatcher;
+pub mod keys;
 mod loadmgr;
 mod managed;
 mod quota;
@@ -46,7 +47,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            broker_id: "broker-0".into(),
+            broker_id: keys::topic::DEFAULT_BROKER_ID.into(),
             advertise: "127.0.0.1:6650".into(),
             listen_addr: "127.0.0.1:6650".into(),
             admin_addr: "127.0.0.1:8080".into(),
@@ -77,55 +78,57 @@ pub struct BrokerDeps {
 /// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` via [`normalize_listen`].
 /// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `PERSIST_IDEM`.
 pub fn env_config() -> Config {
+    use keys::env;
     let mut c = Config::default();
-    if let Ok(v) = std::env::var("BROKER_ID") {
+    if let Ok(v) = std::env::var(env::BROKER_ID) {
         c.broker_id = v;
-    } else if let Ok(v) = std::env::var("HOSTNAME") {
+    } else if let Ok(v) = std::env::var(env::HOSTNAME) {
         c.broker_id = v;
     }
-    if let Ok(v) = std::env::var("ADVERTISE_ADDR") {
+    if let Ok(v) = std::env::var(env::ADVERTISE_ADDR) {
         c.advertise = v;
     } else {
-        c.advertise = format!("{}{}", c.broker_id, std::env::var("ADVERTISE_SUFFIX").unwrap_or_else(|_| ":6650".into()));
+        c.advertise = format!(
+            "{}{}",
+            c.broker_id,
+            std::env::var(env::ADVERTISE_SUFFIX)
+                .unwrap_or_else(|_| env::DEFAULT_ADVERTISE_SUFFIX.into())
+        );
     }
-    if let Ok(v) = std::env::var("LISTEN_ADDR") {
+    if let Ok(v) = std::env::var(env::LISTEN_ADDR) {
         c.listen_addr = normalize_listen(&v);
     }
-    if let Ok(v) = std::env::var("ADMIN_ADDR") {
+    if let Ok(v) = std::env::var(env::ADMIN_ADDR) {
         c.admin_addr = normalize_listen(&v);
     }
-    if let Ok(v) = std::env::var("AUTH_TOKEN") {
+    if let Ok(v) = std::env::var(env::AUTH_TOKEN) {
         c.auth_token = v;
     }
-    if let Ok(v) = std::env::var("OL_E") {
-        if let Ok(n) = v.parse() {
-            c.quorum.e = n;
-        }
+    if let Some(n) = env_parse(env::OL_E) {
+        c.quorum.e = n;
     }
-    if let Ok(v) = std::env::var("OL_QW") {
-        if let Ok(n) = v.parse() {
-            c.quorum.qw = n;
-        }
+    if let Some(n) = env_parse(env::OL_QW) {
+        c.quorum.qw = n;
     }
-    if let Ok(v) = std::env::var("OL_QA") {
-        if let Ok(n) = v.parse() {
-            c.quorum.qa = n;
-        }
+    if let Some(n) = env_parse(env::OL_QA) {
+        c.quorum.qa = n;
     }
-    if let Ok(v) = std::env::var("MIN_BOOKIES") {
-        if let Ok(n) = v.parse() {
-            c.min_bookies = n;
-        }
+    if let Some(n) = env_parse(env::MIN_BOOKIES) {
+        c.min_bookies = n;
     }
-    if let Ok(v) = std::env::var("MIN_BROKERS") {
-        if let Ok(n) = v.parse() {
-            c.min_brokers = n;
-        }
+    if let Some(n) = env_parse(env::MIN_BROKERS) {
+        c.min_brokers = n;
     }
-    if let Ok(v) = std::env::var("PERSIST_IDEM") {
-        c.persist_idem = v == "1" || v.eq_ignore_ascii_case("true");
+    if let Ok(v) = std::env::var(env::PERSIST_IDEM) {
+        c.persist_idem =
+            v == env::PERSIST_IDEM_ONE || v.eq_ignore_ascii_case(env::PERSIST_IDEM_TRUE);
     }
     c
+}
+
+/// Parse an env var as `T` when present and well-formed; otherwise `None`.
+fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
 /// Purpose: Expand `:port` listen forms to `0.0.0.0:port` for container/K8s binds.

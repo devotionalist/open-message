@@ -54,6 +54,40 @@ pub mod err {
     pub const UNSUPPORTED_VERSION: &str = "UnsupportedVersion";
 }
 
+/// Shared process environment variable names used by clients / proxy / tools.
+pub mod env {
+    pub const SERVICE_URL: &str = "OM_SERVICE_URL";
+    pub const BROKER: &str = "BROKER";
+    pub const TOPIC: &str = "OM_TOPIC";
+    pub const AUTH_TOKEN: &str = "OM_AUTH_TOKEN";
+    pub const SEND_PIPELINE: &str = "OM_SEND_PIPELINE";
+    pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
+    pub const DEFAULT_BROKER: &str = "DEFAULT_BROKER";
+}
+
+/// Subscribe `mode` string values (design 18 / 21).
+pub mod modes {
+    pub const EXCLUSIVE: &str = "Exclusive";
+    pub const FAILOVER: &str = "Failover";
+    pub const SHARED: &str = "Shared";
+    pub const KEY_SHARED: &str = "Key_Shared";
+}
+
+/// Default wire-body values when the client omits an optional field.
+pub mod defaults {
+    /// Subscribe body `subscription` when absent.
+    pub const SUBSCRIPTION: &str = "sub";
+    /// Connected body `serverVersion`.
+    pub const SERVER_VERSION: &str = "open-message/0.1-rust";
+}
+
+/// Local client/proxy failure messages reused across bins (not wire `broker_err` codes).
+pub mod client_msg {
+    pub const AUTH_FAILED: &str = "auth failed";
+    pub const OWNER_AUTH_FAILED: &str = "owner auth failed";
+    pub const FIRST_FRAME_MUST_BE_CONNECT: &str = "first frame must be Connect";
+}
+
 /// On-wire JSON body field names (camelCase, matching SDKs / design 21).
 ///
 /// Use with `body.get(fields::TOPIC)` and `json!({ (fields::TOPIC): topic })`.

@@ -4,6 +4,7 @@
 //! keys (`/om/`). Values are JSON [`WireMeta`] blobs with Oxia CAS versions
 //! mapped onto `LedgerMeta::meta_version`.
 
+use crate::{meta_state, ol_defaults, ol_kv};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use om_metadata::{Error as MetaError, OxiaKv};
 use open_ledger_client::{
@@ -52,7 +53,7 @@ impl OxiaLedgerMetaStore {
     /// 3. Log addr/prefix and return store with empty orphan cache.
     pub fn connect(addr: &str, prefix: &str) -> OlResult<Self> {
         let prefix = if prefix.is_empty() {
-            "/open-ledger/".to_string()
+            ol_defaults::OL_OXIA_PREFIX.to_string()
         } else if prefix.ends_with('/') {
             prefix.to_string()
         } else {
@@ -78,7 +79,14 @@ impl OxiaLedgerMetaStore {
     ///
     /// Steps: `full("led/{ledger_id}")`.
     fn led_key(&self, ledger_id: LedgerId) -> String {
-        self.full(&format!("led/{ledger_id}"))
+        self.full(&format!("{}/{ledger_id}", ol_kv::LED))
+    }
+
+    /// Oxia key for an orphan mark.
+    ///
+    /// Steps: `full("orphan/{ledger_id}")`.
+    fn orphan_key(&self, ledger_id: LedgerId) -> String {
+        self.full(&format!("{}/{ledger_id}", ol_kv::ORPHAN))
     }
 
     /// Blocking get that maps `NotFound` to `Ok(None)`.
@@ -116,7 +124,7 @@ impl OxiaLedgerMetaStore {
     /// Failure: non-conflict CAS errors; exhausted retries → `Internal`.
     /// Edge: unparseable value treated as `1`; `saturating_add` on overflow.
     pub fn alloc_ledger_id(&self) -> OlResult<LedgerId> {
-        let key = self.full("next-ledger-id");
+        let key = self.full(ol_kv::NEXT_LEDGER_ID);
         for _ in 0..32 {
             match self.get_raw(&key)? {
                 None => match self.cas_raw(&key, 0, b"2".to_vec()) {
@@ -146,8 +154,7 @@ impl OxiaLedgerMetaStore {
     /// 3. Always return `Ok(())`.
     pub fn mark_orphan(&self, ledger_id: LedgerId) -> OlResult<()> {
         self.orphans.lock().insert(ledger_id);
-        let key = self.full(&format!("orphan/{ledger_id}"));
-        let _ = self.cas_raw(&key, 0, b"1".to_vec());
+        let _ = self.cas_raw(&self.orphan_key(ledger_id), 0, b"1".to_vec());
         Ok(())
     }
 
@@ -160,7 +167,7 @@ impl OxiaLedgerMetaStore {
         if self.orphans.lock().contains(&ledger_id) {
             return Ok(true);
         }
-        Ok(self.get_raw(&self.full(&format!("orphan/{ledger_id}")))?.is_some())
+        Ok(self.get_raw(&self.orphan_key(ledger_id))?.is_some())
     }
 }
 
@@ -172,9 +179,9 @@ impl OxiaLedgerMetaStore {
 /// 3. `serde_json::to_vec`; map serialize errors to `Internal`.
 fn encode(meta: &LedgerMeta) -> OlResult<Vec<u8>> {
     let state = match meta.state {
-        MetaState::Open => "OPEN",
-        MetaState::InRecovery => "IN_RECOVERY",
-        MetaState::Closed => "CLOSED",
+        MetaState::Open => meta_state::OPEN,
+        MetaState::InRecovery => meta_state::IN_RECOVERY,
+        MetaState::Closed => meta_state::CLOSED,
     };
     let wire = WireMeta {
         ledger_id: meta.ledger_id,
@@ -209,9 +216,9 @@ fn decode(raw: &[u8], store_version: u64) -> OlResult<LedgerMeta> {
     let wire: WireMeta =
         serde_json::from_slice(raw).map_err(|e| OlError::Internal(format!("decode meta: {e}")))?;
     let state = match wire.state.as_str() {
-        "OPEN" => MetaState::Open,
-        "IN_RECOVERY" => MetaState::InRecovery,
-        "CLOSED" => MetaState::Closed,
+        meta_state::OPEN => MetaState::Open,
+        meta_state::IN_RECOVERY => MetaState::InRecovery,
+        meta_state::CLOSED => MetaState::Closed,
         other => {
             return Err(OlError::InvalidArgument(format!(
                 "unknown meta state {other}"

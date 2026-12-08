@@ -6,6 +6,7 @@
 //!   RUST_LOG          tracing filter
 
 use om_proxy::{Config, Proxy};
+use om_wire::env;
 use std::time::Duration;
 
 /// Purpose: Run the OM proxy process until SIGINT/SIGTERM-style ctrl-c.
@@ -23,13 +24,13 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    let listen = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| ":6650".into());
+    let listen = std::env::var(env::LISTEN_ADDR).unwrap_or_else(|_| ":6650".into());
     let listen = if listen.starts_with(':') {
         format!("0.0.0.0{listen}")
     } else {
         listen
     };
-    let brokers = std::env::var("DEFAULT_BROKER")
+    let brokers = std::env::var(env::DEFAULT_BROKER)
         .unwrap_or_else(|_| "127.0.0.1:6651".into())
         .split(',')
         .map(|s| s.trim().to_string())

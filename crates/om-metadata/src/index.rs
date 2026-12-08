@@ -58,22 +58,19 @@ impl Store {
                         if v.open_ledger_id == Some(new_id) {
                             return Ok(());
                         }
-                        v.open_ledger_id = Some(new_id);
-                        v.open_state_hint = Some("OPEN".into());
-                        (rec.version, v)
                     } else {
                         v.ledger_ids.push(new_id);
-                        v.open_ledger_id = Some(new_id);
-                        v.open_state_hint = Some("OPEN".into());
-                        (rec.version, v)
                     }
+                    v.open_ledger_id = Some(new_id);
+                    v.open_state_hint = Some(crate::open_hint::OPEN.into());
+                    (rec.version, v)
                 }
                 Err(Error::NotFound) => (
                     0,
                     LedgerIndexValue {
                         ledger_ids: vec![new_id],
                         open_ledger_id: Some(new_id),
-                        open_state_hint: Some("OPEN".into()),
+                        open_state_hint: Some(crate::open_hint::OPEN.into()),
                         ..Default::default()
                     },
                 ),
@@ -105,7 +102,7 @@ impl Store {
         let mut rec = get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await?;
         if rec.value.open_ledger_id == Some(closed_id) {
             rec.value.open_ledger_id = None;
-            rec.value.open_state_hint = Some("NONE".into());
+            rec.value.open_state_hint = Some(crate::open_hint::NONE.into());
         }
         cas_json(self.raw.as_ref(), &key, rec.version, &rec.value).await?;
         Ok(())

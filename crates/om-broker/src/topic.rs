@@ -1,5 +1,7 @@
 //! Topic naming: `tenant/namespace/topic` and the single-bundle id used today.
 
+use crate::keys::topic;
+
 /// Fully-qualified topic identity used for ownership, index, and wire frames.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TopicName {
@@ -9,6 +11,9 @@ pub struct TopicName {
 }
 
 impl TopicName {
+    /// Parse failure message when the string is not `tenant/namespace/topic`.
+    pub const PARSE_ERR: &str = "topic must be tenant/namespace/topic";
+
     /// Purpose: Parse `tenant/namespace/topic`; rejects empty segments or wrong arity.
     ///
     /// Steps:
@@ -18,7 +23,7 @@ impl TopicName {
     pub fn parse(s: &str) -> Result<Self, String> {
         let parts: Vec<_> = s.split('/').collect();
         if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-            return Err("topic must be tenant/namespace/topic".into());
+            return Err(Self::PARSE_ERR.into());
         }
         Ok(Self {
             tenant: parts[0].into(),
@@ -38,6 +43,6 @@ impl TopicName {
     ///
     /// Steps: return the static single-bundle id `00000000-ffffffff`.
     pub fn bundle_id(&self) -> &'static str {
-        "00000000-ffffffff"
+        topic::FULL_RANGE_BUNDLE
     }
 }

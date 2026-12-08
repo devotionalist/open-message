@@ -7,6 +7,7 @@
 use crate::admin::serve_admin;
 use crate::cursor_flush::CursorFlusher;
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
+use crate::keys::{fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
 use crate::quota::{allow_scale_in, Limiter, Policy};
@@ -14,7 +15,9 @@ use crate::topic::TopicName;
 use crate::{BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::OlClient;
-use om_wire::{err, fields, read_frame, types, write_frame, Frame, Header};
+use om_wire::{
+    defaults, env as wire_env, err, fields, modes, read_frame, types, write_frame, Frame, Header,
+};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
@@ -88,7 +91,7 @@ impl Broker {
             cfg,
             meta: deps.meta,
             ol: deps.ol,
-            status: Mutex::new("Serving".into()),
+            status: Mutex::new(status::SERVING.into()),
             owned: Mutex::new(HashMap::new()),
             topics: Mutex::new(HashMap::new()),
             seq_dedup: Mutex::new(HashMap::new()),
@@ -130,7 +133,7 @@ impl Broker {
                 &self.cfg.broker_id,
                 &BrokerNode {
                     addr: self.cfg.advertise.clone(),
-                    status: "Serving".into(),
+                    status: status::SERVING.into(),
                     last_heartbeat_at: self.meta.clock.now_unix_milli(),
                     ..Default::default()
                 },
@@ -202,12 +205,13 @@ impl Broker {
         let mut tick = tokio::time::interval(self.cfg.renew_every);
         loop {
             tick.tick().await;
-            if self.status.lock().as_str() != "Serving" && self.status.lock().as_str() != "Draining"
+            if self.status.lock().as_str() != status::SERVING
+                && self.status.lock().as_str() != status::DRAINING
             {
                 // still renew while draining until unload completes
             }
             let status = self.status.lock().clone();
-            if status == "Stopped" {
+            if status == status::STOPPED {
                 break;
             }
             let _ = self
@@ -259,10 +263,10 @@ impl Broker {
     pub async fn drain(&self) -> anyhow::Result<()> {
         {
             let mut st = self.status.lock();
-            if st.as_str() == "Draining" || st.as_str() == "Stopped" {
+            if st.as_str() == status::DRAINING || st.as_str() == status::STOPPED {
                 return Ok(());
             }
-            *st = "Draining".into();
+            *st = status::DRAINING.into();
         }
         self.accepting.store(false, Ordering::Relaxed);
         let _ = self
@@ -271,7 +275,7 @@ impl Broker {
                 &self.cfg.broker_id,
                 &BrokerNode {
                     addr: self.cfg.advertise.clone(),
-                    status: "Draining".into(),
+                    status: status::DRAINING.into(),
                     last_heartbeat_at: self.meta.clock.now_unix_milli(),
                     ..Default::default()
                 },
@@ -306,14 +310,14 @@ impl Broker {
         if let Some(tx) = self.stop_tx.lock().take() {
             let _ = tx.send(());
         }
-        *self.status.lock() = "Stopped".into();
+        *self.status.lock() = status::STOPPED.into();
         let _ = self
             .meta
             .put_node(
                 &self.cfg.broker_id,
                 &BrokerNode {
                     addr: self.cfg.advertise.clone(),
-                    status: "Stopped".into(),
+                    status: status::STOPPED.into(),
                     last_heartbeat_at: self.meta.clock.now_unix_milli(),
                     ..Default::default()
                 },
@@ -347,8 +351,8 @@ impl Broker {
     /// 4. On success, insert into `owned` and return the new epoch.
     /// 5. On `CasRejected`, bump `not_owner` and bail `"not owner"`; other metadata errors propagate.
     pub async fn ensure_owner(&self, tn: &TopicName) -> anyhow::Result<u64> {
-        if self.status.lock().as_str() != "Serving" {
-            anyhow::bail!("draining");
+        if self.status.lock().as_str() != status::SERVING {
+            anyhow::bail!("{}", fail::DRAINING);
         }
         let bk = format!("{}/{}", tn.namespace, tn.bundle_id());
         if let Some(o) = self.owned.lock().get(&bk) {
@@ -378,7 +382,7 @@ impl Broker {
             }
             Err(om_metadata::Error::CasRejected) => {
                 self.not_owner.fetch_add(1, Ordering::Relaxed);
-                anyhow::bail!("not owner")
+                anyhow::bail!("{}", fail::NOT_OWNER)
             }
             Err(e) => Err(e.into()),
         }
@@ -411,7 +415,7 @@ impl Broker {
             self.cfg.quorum,
         ));
         ml.load().await?;
-        let disp = Dispatcher::new(Arc::clone(&ml), Arc::clone(&self.meta), tn.clone(), "Exclusive");
+        let disp = Dispatcher::new(Arc::clone(&ml), Arc::clone(&self.meta), tn.clone(), modes::EXCLUSIVE);
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
             name: tn.clone(),
             ml,
@@ -627,7 +631,7 @@ impl Broker {
                 if self.ensure_owner(&tn).await.is_ok() {
                     Ok(self.cfg.advertise.clone())
                 } else {
-                    anyhow::bail!("unavailable")
+                    anyhow::bail!("{}", fail::UNAVAILABLE)
                 }
             }
         }
@@ -657,9 +661,9 @@ impl Broker {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
-        if self.status.lock().as_str() != "Serving" {
+        if self.status.lock().as_str() != status::SERVING {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("draining");
+            anyhow::bail!("{}", fail::DRAINING);
         }
         if idempotent && !producer_name.is_empty() {
             if self.cfg.persist_idem {
@@ -681,7 +685,7 @@ impl Broker {
         if !self.quota.backlog_ok(&tn.namespace) || !self.quota.allow_publish(&tn.namespace, payload.len())
         {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("quota");
+            anyhow::bail!("{}", fail::QUOTA);
         }
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
@@ -689,7 +693,7 @@ impl Broker {
         })?;
         if !rt.ml.ready() {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
-            anyhow::bail!("not ready");
+            anyhow::bail!("{}", fail::NOT_READY);
         }
         let (lid, eid) = rt.ml.append(payload).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
@@ -751,15 +755,15 @@ impl Broker {
         let owned = self.owned.lock().len();
         let status = self.status.lock().clone();
         json!({
-            "brokerId": self.cfg.broker_id,
-            "status": status,
-            "owned": owned,
-            "produceOk": self.produce_ok.load(Ordering::Relaxed),
-            "produceErr": self.produce_err.load(Ordering::Relaxed),
-            "notOwner": self.not_owner.load(Ordering::Relaxed),
-            "topics": self.topics.lock().len(),
-            "idempotentHit": self.idempotent_hit.load(Ordering::Relaxed),
-            "orphanMarked": self.orphan_marked.load(Ordering::Relaxed),
+            (stats_keys::BROKER_ID): self.cfg.broker_id,
+            (stats_keys::STATUS): status,
+            (stats_keys::OWNED): owned,
+            (stats_keys::PRODUCE_OK): self.produce_ok.load(Ordering::Relaxed),
+            (stats_keys::PRODUCE_ERR): self.produce_err.load(Ordering::Relaxed),
+            (stats_keys::NOT_OWNER): self.not_owner.load(Ordering::Relaxed),
+            (stats_keys::TOPICS): self.topics.lock().len(),
+            (stats_keys::IDEMPOTENT_HIT): self.idempotent_hit.load(Ordering::Relaxed),
+            (stats_keys::ORPHAN_MARKED): self.orphan_marked.load(Ordering::Relaxed),
         })
         .to_string()
     }
@@ -789,7 +793,7 @@ impl Broker {
         let mut next_cons = 1u64;
         // Bound in-flight Sends so one connection cannot unbounded-queue OL work.
         let send_limit = Arc::new(tokio::sync::Semaphore::new(
-            std::env::var("OM_SEND_PIPELINE")
+            std::env::var(wire_env::SEND_PIPELINE)
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(64),
@@ -812,7 +816,7 @@ impl Broker {
                         body: Some(json!({
                             (fields::PROTOCOL_VERSION): 1,
                             (fields::MAX_MESSAGE_SIZE): 5 << 20,
-                            (fields::SERVER_VERSION): "open-message/0.1-rust",
+                            (fields::SERVER_VERSION): defaults::SERVER_VERSION,
                         })),
                     };
                     if !self.cfg.auth_token.is_empty() && token != self.cfg.auth_token {
@@ -884,7 +888,7 @@ impl Broker {
                     let broker_err = match TopicName::parse(topic) {
                         Ok(tn) => match self.get_or_load_topic(&tn).await {
                             Ok(_) => None,
-                            Err(e) if e.to_string().contains("not owner") => Some(err::NOT_OWNER),
+                            Err(e) if e.to_string().contains(fail::NOT_OWNER) => Some(err::NOT_OWNER),
                             Err(_) => Some(err::UNAVAILABLE),
                         },
                         Err(_) => Some(err::INVALID_FRAME),
@@ -957,11 +961,11 @@ impl Broker {
                                 .await;
                             }
                             Err(e) => {
-                                let code = if e.to_string().contains("not owner") {
+                                let code = if e.to_string().contains(fail::NOT_OWNER) {
                                     err::NOT_OWNER
-                                } else if e.to_string().contains("draining") {
+                                } else if e.to_string().contains(fail::DRAINING) {
                                     err::UNAVAILABLE
-                                } else if e.to_string().contains("quota") {
+                                } else if e.to_string().contains(fail::QUOTA) {
                                     err::QUOTA_EXCEEDED
                                 } else {
                                     err::UNAVAILABLE
@@ -993,11 +997,11 @@ impl Broker {
                     let sub = body
                         .get(fields::SUBSCRIPTION)
                         .and_then(|v| v.as_str())
-                        .unwrap_or("sub");
+                        .unwrap_or(defaults::SUBSCRIPTION);
                     let mode = body
                         .get(fields::MODE)
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Exclusive");
+                        .unwrap_or(modes::EXCLUSIVE);
                     let mut cid = body
                         .get(fields::CONSUMER_ID)
                         .and_then(|v| v.as_u64())
@@ -1089,7 +1093,7 @@ impl Broker {
                             .await?;
                         }
                         Err(e) => {
-                            let code = if e.to_string().contains("not owner") {
+                            let code = if e.to_string().contains(fail::NOT_OWNER) {
                                 err::NOT_OWNER
                             } else {
                                 err::UNAVAILABLE

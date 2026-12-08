@@ -5,10 +5,12 @@
 //!   OM_TOPIC                  topic (default `public/default/demo`)
 //!   OM_AUTH_TOKEN             optional auth token
 
-use om_wire::{err, fields, read_frame, types, write_frame, Header};
+use om_wire::{client_msg, env, err, fields, read_frame, types, write_frame, Header};
 use serde_json::json;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
+
+const CLIENT_VERSION: &str = "omexample";
 
 /// Purpose: Minimal client demo — Connect, open a Producer, Send one payload.
 ///
@@ -20,11 +22,11 @@ use tokio::net::TcpStream;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
-    let addr = std::env::var("OM_SERVICE_URL")
-        .or_else(|_| std::env::var("BROKER"))
+    let addr = std::env::var(env::SERVICE_URL)
+        .or_else(|_| std::env::var(env::BROKER))
         .unwrap_or_else(|_| "127.0.0.1:6650".into());
-    let topic = std::env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/demo".into());
-    let auth = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
+    let topic = std::env::var(env::TOPIC).unwrap_or_else(|_| "public/default/demo".into());
+    let auth = std::env::var(env::AUTH_TOKEN).unwrap_or_default();
 
     let stream = TcpStream::connect(&addr).await?;
     let (r, mut w) = stream.into_split();
@@ -39,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
             broker_err: None,
             body: Some(json!({
                 (fields::PROTOCOL_VERSION): 1,
-                (fields::CLIENT_VERSION): "omexample",
+                (fields::CLIENT_VERSION): CLIENT_VERSION,
                 (fields::AUTH_TOKEN): auth,
             })),
         },
@@ -48,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let connected = read_frame(&mut r).await?;
     if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-        anyhow::bail!("auth failed");
+        anyhow::bail!("{}", client_msg::AUTH_FAILED);
     }
 
     write_frame(

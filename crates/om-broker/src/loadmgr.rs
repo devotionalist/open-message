@@ -78,8 +78,8 @@ impl LoadManager {
         SplitSuggestion {
             namespace: ns.into(),
             bundle_id: bundle_id.into(),
-            left: "00000000-7fffffff".into(),
-            right: "80000000-ffffffff".into(),
+            left: crate::keys::topic::SPLIT_LEFT.to_string(),
+            right: crate::keys::topic::SPLIT_RIGHT.to_string(),
             reason: "density/load threshold".into(),
         }
     }

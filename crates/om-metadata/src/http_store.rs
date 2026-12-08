@@ -1,6 +1,6 @@
 //! OpenKV (or compatible) HTTP CAS backend for [`RawStore`].
 
-use crate::{Error, RawStore, Result};
+use crate::{meta_http, Error, RawStore, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ impl RawStore for HttpStore {
         let resp = self
             .client
             .put(self.key_url(key))
-            .header("X-Expect-Version", expect_version.to_string())
+            .header(meta_http::EXPECT_VERSION, expect_version.to_string())
             .json(&KvPut {
                 value: B64.encode(value),
             })
@@ -92,7 +92,7 @@ impl RawStore for HttpStore {
         let resp = self
             .client
             .delete(self.key_url(key))
-            .header("X-Expect-Version", expect_version.to_string())
+            .header(meta_http::EXPECT_VERSION, expect_version.to_string())
             .send()
             .await
             .map_err(|e| Error::Other(e.into()))?;

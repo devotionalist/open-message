@@ -2,6 +2,17 @@
 //!
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
+use crate::keys::{admin, paths, policy, topic};
+
+/// Keep in sync with `PolicyBody` `#[serde(rename = ...)]` literals.
+const _POLICY_JSON_KEYS: &[&str] = &[
+    policy::PUBLISH_RATE_MSG,
+    policy::PUBLISH_RATE_BYTE,
+    policy::BACKLOG_BYTES,
+    policy::MIN_BROKERS,
+    policy::MIN_BOOKIES,
+    policy::ISOLATION_GROUP,
+];
 use crate::quota::Policy;
 use crate::server::Broker;
 use axum::extract::{Query, State};
@@ -22,26 +33,17 @@ use std::sync::Arc;
 /// 3. Hand the router to `axum::serve` (blocks for the lifetime of the admin task).
 pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> {
     let app = Router::new()
-        .route("/admin/v1/health", get(|| async { "ok" }))
-        .route("/admin/v1/stats", get(stats))
-        .route("/admin/v1/brokers/drain", post(drain))
-        .route("/admin/v1/brokers/scale-in-check", get(scale_in))
-        .route(
-            "/admin/v1/namespaces/{ns}/bundles/{bundle}/unload",
-            post(unload),
-        )
-        .route(
-            "/admin/v1/namespaces/{ns}/bundles/{bundle}/assign-standby",
-            post(assign_standby),
-        )
-        .route(
-            "/admin/v1/namespaces/{ns}/bundles/{bundle}/promote",
-            post(promote),
-        )
-        .route("/admin/v1/namespaces/{ns}/policies", put(put_policy))
-        .route("/admin/v1/topics/{*path}", put(topic_put).post(topic_post))
-        .route("/admin/v1/load/alerts", get(alerts))
-        .route("/metrics", get(metrics))
+        .route(paths::HEALTH, get(|| async { admin::HEALTH_OK }))
+        .route(paths::STATS, get(stats))
+        .route(paths::DRAIN, post(drain))
+        .route(paths::SCALE_IN_CHECK, get(scale_in))
+        .route(paths::UNLOAD, post(unload))
+        .route(paths::ASSIGN_STANDBY, post(assign_standby))
+        .route(paths::PROMOTE, post(promote))
+        .route(paths::POLICIES, put(put_policy))
+        .route(paths::TOPICS, put(topic_put).post(topic_post))
+        .route(paths::LOAD_ALERTS, get(alerts))
+        .route(paths::METRICS, get(metrics))
         .with_state(broker);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "admin listening");
@@ -60,10 +62,15 @@ fn auth_ok(broker: &Broker, headers: &HeaderMap) -> bool {
         return true;
     }
     headers
-        .get("Authorization")
+        .get(admin::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v == format!("Bearer {token}"))
+        .map(|v| v == format!("{}{token}", admin::BEARER_PREFIX))
         .unwrap_or(false)
+}
+
+/// 401 body shared by every auth-gated admin handler.
+fn unauthorized() -> (StatusCode, String) {
+    (StatusCode::UNAUTHORIZED, admin::UNAUTHORIZED.to_string())
 }
 
 /// Purpose: Return broker JSON counters for operators.
@@ -73,7 +80,7 @@ fn auth_ok(broker: &Broker, headers: &HeaderMap) -> bool {
 /// 2. Return [`Broker::stats_json`] as the response body.
 async fn stats(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     (StatusCode::OK, b.stats_json())
 }
@@ -86,10 +93,13 @@ async fn stats(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRes
 /// 3. Return `{"status":"draining"}`.
 async fn drain(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     let _ = b.drain().await;
-    (StatusCode::OK, r#"{"status":"draining"}"#.to_string())
+    (
+        StatusCode::OK,
+        json!({ (admin::STATUS): admin::STATUS_DRAINING }).to_string(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -110,14 +120,14 @@ async fn scale_in(
     Query(q): Query<ScaleQ>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
-    let ns = q.ns.unwrap_or_else(|| "default".into());
+    let ns = q.ns.unwrap_or_else(|| topic::DEFAULT_NS.into());
     let after = q.after.unwrap_or(0);
     let ok = b.can_scale_in(&ns, after);
     let body = json!({
-        "allowed": ok,
-        "minBrokers": b.policy(&ns).min_brokers,
+        (admin::ALLOWED): ok,
+        (admin::MIN_BROKERS): b.policy(&ns).min_brokers,
     })
     .to_string();
     let code = if ok {
@@ -139,10 +149,13 @@ async fn unload(
     axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     match b.unload_bundle(&ns, &bundle).await {
-        Ok(()) => (StatusCode::OK, r#"{"unloaded":true}"#.into()),
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::UNLOADED): true }).to_string(),
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -158,10 +171,13 @@ async fn assign_standby(
     axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     match b.assign_standby(&ns, &bundle).await {
-        Ok(()) => (StatusCode::OK, r#"{"standby":true}"#.into()),
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::STANDBY): true }).to_string(),
+        ),
         Err(e) => (StatusCode::CONFLICT, e.to_string()),
     }
 }
@@ -177,16 +193,20 @@ async fn promote(
     axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     match b.promote_standby(&ns, &bundle).await {
-        Ok(()) => (StatusCode::OK, r#"{"promoted":true}"#.into()),
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::PROMOTED): true }).to_string(),
+        ),
         Err(e) => (StatusCode::CONFLICT, e.to_string()),
     }
 }
 
 #[derive(Deserialize, Default)]
 struct PolicyBody {
+    // rename literals must match `crate::keys::policy::*` (serde needs literals).
     #[serde(default, rename = "PublishRateMsg")]
     publish_rate_msg: i64,
     #[serde(default, rename = "PublishRateByte")]
@@ -214,7 +234,7 @@ async fn put_policy(
     Json(body): Json<PolicyBody>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
     b.set_policy(
         &ns,
@@ -227,7 +247,7 @@ async fn put_policy(
             isolation_group: body.isolation_group,
         },
     );
-    (StatusCode::OK, r#"{"ok":true}"#.to_string())
+    (StatusCode::OK, json!({ (admin::OK): true }).to_string())
 }
 
 /// Purpose: Topic admin PUT—ensure partitioned topics exist/load on this broker.
@@ -244,20 +264,23 @@ async fn topic_put(
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
-    if let Some(base) = path.strip_suffix("/partitions") {
-        let n = q.get("n").and_then(|s| s.parse().ok()).unwrap_or(2);
+    if let Some(base) = path.strip_suffix(paths::TOPIC_PARTITIONS_SUFFIX) {
+        let n = q
+            .get(admin::QUERY_N)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
         let n = if n <= 0 { 2 } else { n };
         return match b.ensure_partitioned_topic(base, n).await {
             Ok(()) => (
                 StatusCode::OK,
-                json!({"partitions": n}).to_string(),
+                json!({ (admin::PARTITIONS): n }).to_string(),
             ),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
-    (StatusCode::NOT_FOUND, "not found".into())
+    (StatusCode::NOT_FOUND, admin::NOT_FOUND.into())
 }
 
 #[derive(Deserialize, Default)]
@@ -280,19 +303,23 @@ async fn topic_post(
     body: String,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
-    if let Some(topic) = path.strip_suffix("/orphans/reconcile") {
+    if let Some(topic) = path.strip_suffix(paths::TOPIC_ORPHANS_RECONCILE_SUFFIX) {
         let parsed: OrphanBody = serde_json::from_str(&body).unwrap_or_default();
         return match b.reconcile_orphans(topic, &parsed.candidates).await {
             Ok((marked, orphans)) => (
                 StatusCode::OK,
-                json!({"Marked": marked, "Orphans": orphans}).to_string(),
+                json!({
+                    (admin::MARKED): marked,
+                    (admin::ORPHANS): orphans
+                })
+                .to_string(),
             ),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
-    (StatusCode::NOT_FOUND, "not found".into())
+    (StatusCode::NOT_FOUND, admin::NOT_FOUND.into())
 }
 
 /// Purpose: Return load-manager density alerts as JSON.
@@ -302,9 +329,13 @@ async fn topic_post(
 /// 2. Serialize [`Broker::load_alerts`] (fallback `[]` on serialize failure).
 async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+        return unauthorized();
     }
-    (StatusCode::OK, serde_json::to_string(&b.load_alerts()).unwrap_or_else(|_| "[]".into()))
+    (
+        StatusCode::OK,
+        serde_json::to_string(&b.load_alerts())
+            .unwrap_or_else(|_| admin::EMPTY_JSON_ARRAY.into()),
+    )
 }
 
 /// Purpose: Expose broker stats under a Prometheus-friendly JSON envelope (no auth).
@@ -317,7 +348,7 @@ async fn metrics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
     (
         StatusCode::OK,
         Json(json!({
-            "broker": serde_json::from_str::<serde_json::Value>(&s).unwrap_or(json!({})),
+            (admin::BROKER): serde_json::from_str::<serde_json::Value>(&s).unwrap_or(json!({})),
         })),
     )
 }

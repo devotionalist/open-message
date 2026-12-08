@@ -9,7 +9,7 @@
 //! workers are not stalled on gRPC I/O.
 
 use crate::oxia_meta::OxiaLedgerMetaStore;
-use crate::{Error, OlClient, QuorumPolicy, Result};
+use crate::{err_tag, ol_defaults, ol_env, Error, OlClient, QuorumPolicy, Result};
 use async_trait::async_trait;
 use open_ledger_client::{
     advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie,
@@ -68,17 +68,18 @@ impl RemoteOl {
     /// 2. Resolve bookie ids from `BOOKIE_IDS` or host DNS labels; require equal lengths.
     /// 3. Delegate to [`Self::connect`].
     pub fn from_env() -> Result<Arc<Self>> {
-        let addrs = std::env::var("BOOKIE_ADDRS")
-            .map_err(|_| Error::Unavailable("BOOKIE_ADDRS required for remote OL".into()))?;
+        let addrs = std::env::var(ol_env::BOOKIE_ADDRS).map_err(|_| {
+            Error::Unavailable(format!("{} required for remote OL", ol_env::BOOKIE_ADDRS))
+        })?;
         let addrs: Vec<String> = addrs
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         if addrs.is_empty() {
-            return Err(Error::Unavailable("BOOKIE_ADDRS empty".into()));
+            return Err(Error::Unavailable(format!("{} empty", ol_env::BOOKIE_ADDRS)));
         }
-        let ids: Vec<BookieId> = match std::env::var("BOOKIE_IDS") {
+        let ids: Vec<BookieId> = match std::env::var(ol_env::BOOKIE_IDS) {
             Ok(v) => v
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -94,8 +95,10 @@ impl RemoteOl {
         };
         if ids.len() != addrs.len() {
             return Err(Error::Unavailable(format!(
-                "BOOKIE_IDS ({}) != BOOKIE_ADDRS ({})",
+                "{} ({}) != {} ({})",
+                ol_env::BOOKIE_IDS,
                 ids.len(),
+                ol_env::BOOKIE_ADDRS,
                 addrs.len()
             )));
         }
@@ -129,10 +132,11 @@ impl RemoteOl {
         .join()
         .map_err(|_| Error::Other("dial bookie thread panicked".into()))??;
 
-        let addr = std::env::var("OXIA_ADDR")
-            .or_else(|_| std::env::var("OL_OXIA_ADDR"))
-            .unwrap_or_else(|_| "oxia.open-ledger.svc.cluster.local:6648".into());
-        let prefix = std::env::var("OL_OXIA_PREFIX").unwrap_or_else(|_| "/open-ledger/".into());
+        let addr = std::env::var(ol_env::OXIA_ADDR)
+            .or_else(|_| std::env::var(ol_env::OL_OXIA_ADDR))
+            .unwrap_or_else(|_| ol_defaults::OXIA_ADDR.into());
+        let prefix = std::env::var(ol_env::OL_OXIA_PREFIX)
+            .unwrap_or_else(|_| ol_defaults::OL_OXIA_PREFIX.into());
         let metas = Arc::new(
             OxiaLedgerMetaStore::connect(&addr, &prefix)
                 .map_err(|e| Error::Unavailable(format!("oxia ledger meta: {e}")))?,
@@ -146,7 +150,7 @@ impl RemoteOl {
                 writers: Mutex::new(HashMap::new()),
                 orphans: Mutex::new(HashSet::new()),
                 offload: Mutex::new(HashMap::new()),
-                master_key: b"open-message-ol-key".to_vec(),
+                master_key: crate::ol_identity::MASTER_KEY.to_vec(),
             }),
         }))
     }
@@ -165,11 +169,11 @@ fn map_err(e: open_ledger_client::Error) -> Error {
         ErrorKind::Unauthorized | ErrorKind::Conflict => Error::Fenced,
         _ => {
             let s = e.to_string().to_lowercase();
-            if s.contains("fence") {
+            if s.contains(err_tag::FENCE) {
                 Error::Fenced
-            } else if s.contains("seal") || s.contains("closed") {
+            } else if s.contains(err_tag::SEAL) || s.contains(err_tag::CLOSED) {
                 Error::Sealed
-            } else if s.contains("not enough") || s.contains("unavailable") {
+            } else if s.contains(err_tag::NOT_ENOUGH) || s.contains(err_tag::UNAVAILABLE) {
                 Error::Unavailable(e.to_string())
             } else {
                 Error::Other(e.to_string())

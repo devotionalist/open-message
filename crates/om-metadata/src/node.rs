@@ -1,6 +1,6 @@
 //! Broker node registration keys under `node/broker/{id}`.
 
-use crate::{cas_json, get_json, node_key, BrokerNode, Error, Result, Store};
+use crate::{cas_json, get_json, meta_kv, node_key, BrokerNode, Error, Result, Store};
 
 impl Store {
     /// Upsert a broker node record (CAS with current version or create at 0).
@@ -23,10 +23,13 @@ impl Store {
     ///
     /// Steps: `list_prefix("node/broker/")` → strip prefix → return broker ids.
     pub async fn list_brokers(&self) -> Result<Vec<String>> {
-        let keys = self.raw.list_prefix("node/broker/").await?;
+        let keys = self.raw.list_prefix(meta_kv::NODE_BROKER_PREFIX).await?;
         Ok(keys
             .into_iter()
-            .filter_map(|k| k.strip_prefix("node/broker/").map(|s| s.to_string()))
+            .filter_map(|k| {
+                k.strip_prefix(meta_kv::NODE_BROKER_PREFIX)
+                    .map(|s| s.to_string())
+            })
             .collect())
     }
 }

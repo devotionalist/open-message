@@ -3,9 +3,11 @@
 //! One dispatcher per loaded topic reads the managed-ledger chain, applies flow
 //! permits, and pushes [`Delivered`] entries to the chosen consumer channel.
 
+use crate::keys::fail;
 use crate::managed::ManagedLedger;
 use crate::topic::TopicName;
 use om_metadata::{Position, Store};
+use om_wire::modes;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -72,7 +74,7 @@ impl Dispatcher {
             tn,
             state: Mutex::new(DispState {
                 mode: if mode.is_empty() {
-                    "Exclusive".into()
+                    modes::EXCLUSIVE.into()
                 } else {
                     mode.into()
                 },
@@ -123,18 +125,18 @@ impl Dispatcher {
             st.mode = mode_in;
         }
         match st.mode.as_str() {
-            "Exclusive" => {
+            modes::EXCLUSIVE => {
                 if !st.cons.is_empty() {
-                    return Err("busy");
+                    return Err(fail::BUSY);
                 }
                 st.cons.push(c);
                 st.active = 0;
             }
-            "Failover" => {
+            modes::FAILOVER => {
                 st.cons.push(c);
                 pick_active(&mut st);
             }
-            "Shared" | "Key_Shared" => st.cons.push(c),
+            modes::SHARED | modes::KEY_SHARED => st.cons.push(c),
             _ => {
                 st.cons = vec![c];
                 st.active = 0;
@@ -154,7 +156,7 @@ impl Dispatcher {
     pub fn unsubscribe(&self, id: u64) {
         let mut st = self.state.lock();
         st.cons.retain(|c| c.lock().id != id);
-        if st.mode == "Failover" {
+        if st.mode == modes::FAILOVER {
             pick_active(&mut st);
         }
         drop(st);
@@ -283,7 +285,7 @@ impl Dispatcher {
                 return false;
             }
             match st.mode.as_str() {
-                "Exclusive" | "Failover" => {
+                modes::EXCLUSIVE | modes::FAILOVER => {
                     if st.active < 0 || st.active as usize >= st.cons.len() {
                         return false;
                     }
@@ -297,7 +299,7 @@ impl Dispatcher {
                     }
                 }
             }
-            let base = if st.mode == "Exclusive" || st.mode == "Failover" {
+            let base = if st.mode == modes::EXCLUSIVE || st.mode == modes::FAILOVER {
                 st.cons[st.active as usize].clone()
             } else {
                 st.cons[0].clone()
@@ -342,7 +344,7 @@ impl Dispatcher {
             let mut st = self.state.lock();
             let mode = st.mode.clone();
             let chosen: Option<Arc<Mutex<ConsumerState>>> = match mode.as_str() {
-                "Exclusive" | "Failover" => {
+                modes::EXCLUSIVE | modes::FAILOVER => {
                     if st.active < 0 || st.active as usize >= st.cons.len() {
                         None
                     } else if st.cons[st.active as usize].lock().permits <= 0 {
@@ -351,7 +353,7 @@ impl Dispatcher {
                         Some(st.cons[st.active as usize].clone())
                     }
                 }
-                "Key_Shared" => pick_key_shared(&st, fnv1a32(&payload)),
+                modes::KEY_SHARED => pick_key_shared(&st, fnv1a32(&payload)),
                 _ => {
                     let n = st.cons.len();
                     if n == 0 {
@@ -386,7 +388,7 @@ impl Dispatcher {
                 };
                 g.tx.clone()
             };
-            if mode == "Exclusive" || mode == "Failover" {
+            if mode == modes::EXCLUSIVE || mode == modes::FAILOVER {
                 let pos = c.lock().read.clone();
                 for x in &st.cons {
                     let mut g = x.lock();

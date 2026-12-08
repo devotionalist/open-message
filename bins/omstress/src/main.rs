@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
-use om_wire::{err, fields, read_frame, types, write_frame, Header};
+use om_wire::{client_msg, env, err, fields, modes, read_frame, types, write_frame, Header};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +23,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
+
+const CLIENT_VERSION: &str = "omstress";
+const CLIENT_VERSION_CONSUME: &str = "omstress-consume";
+const ENV_REPORT: &str = "OM_REPORT";
+const ENV_OWNER_MAP: &str = "OM_OWNER_MAP";
+const ENV_MSG_COUNT: &str = "OM_MSG_COUNT";
+const ENV_MSG_BYTES: &str = "OM_MSG_BYTES";
+const ENV_CONCURRENCY: &str = "OM_CONCURRENCY";
+const ENV_PIPELINE: &str = "OM_PIPELINE";
+const ENV_CONSUME: &str = "OM_CONSUME";
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -81,18 +91,18 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let bootstrap = std::env::var("OM_SERVICE_URL")
-        .or_else(|_| std::env::var("BROKER"))
+    let bootstrap = std::env::var(env::SERVICE_URL)
+        .or_else(|_| std::env::var(env::BROKER))
         .unwrap_or_else(|_| "127.0.0.1:6650".into());
-    let topic = std::env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/stress".into());
-    let auth = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
-    let msg_count: u64 = env_u64("OM_MSG_COUNT", 20_000);
-    let msg_bytes: usize = env_u64("OM_MSG_BYTES", 256) as usize;
-    let concurrency: usize = env_u64("OM_CONCURRENCY", 8) as usize;
-    let pipeline: usize = env_u64("OM_PIPELINE", 32).max(1) as usize;
-    let do_consume = env_truthy("OM_CONSUME");
-    let report = std::env::var("OM_REPORT").ok().map(PathBuf::from);
-    let owner_map = parse_owner_map(std::env::var("OM_OWNER_MAP").unwrap_or_default());
+    let topic = std::env::var(env::TOPIC).unwrap_or_else(|_| "public/default/stress".into());
+    let auth = std::env::var(env::AUTH_TOKEN).unwrap_or_default();
+    let msg_count: u64 = env_u64(ENV_MSG_COUNT, 20_000);
+    let msg_bytes: usize = env_u64(ENV_MSG_BYTES, 256) as usize;
+    let concurrency: usize = env_u64(ENV_CONCURRENCY, 8) as usize;
+    let pipeline: usize = env_u64(ENV_PIPELINE, 32).max(1) as usize;
+    let do_consume = env_truthy(ENV_CONSUME);
+    let report = std::env::var(ENV_REPORT).ok().map(PathBuf::from);
+    let owner_map = parse_owner_map(std::env::var(ENV_OWNER_MAP).unwrap_or_default());
 
     let owner = lookup_owner(&bootstrap, &auth, &topic).await?;
     let target = rewrite_owner(&owner, &owner_map);
@@ -275,7 +285,7 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
             broker_err: None,
             body: Some(json!({
                 (fields::PROTOCOL_VERSION): 1,
-                (fields::CLIENT_VERSION): "omstress",
+                (fields::CLIENT_VERSION): CLIENT_VERSION,
                 (fields::AUTH_TOKEN): auth,
             })),
         },
@@ -284,7 +294,7 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     .await?;
     let connected = read_frame(&mut r).await?;
     if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-        bail!("auth failed");
+        bail!("{}", client_msg::AUTH_FAILED);
     }
     write_frame(
         &mut w,
@@ -428,7 +438,7 @@ where
                 broker_err: None,
                 body: Some(json!({
                     (fields::PROTOCOL_VERSION): 1,
-                    (fields::CLIENT_VERSION): "omstress",
+                    (fields::CLIENT_VERSION): CLIENT_VERSION,
                     (fields::AUTH_TOKEN): auth,
                 })),
             },
@@ -438,7 +448,7 @@ where
     }
     let connected = read_frame(r).await?;
     if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-        bail!("auth failed");
+        bail!("{}", client_msg::AUTH_FAILED);
     }
     {
         let mut wg = w.lock().await;
@@ -489,7 +499,7 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
             broker_err: None,
             body: Some(json!({
                 (fields::PROTOCOL_VERSION): 1,
-                (fields::CLIENT_VERSION): "omstress-consume",
+                (fields::CLIENT_VERSION): CLIENT_VERSION_CONSUME,
                 (fields::AUTH_TOKEN): auth,
             })),
         },
@@ -509,7 +519,7 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
                 (fields::TOPIC): topic,
                 (fields::SUBSCRIPTION): format!("stress-sub-{}", chrono_like()),
                 (fields::CONSUMER_ID): 1,
-                (fields::MODE): "Exclusive",
+                (fields::MODE): modes::EXCLUSIVE,
             })),
         },
         &[],

@@ -6,7 +6,15 @@
 //! - forwards data frames as raw wire bytes (no re-encode)
 //! - invalidates cache entries on `NotOwner` so clients recover after ownership moves
 
-use om_wire::{err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame};
+use om_wire::{
+    client_msg, err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame,
+};
+
+/// Connected `clientVersion` values this proxy sends on outbound Connects.
+mod client_version {
+    pub const LOOKUP: &str = "om-proxy-lookup";
+    pub const OWNER: &str = "om-proxy";
+}
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -338,14 +346,14 @@ impl Proxy {
 
         let connect = read_raw_frame(&mut cr).await?;
         if connect.header.type_ != types::CONNECT {
-            anyhow::bail!("first frame must be Connect");
+            anyhow::bail!("{}", client_msg::FIRST_FRAME_MUST_BE_CONNECT);
         }
         let connect_body = connect.header.body.clone();
         write_locked(&boot_w, &connect.raw).await?;
         let connected = read_raw_frame(&mut boot_r).await?;
         write_locked(&client_w, &connected.raw).await?;
         if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-            anyhow::bail!("auth failed");
+            anyhow::bail!("{}", client_msg::AUTH_FAILED);
         }
 
         let owners: OwnerConns = Arc::new(Mutex::new(HashMap::new()));
@@ -578,7 +586,7 @@ impl Proxy {
                 Some(connect_body.clone().unwrap_or_else(|| {
                     json!({
                         (fields::PROTOCOL_VERSION): 1,
-                        (fields::CLIENT_VERSION): "om-proxy-lookup",
+                        (fields::CLIENT_VERSION): client_version::LOOKUP,
                     })
                 })),
             ),
@@ -634,7 +642,7 @@ impl Proxy {
                     Some(connect_body.clone().unwrap_or_else(|| {
                         json!({
                             (fields::PROTOCOL_VERSION): 1,
-                            (fields::CLIENT_VERSION): "om-proxy",
+                            (fields::CLIENT_VERSION): client_version::OWNER,
                         })
                     })),
                 ),
@@ -644,7 +652,7 @@ impl Proxy {
         }
         let connected = read_raw_frame(&mut r).await?;
         if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-            anyhow::bail!("owner auth failed");
+            anyhow::bail!("{}", client_msg::OWNER_AUTH_FAILED);
         }
 
         let cw = Arc::clone(client_w);

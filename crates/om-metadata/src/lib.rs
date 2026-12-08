@@ -2,6 +2,7 @@
 //!
 //! Backends: in-memory (tests), Oxia (default), optional OpenKV HTTP.
 
+mod constants;
 mod cursor;
 mod http_store;
 mod idem;
@@ -11,6 +12,10 @@ mod node;
 mod ownership;
 mod oxia_store;
 mod types;
+
+pub use constants::{
+    backend, defaults as meta_defaults, env as meta_env, http as meta_http, kv as meta_kv, open_hint,
+};
 
 pub use cursor::*;
 pub use http_store::HttpStore;
@@ -113,31 +118,31 @@ impl Store {
 ///
 /// Steps: format `own/{ns}/{bundle_id}`.
 pub fn ownership_key(ns: &str, bundle_id: &str) -> String {
-    format!("own/{ns}/{bundle_id}")
+    format!("{}/{ns}/{bundle_id}", meta_kv::OWN)
 }
 /// Key for topic ledger index.
 ///
 /// Steps: format `idx/{tenant}/{ns}/{topic}`.
 pub fn index_key(tenant: &str, ns: &str, topic: &str) -> String {
-    format!("idx/{tenant}/{ns}/{topic}")
+    format!("{}/{tenant}/{ns}/{topic}", meta_kv::IDX)
 }
 /// Key for subscription cursor.
 ///
 /// Steps: format `cur/{tenant}/{ns}/{topic}/{sub}`.
 pub fn cursor_key(tenant: &str, ns: &str, topic: &str, sub: &str) -> String {
-    format!("cur/{tenant}/{ns}/{topic}/{sub}")
+    format!("{}/{tenant}/{ns}/{topic}/{sub}", meta_kv::CUR)
 }
 /// Key for broker node registration.
 ///
 /// Steps: format `node/broker/{broker_id}`.
 pub fn node_key(broker_id: &str) -> String {
-    format!("node/broker/{broker_id}")
+    format!("{}{broker_id}", meta_kv::NODE_BROKER_PREFIX)
 }
 /// Key for producer idempotency receipts.
 ///
 /// Steps: format `idem/{tenant}/{ns}/{topic}/{producer}`.
 pub fn idem_key(tenant: &str, ns: &str, topic: &str, producer: &str) -> String {
-    format!("idem/{tenant}/{ns}/{topic}/{producer}")
+    format!("{}/{tenant}/{ns}/{topic}/{producer}", meta_kv::IDEM)
 }
 
 /// Get JSON value + version from the raw store.
@@ -178,20 +183,21 @@ pub async fn cas_json<T: Serialize>(
 ///    `openkv` → [`HttpStore`] from `OPENKV_HTTP`.
 /// 3. Wrap in [`Store`] with [`SystemClock`].
 pub async fn open_from_env() -> Result<Store> {
-    let backend = std::env::var("METADATA_BACKEND")
-        .unwrap_or_else(|_| "oxia".into())
+    let backend = std::env::var(meta_env::METADATA_BACKEND)
+        .unwrap_or_else(|_| backend::OXIA.into())
         .to_lowercase();
     let raw: Arc<dyn RawStore> = match backend.as_str() {
-        "memory" => Arc::new(MemoryStore::new()),
-        "oxia" | "" => {
-            let addr = std::env::var("OXIA_ADDR")
-                .unwrap_or_else(|_| "oxia.open-ledger.svc.cluster.local:6648".into());
-            let prefix = std::env::var("OXIA_PREFIX").unwrap_or_else(|_| "/om/".into());
+        backend::MEMORY => Arc::new(MemoryStore::new()),
+        backend::OXIA | "" => {
+            let addr = std::env::var(meta_env::OXIA_ADDR)
+                .unwrap_or_else(|_| meta_defaults::OXIA_ADDR.into());
+            let prefix = std::env::var(meta_env::OXIA_PREFIX)
+                .unwrap_or_else(|_| meta_defaults::OXIA_PREFIX.into());
             Arc::new(OxiaStore::connect(&addr, &prefix)?)
         }
-        "openkv" => {
-            let url = std::env::var("OPENKV_HTTP")
-                .unwrap_or_else(|_| "http://127.0.0.1:19000".into());
+        backend::OPENKV => {
+            let url = std::env::var(meta_env::OPENKV_HTTP)
+                .unwrap_or_else(|_| meta_defaults::OPENKV_HTTP.into());
             tracing::warn!(%url, "METADATA_BACKEND=openkv using HTTP CAS");
             Arc::new(HttpStore::new(url))
         }

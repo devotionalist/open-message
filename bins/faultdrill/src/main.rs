@@ -18,7 +18,9 @@ use axum::extract::{Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use dashmap::DashSet;
-use om_wire::{err, fields, read_frame, retryable, types, write_frame, Header};
+use om_wire::{
+    client_msg, env, err, fields, modes, read_frame, retryable, types, write_frame, Header,
+};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +30,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+
+const ENV_DRILL_DURATION: &str = "DRILL_DURATION";
+const ENV_PRODUCE_EVERY: &str = "PRODUCE_EVERY";
+const ENV_STATS_ADDR: &str = "STATS_ADDR";
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 /// Ledger/entry identity used for receipt ⊆ consumed safety checks.
@@ -148,14 +154,16 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let bootstrap = std::env::var("OM_SERVICE_URL")
-        .or_else(|_| std::env::var("BROKER"))
+    let bootstrap = std::env::var(env::SERVICE_URL)
+        .or_else(|_| std::env::var(env::BROKER))
         .unwrap_or_else(|_| "127.0.0.1:6650".into());
-    let topic = std::env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/fault".into());
-    let auth = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
-    let duration = parse_duration(&std::env::var("DRILL_DURATION").unwrap_or_else(|_| "10m".into()))?;
-    let produce_every = parse_duration(&std::env::var("PRODUCE_EVERY").unwrap_or_else(|_| "80ms".into()))?;
-    let stats_addr = std::env::var("STATS_ADDR").unwrap_or_else(|_| ":9090".into());
+    let topic = std::env::var(env::TOPIC).unwrap_or_else(|_| "public/default/fault".into());
+    let auth = std::env::var(env::AUTH_TOKEN).unwrap_or_default();
+    let duration =
+        parse_duration(&std::env::var(ENV_DRILL_DURATION).unwrap_or_else(|_| "10m".into()))?;
+    let produce_every =
+        parse_duration(&std::env::var(ENV_PRODUCE_EVERY).unwrap_or_else(|_| "80ms".into()))?;
+    let stats_addr = std::env::var(ENV_STATS_ADDR).unwrap_or_else(|_| ":9090".into());
 
     let (tx, rx) = oneshot::channel();
     let drill = Arc::new(Drill {
@@ -457,7 +465,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                     (fields::TOPIC): d.topic,
                     (fields::SUBSCRIPTION): "faultdrill-sub",
                     (fields::CONSUMER_ID): 1,
-                    (fields::MODE): "Exclusive",
+                    (fields::MODE): modes::EXCLUSIVE,
                 })),
             },
             &[],
@@ -597,7 +605,7 @@ async fn connect<W: AsyncWriteExt + Unpin>(
     .await?;
     let connected = read_frame(r).await?;
     if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
-        bail!("auth failed");
+        bail!("{}", client_msg::AUTH_FAILED);
     }
     Ok(())
 }

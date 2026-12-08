@@ -145,7 +145,7 @@ impl ManagedLedger {
         let v = om_metadata::LedgerIndexValue {
             ledger_ids: vec![id],
             open_ledger_id: Some(id),
-            open_state_hint: Some("OPEN".into()),
+            open_state_hint: Some(om_metadata::open_hint::OPEN.into()),
             ..Default::default()
         };
         self.meta
@@ -169,7 +169,7 @@ impl ManagedLedger {
         let open_id = {
             let g = self.inner.lock();
             if !g.ready || g.fenced {
-                anyhow::bail!("topic not ready");
+                anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
             }
             g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?
         };

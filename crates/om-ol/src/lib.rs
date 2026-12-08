@@ -9,9 +9,14 @@
 //!
 //! Use [`open_from_env`] to pick the backend from environment variables.
 
+mod constants;
 mod oxia_meta;
 mod remote;
 
+pub use constants::{
+    defaults as ol_defaults, env as ol_env, err_tag, identity as ol_identity, kv as ol_kv,
+    meta_state,
+};
 pub use remote::RemoteOl;
 
 use async_trait::async_trait;
@@ -181,7 +186,7 @@ impl MemoryOl {
         Arc::new(Self {
             metas: Arc::new(MemoryMetaStore::default()),
             bookie: Arc::new(MemoryBookie::default()),
-            bookie_id: "b0".into(),
+            bookie_id: ol_identity::MEMORY_BOOKIE_ID.into(),
             next_id: AtomicU64::new(1),
             ens_start: AtomicU64::new(0),
             writers: Mutex::new(HashMap::new()),
@@ -208,9 +213,9 @@ impl MemoryOl {
     /// 3. `"seal"` / `"closed"` → [`Error::Sealed`]; otherwise [`Error::Other`].
     fn map_err(e: open_ledger_client::Error) -> Error {
         let s = e.to_string().to_lowercase();
-        if s.contains("fence") {
+        if s.contains(err_tag::FENCE) {
             Error::Fenced
-        } else if s.contains("seal") || s.contains("closed") {
+        } else if s.contains(err_tag::SEAL) || s.contains(err_tag::CLOSED) {
             Error::Sealed
         } else {
             Error::Other(e.to_string())
@@ -416,7 +421,7 @@ impl OlClient for MemoryOl {
 ///
 /// Failure: remote dial / Oxia connect errors from [`RemoteOl::from_env`].
 pub fn open_from_env() -> Result<Arc<dyn OlClient>> {
-    if std::env::var("BOOKIE_ADDRS").is_ok() {
+    if std::env::var(ol_env::BOOKIE_ADDRS).is_ok() {
         let remote = RemoteOl::from_env()?;
         tracing::info!("open-ledger remote client ready (open-ledger-client-rust GrpcBookie)");
         Ok(remote)

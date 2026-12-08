@@ -76,9 +76,12 @@ async fn dual_broker_not_owner() {
         .produce("public/default/fo", "p", 2, false, b"y")
         .await
         .is_err());
-    a.unload_bundle("default", "00000000-ffffffff")
-        .await
-        .unwrap();
+    a.unload_bundle(
+        om_broker::keys::topic::DEFAULT_NS,
+        om_broker::keys::topic::FULL_RANGE_BUNDLE,
+    )
+    .await
+    .unwrap();
     b.produce("public/default/fo", "p", 3, false, b"z")
         .await
         .unwrap();
