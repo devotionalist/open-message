@@ -5,7 +5,7 @@
 //!   OM_TOPIC                  topic (default `public/default/demo`)
 //!   OM_AUTH_TOKEN             optional auth token
 
-use om_wire::{read_frame, write_frame, Header};
+use om_wire::{err, fields, read_frame, types, write_frame, Header};
 use serde_json::json;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
@@ -33,63 +33,63 @@ async fn main() -> anyhow::Result<()> {
     write_frame(
         &mut w,
         &Header {
-            type_: "Connect".into(),
+            type_: types::CONNECT.into(),
             request_id: 1,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "protocolVersion": 1,
-                "clientVersion": "omexample",
-                "authToken": auth,
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): "omexample",
+                (fields::AUTH_TOKEN): auth,
             })),
         },
         &[],
     )
     .await?;
     let connected = read_frame(&mut r).await?;
-    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+    if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
         anyhow::bail!("auth failed");
     }
 
     write_frame(
         &mut w,
         &Header {
-            type_: "Producer".into(),
+            type_: types::PRODUCER.into(),
             request_id: 2,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "topic": topic,
-                "producerName": "p1",
-                "producerId": 1,
-                "enableIdempotency": true
+                (fields::TOPIC): topic,
+                (fields::PRODUCER_NAME): "p1",
+                (fields::PRODUCER_ID): 1,
+                (fields::ENABLE_IDEMPOTENCY): true
             })),
         },
         &[],
     )
     .await?;
     let prod = read_frame(&mut r).await?;
-    if let Some(err) = prod.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            anyhow::bail!("producer failed: {err}");
+    if let Some(code) = prod.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            anyhow::bail!("producer failed: {code}");
         }
     }
 
     write_frame(
         &mut w,
         &Header {
-            type_: "Send".into(),
+            type_: types::SEND.into(),
             request_id: 3,
             correlation: None,
             broker_err: None,
-            body: Some(json!({"producerId": 1, "sequenceId": 1})),
+            body: Some(json!({ (fields::PRODUCER_ID): 1, (fields::SEQUENCE_ID): 1 })),
         },
         b"hello-rust",
     )
     .await?;
     let fr = read_frame(&mut r).await?;
     println!("send => {} {:?}", fr.header.type_, fr.header.body);
-    if fr.header.type_ != "SendReceipt" {
+    if fr.header.type_ != types::SEND_RECEIPT {
         anyhow::bail!("expected SendReceipt, got {}", fr.header.type_);
     }
     Ok(())

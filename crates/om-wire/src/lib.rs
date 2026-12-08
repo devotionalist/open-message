@@ -15,6 +15,77 @@ pub const MAGIC: u16 = 0x4F4D;
 /// Current wire protocol version byte.
 pub const VERSION: u8 = 1;
 
+/// On-wire `Header.type` string values (JSON `"type"` field).
+///
+/// Keep these as `&'static str` so match arms and wire JSON stay aligned with
+/// Go `internal/wire` and official SDKs.
+pub mod types {
+    pub const CONNECT: &str = "Connect";
+    pub const CONNECTED: &str = "Connected";
+    pub const PING: &str = "Ping";
+    pub const PONG: &str = "Pong";
+    pub const LOOKUP: &str = "Lookup";
+    pub const LOOKUP_RESPONSE: &str = "LookupResponse";
+    pub const PRODUCER: &str = "Producer";
+    pub const PRODUCER_SUCCESS: &str = "ProducerSuccess";
+    pub const SEND: &str = "Send";
+    pub const SEND_RECEIPT: &str = "SendReceipt";
+    pub const SEND_ERROR: &str = "SendError";
+    pub const SUBSCRIBE: &str = "Subscribe";
+    pub const SUBSCRIBE_SUCCESS: &str = "SubscribeSuccess";
+    pub const FLOW: &str = "Flow";
+    pub const ACK: &str = "Ack";
+    pub const ACK_CUMULATIVE: &str = "AckCumulative";
+    pub const ACK_RESPONSE: &str = "AckResponse";
+    pub const MESSAGE: &str = "Message";
+}
+
+/// On-wire `Header.broker_err` / body `code` string values.
+pub mod err {
+    pub const OK: &str = "OK";
+    pub const NOT_OWNER: &str = "NotOwner";
+    pub const FENCED: &str = "Fenced";
+    pub const TIMEOUT: &str = "Timeout";
+    pub const UNAVAILABLE: &str = "Unavailable";
+    pub const QUOTA_EXCEEDED: &str = "QuotaExceeded";
+    pub const AUTH_FAILED: &str = "AuthFailed";
+    pub const CONSUMER_BUSY: &str = "ConsumerBusy";
+    pub const INVALID_FRAME: &str = "InvalidFrame";
+    pub const UNSUPPORTED_VERSION: &str = "UnsupportedVersion";
+}
+
+/// On-wire JSON body field names (camelCase, matching SDKs / design 21).
+///
+/// Use with `body.get(fields::TOPIC)` and `json!({ (fields::TOPIC): topic })`.
+pub mod fields {
+    pub const AUTH_TOKEN: &str = "authToken";
+    pub const PROTOCOL_VERSION: &str = "protocolVersion";
+    pub const CLIENT_VERSION: &str = "clientVersion";
+    pub const MAX_MESSAGE_SIZE: &str = "maxMessageSize";
+    pub const SERVER_VERSION: &str = "serverVersion";
+    pub const TOPIC: &str = "topic";
+    pub const BROKER_URL: &str = "brokerUrl";
+    pub const PRODUCER_NAME: &str = "producerName";
+    pub const ENABLE_IDEMPOTENCY: &str = "enableIdempotency";
+    pub const PRODUCER_ID: &str = "producerId";
+    pub const SEQUENCE_ID: &str = "sequenceId";
+    pub const LEDGER_ID: &str = "ledgerId";
+    pub const ENTRY_ID: &str = "entryId";
+    pub const SUBSCRIPTION: &str = "subscription";
+    pub const MODE: &str = "mode";
+    pub const CONSUMER_ID: &str = "consumerId";
+    pub const PRIORITY: &str = "priority";
+    pub const KEY_RANGES: &str = "keyRanges";
+    pub const FROM: &str = "from";
+    pub const TO: &str = "to";
+    pub const PERMITS: &str = "permits";
+    pub const CUMULATIVE: &str = "cumulative";
+    pub const INDIVIDUAL: &str = "individual";
+    pub const CODE: &str = "code";
+    pub const MESSAGE: &str = "message";
+    pub const REDELIVERY: &str = "redelivery";
+}
+
 /// Framing / I/O errors.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -68,11 +139,12 @@ pub struct RawFrame {
 /// Whether a broker error code is safe for client retry / failover.
 ///
 /// Steps: match `code` against the fixed retryable set
-/// (`NotOwner`, `Fenced`, `Timeout`, `Unavailable`, `QuotaExceeded`).
+/// ([`err::NOT_OWNER`], [`err::FENCED`], [`err::TIMEOUT`], [`err::UNAVAILABLE`],
+/// [`err::QUOTA_EXCEEDED`]).
 pub fn retryable(code: &str) -> bool {
     matches!(
         code,
-        "NotOwner" | "Fenced" | "Timeout" | "Unavailable" | "QuotaExceeded"
+        err::NOT_OWNER | err::FENCED | err::TIMEOUT | err::UNAVAILABLE | err::QUOTA_EXCEEDED
     )
 }
 
@@ -186,16 +258,16 @@ mod tests {
     #[tokio::test]
     async fn roundtrip() {
         let h = Header {
-            type_: "Connect".into(),
+            type_: types::CONNECT.into(),
             request_id: 1,
             correlation: None,
             broker_err: None,
-            body: Some(json!({"protocolVersion": 1})),
+            body: Some(json!({ (fields::PROTOCOL_VERSION): 1 })),
         };
         let buf = encode(&h, b"hi").unwrap();
         let mut cur = std::io::Cursor::new(buf);
         let fr = read_frame(&mut cur).await.unwrap();
-        assert_eq!(fr.header.type_, "Connect");
+        assert_eq!(fr.header.type_, types::CONNECT);
         assert_eq!(fr.payload, b"hi");
     }
 }

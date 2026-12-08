@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
-use om_wire::{read_frame, write_frame, Header};
+use om_wire::{err, fields, read_frame, types, write_frame, Header};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -269,46 +269,46 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     write_frame(
         &mut w,
         &Header {
-            type_: "Connect".into(),
+            type_: types::CONNECT.into(),
             request_id: 1,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "protocolVersion": 1,
-                "clientVersion": "omstress",
-                "authToken": auth,
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): "omstress",
+                (fields::AUTH_TOKEN): auth,
             })),
         },
         &[],
     )
     .await?;
     let connected = read_frame(&mut r).await?;
-    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+    if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
         bail!("auth failed");
     }
     write_frame(
         &mut w,
         &Header {
-            type_: "Lookup".into(),
+            type_: types::LOOKUP.into(),
             request_id: 2,
             correlation: None,
             broker_err: None,
-            body: Some(json!({"topic": topic})),
+            body: Some(json!({ (fields::TOPIC): topic })),
         },
         &[],
     )
     .await?;
     let fr = read_frame(&mut r).await?;
-    if let Some(err) = fr.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            bail!("lookup failed: {err}");
+    if let Some(code) = fr.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            bail!("lookup failed: {code}");
         }
     }
     let url = fr
         .header
         .body
         .as_ref()
-        .and_then(|b| b.get("brokerUrl"))
+        .and_then(|b| b.get(fields::BROKER_URL))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -362,11 +362,14 @@ async fn produce_worker(
                 write_frame(
                     &mut *wg,
                     &Header {
-                        type_: "Send".into(),
+                        type_: types::SEND.into(),
                         request_id: req,
                         correlation: None,
                         broker_err: None,
-                        body: Some(json!({"producerId": worker_id + 1, "sequenceId": seq})),
+                        body: Some(json!({
+                            (fields::PRODUCER_ID): worker_id + 1,
+                            (fields::SEQUENCE_ID): seq
+                        })),
                     },
                     payload,
                 )
@@ -384,8 +387,8 @@ async fn produce_worker(
         };
         stats.hist.record(started.elapsed().as_micros() as u64);
         match fr.header.type_.as_str() {
-            "SendReceipt" => stats.ok += 1,
-            "SendError" => {
+            types::SEND_RECEIPT => stats.ok += 1,
+            types::SEND_ERROR => {
                 stats.err += 1;
                 tracing::warn!(body=?fr.header.body, err=?fr.header.broker_err, "send error");
             }
@@ -419,14 +422,14 @@ where
         write_frame(
             &mut *wg,
             &Header {
-                type_: "Connect".into(),
+                type_: types::CONNECT.into(),
                 request_id: 1,
                 correlation: None,
                 broker_err: None,
                 body: Some(json!({
-                    "protocolVersion": 1,
-                    "clientVersion": "omstress",
-                    "authToken": auth,
+                    (fields::PROTOCOL_VERSION): 1,
+                    (fields::CLIENT_VERSION): "omstress",
+                    (fields::AUTH_TOKEN): auth,
                 })),
             },
             &[],
@@ -434,7 +437,7 @@ where
         .await?;
     }
     let connected = read_frame(r).await?;
-    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+    if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
         bail!("auth failed");
     }
     {
@@ -442,15 +445,15 @@ where
         write_frame(
             &mut *wg,
             &Header {
-                type_: "Producer".into(),
+                type_: types::PRODUCER.into(),
                 request_id: 2,
                 correlation: None,
                 broker_err: None,
                 body: Some(json!({
-                    "topic": topic,
-                    "producerName": format!("stress-{producer_id}"),
-                    "producerId": producer_id,
-                    "enableIdempotency": false,
+                    (fields::TOPIC): topic,
+                    (fields::PRODUCER_NAME): format!("stress-{producer_id}"),
+                    (fields::PRODUCER_ID): producer_id,
+                    (fields::ENABLE_IDEMPOTENCY): false,
                 })),
             },
             &[],
@@ -458,9 +461,9 @@ where
         .await?;
     }
     let prod = read_frame(r).await?;
-    if let Some(err) = prod.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            bail!("producer failed: {err}");
+    if let Some(code) = prod.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            bail!("producer failed: {code}");
         }
     }
     Ok(())
@@ -480,14 +483,14 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
     write_frame(
         &mut w,
         &Header {
-            type_: "Connect".into(),
+            type_: types::CONNECT.into(),
             request_id: 1,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "protocolVersion": 1,
-                "clientVersion": "omstress-consume",
-                "authToken": auth,
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): "omstress-consume",
+                (fields::AUTH_TOKEN): auth,
             })),
         },
         &[],
@@ -498,24 +501,24 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
     write_frame(
         &mut w,
         &Header {
-            type_: "Subscribe".into(),
+            type_: types::SUBSCRIBE.into(),
             request_id: 2,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "topic": topic,
-                "subscription": format!("stress-sub-{}", chrono_like()),
-                "consumerId": 1,
-                "mode": "Exclusive",
+                (fields::TOPIC): topic,
+                (fields::SUBSCRIPTION): format!("stress-sub-{}", chrono_like()),
+                (fields::CONSUMER_ID): 1,
+                (fields::MODE): "Exclusive",
             })),
         },
         &[],
     )
     .await?;
     let sub = read_frame(&mut r).await?;
-    if let Some(err) = sub.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            bail!("subscribe failed: {err}");
+    if let Some(code) = sub.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            bail!("subscribe failed: {code}");
         }
     }
 
@@ -526,11 +529,11 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
         write_frame(
             &mut *wg,
             &Header {
-                type_: "Flow".into(),
+                type_: types::FLOW.into(),
                 request_id: 0,
                 correlation: None,
                 broker_err: None,
-                body: Some(json!({"consumerId": 1, "permits": 10_000})),
+                body: Some(json!({ (fields::CONSUMER_ID): 1, (fields::PERMITS): 10_000 })),
             },
             &[],
         )
@@ -545,11 +548,11 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
             if write_frame(
                 &mut *wg,
                 &Header {
-                    type_: "Flow".into(),
+                    type_: types::FLOW.into(),
                     request_id: 0,
                     correlation: None,
                     broker_err: None,
-                    body: Some(json!({"consumerId": 1, "permits": 2000})),
+                    body: Some(json!({ (fields::CONSUMER_ID): 1, (fields::PERMITS): 2000 })),
                 },
                 &[],
             )
@@ -568,33 +571,36 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
         }
         let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
         match wait {
-            Ok(Ok(fr)) if fr.header.type_ == "Message" => {
+            Ok(Ok(fr)) if fr.header.type_ == types::MESSAGE => {
                 let n = got.fetch_add(1, Ordering::Relaxed) + 1;
                 let lid = fr
                     .header
                     .body
                     .as_ref()
-                    .and_then(|b| b.get("ledgerId"))
+                    .and_then(|b| b.get(fields::LEDGER_ID))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let eid = fr
                     .header
                     .body
                     .as_ref()
-                    .and_then(|b| b.get("entryId"))
+                    .and_then(|b| b.get(fields::ENTRY_ID))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 let mut wg = w.lock().await;
                 write_frame(
                     &mut *wg,
                     &Header {
-                        type_: "Ack".into(),
+                        type_: types::ACK.into(),
                         request_id: 0,
                         correlation: None,
                         broker_err: None,
                         body: Some(json!({
-                            "consumerId": 1,
-                            "cumulative": { "ledgerId": lid, "entryId": eid }
+                            (fields::CONSUMER_ID): 1,
+                            (fields::CUMULATIVE): {
+                                (fields::LEDGER_ID): lid,
+                                (fields::ENTRY_ID): eid
+                            }
                         })),
                     },
                     &[],

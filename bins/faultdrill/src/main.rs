@@ -18,7 +18,7 @@ use axum::extract::{Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use dashmap::DashSet;
-use om_wire::{read_frame, retryable, write_frame, Header};
+use om_wire::{err, fields, read_frame, retryable, types, write_frame, Header};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -49,8 +49,8 @@ impl MsgId {
     /// Steps: require body → read `ledgerId` as u64 → read `entryId` as i64 → build `MsgId`.
     fn from_body(body: Option<&Value>) -> Option<Self> {
         let b = body?;
-        let ledger = b.get("ledgerId")?.as_u64()?;
-        let entry = b.get("entryId")?.as_i64()?;
+        let ledger = b.get(fields::LEDGER_ID)?.as_u64()?;
+        let entry = b.get(fields::ENTRY_ID)?.as_i64()?;
         Some(Self { ledger, entry })
     }
 }
@@ -353,51 +353,57 @@ async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
     write_frame(
         &mut w,
         &Header {
-            type_: "Producer".into(),
+            type_: types::PRODUCER.into(),
             request_id: 2,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "topic": d.topic,
-                "producerName": "faultdrill",
-                "producerId": 1,
-                "enableIdempotency": false,
+                (fields::TOPIC): d.topic,
+                (fields::PRODUCER_NAME): "faultdrill",
+                (fields::PRODUCER_ID): 1,
+                (fields::ENABLE_IDEMPOTENCY): false,
             })),
         },
         &[],
     )
     .await?;
     let prod = read_frame(&mut r).await?;
-    if let Some(err) = prod.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            if retryable(err) {
+    if let Some(code) = prod.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            if retryable(code) {
                 return Ok(None);
             }
-            bail!("producer failed: {err}");
+            bail!("producer failed: {code}");
         }
     }
     let payload = format!("fault-{seq}").into_bytes();
     write_frame(
         &mut w,
         &Header {
-            type_: "Send".into(),
+            type_: types::SEND.into(),
             request_id: 3,
             correlation: None,
             broker_err: None,
-            body: Some(json!({"producerId": 1, "sequenceId": seq})),
+            body: Some(json!({ (fields::PRODUCER_ID): 1, (fields::SEQUENCE_ID): seq })),
         },
         &payload,
     )
     .await?;
     let fr = read_frame(&mut r).await?;
     match fr.header.type_.as_str() {
-        "SendReceipt" => Ok(MsgId::from_body(fr.header.body.as_ref())),
-        "SendError" => {
+        types::SEND_RECEIPT => Ok(MsgId::from_body(fr.header.body.as_ref())),
+        types::SEND_ERROR => {
             let code = fr
                 .header
                 .broker_err
                 .as_deref()
-                .or_else(|| fr.header.body.as_ref().and_then(|b| b.get("code")).and_then(|v| v.as_str()))
+                .or_else(|| {
+                    fr.header
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.get(fields::CODE))
+                        .and_then(|v| v.as_str())
+                })
                 .unwrap_or("");
             if retryable(code) {
                 Ok(None)
@@ -443,15 +449,15 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         write_frame(
             &mut *wg,
             &Header {
-                type_: "Subscribe".into(),
+                type_: types::SUBSCRIBE.into(),
                 request_id: 2,
                 correlation: None,
                 broker_err: None,
                 body: Some(json!({
-                    "topic": d.topic,
-                    "subscription": "faultdrill-sub",
-                    "consumerId": 1,
-                    "mode": "Exclusive",
+                    (fields::TOPIC): d.topic,
+                    (fields::SUBSCRIPTION): "faultdrill-sub",
+                    (fields::CONSUMER_ID): 1,
+                    (fields::MODE): "Exclusive",
                 })),
             },
             &[],
@@ -459,12 +465,12 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         .await?;
     }
     let sub = read_frame(&mut r).await?;
-    if let Some(err) = sub.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            if retryable(err) {
-                bail!("subscribe retryable: {err}");
+    if let Some(code) = sub.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            if retryable(code) {
+                bail!("subscribe retryable: {code}");
             }
-            bail!("subscribe failed: {err}");
+            bail!("subscribe failed: {code}");
         }
     }
 
@@ -473,11 +479,11 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         write_frame(
             &mut *wg,
             &Header {
-                type_: "Flow".into(),
+                type_: types::FLOW.into(),
                 request_id: 0,
                 correlation: None,
                 broker_err: None,
-                body: Some(json!({"consumerId": 1, "permits": 1000})),
+                body: Some(json!({ (fields::CONSUMER_ID): 1, (fields::PERMITS): 1000 })),
             },
             &[],
         )
@@ -498,11 +504,11 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
             if write_frame(
                 &mut *wg,
                 &Header {
-                    type_: "Flow".into(),
+                    type_: types::FLOW.into(),
                     request_id: 0,
                     correlation: None,
                     broker_err: None,
-                    body: Some(json!({"consumerId": 1, "permits": 500})),
+                    body: Some(json!({ (fields::CONSUMER_ID): 1, (fields::PERMITS): 500 })),
                 },
                 &[],
             )
@@ -517,7 +523,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
     while !d.stop_consume.load(Ordering::Relaxed) {
         let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
         match wait {
-            Ok(Ok(fr)) if fr.header.type_ == "Message" => {
+            Ok(Ok(fr)) if fr.header.type_ == types::MESSAGE => {
                 if let Some(id) = MsgId::from_body(fr.header.body.as_ref()) {
                     d.consumed.insert(id.key());
                     d.window.consume_ok.fetch_add(1, Ordering::Relaxed);
@@ -525,13 +531,16 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                     write_frame(
                         &mut *wg,
                         &Header {
-                            type_: "Ack".into(),
+                            type_: types::ACK.into(),
                             request_id: 0,
                             correlation: None,
                             broker_err: None,
                             body: Some(json!({
-                                "consumerId": 1,
-                                "cumulative": { "ledgerId": id.ledger, "entryId": id.entry }
+                                (fields::CONSUMER_ID): 1,
+                                (fields::CUMULATIVE): {
+                                    (fields::LEDGER_ID): id.ledger,
+                                    (fields::ENTRY_ID): id.entry
+                                }
                             })),
                         },
                         &[],
@@ -540,11 +549,11 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                 }
             }
             Ok(Ok(fr)) => {
-                if let Some(err) = fr.header.broker_err.as_deref() {
-                    if retryable(err) {
+                if let Some(code) = fr.header.broker_err.as_deref() {
+                    if retryable(code) {
                         stop_consume.store(true, Ordering::Relaxed);
                         flow.abort();
-                        bail!("broker signal {err}");
+                        bail!("broker signal {code}");
                     }
                 }
             }
@@ -573,21 +582,21 @@ async fn connect<W: AsyncWriteExt + Unpin>(
     write_frame(
         w,
         &Header {
-            type_: "Connect".into(),
+            type_: types::CONNECT.into(),
             request_id: 1,
             correlation: None,
             broker_err: None,
             body: Some(json!({
-                "protocolVersion": 1,
-                "clientVersion": client,
-                "authToken": auth,
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): client,
+                (fields::AUTH_TOKEN): auth,
             })),
         },
         &[],
     )
     .await?;
     let connected = read_frame(r).await?;
-    if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+    if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
         bail!("auth failed");
     }
     Ok(())
@@ -609,26 +618,26 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     write_frame(
         &mut w,
         &Header {
-            type_: "Lookup".into(),
+            type_: types::LOOKUP.into(),
             request_id: 2,
             correlation: None,
             broker_err: None,
-            body: Some(json!({"topic": topic})),
+            body: Some(json!({ (fields::TOPIC): topic })),
         },
         &[],
     )
     .await?;
     let fr = read_frame(&mut r).await?;
-    if let Some(err) = fr.header.broker_err.as_deref() {
-        if err != "OK" && !err.is_empty() {
-            bail!("lookup failed: {err}");
+    if let Some(code) = fr.header.broker_err.as_deref() {
+        if code != err::OK && !code.is_empty() {
+            bail!("lookup failed: {code}");
         }
     }
     let url = fr
         .header
         .body
         .as_ref()
-        .and_then(|b| b.get("brokerUrl"))
+        .and_then(|b| b.get(fields::BROKER_URL))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();

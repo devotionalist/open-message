@@ -14,7 +14,7 @@ use crate::topic::TopicName;
 use crate::{BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::OlClient;
-use om_wire::{read_frame, write_frame, Frame, Header};
+use om_wire::{err, fields, read_frame, types, write_frame, Frame, Header};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
@@ -412,7 +412,7 @@ impl Broker {
         ));
         ml.load().await?;
         let disp = Dispatcher::new(Arc::clone(&ml), Arc::clone(&self.meta), tn.clone(), "Exclusive");
-        let rt = Arc::new(TopicRuntime {
+        let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
             name: tn.clone(),
             ml,
             disp,
@@ -695,7 +695,9 @@ impl Broker {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             e
         })?;
+
         self.quota.add_backlog(&tn.namespace, payload.len() as i64);
+
         if idempotent && !producer_name.is_empty() {
             let key = format!("{producer_name}/{sequence_id}");
             {
@@ -796,33 +798,36 @@ impl Broker {
         loop {
             let fr = read_frame(&mut r).await?;
             match fr.header.type_.as_str() {
-                "Connect" => {
+                types::CONNECT => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let token = body.get("authToken").and_then(|v| v.as_str()).unwrap_or("");
+                    let token = body
+                        .get(fields::AUTH_TOKEN)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let mut out = Header {
-                        type_: "Connected".into(),
+                        type_: types::CONNECTED.into(),
                         request_id: fr.header.request_id,
                         correlation: None,
                         broker_err: None,
                         body: Some(json!({
-                            "protocolVersion": 1,
-                            "maxMessageSize": 5 << 20,
-                            "serverVersion": "open-message/0.1-rust",
+                            (fields::PROTOCOL_VERSION): 1,
+                            (fields::MAX_MESSAGE_SIZE): 5 << 20,
+                            (fields::SERVER_VERSION): "open-message/0.1-rust",
                         })),
                     };
                     if !self.cfg.auth_token.is_empty() && token != self.cfg.auth_token {
-                        out.broker_err = Some("AuthFailed".into());
+                        out.broker_err = Some(err::AUTH_FAILED.into());
                         out.body = None;
                     }
                     let mut w = write.lock().await;
                     write_frame(&mut *w, &out, &[]).await?;
                 }
-                "Ping" => {
+                types::PING => {
                     let mut w = write.lock().await;
                     write_frame(
                         &mut *w,
                         &Header {
-                            type_: "Pong".into(),
+                            type_: types::PONG.into(),
                             request_id: fr.header.request_id,
                             correlation: None,
                             broker_err: None,
@@ -832,53 +837,59 @@ impl Broker {
                     )
                     .await?;
                 }
-                "Lookup" => {
+                types::LOOKUP => {
                     let topic = fr
                         .header
                         .body
                         .as_ref()
-                        .and_then(|b| b.get("topic"))
+                        .and_then(|b| b.get(fields::TOPIC))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let (url, err) = match self.lookup(topic).await {
+                    let (url, broker_err) = match self.lookup(topic).await {
                         Ok(u) => (u, None),
-                        Err(_) => (String::new(), Some("Unavailable".into())),
+                        Err(_) => (String::new(), Some(err::UNAVAILABLE.into())),
                     };
                     let mut w = write.lock().await;
                     write_frame(
                         &mut *w,
                         &Header {
-                            type_: "LookupResponse".into(),
+                            type_: types::LOOKUP_RESPONSE.into(),
                             request_id: fr.header.request_id,
                             correlation: None,
-                            broker_err: err,
-                            body: Some(json!({"topic": topic, "brokerUrl": url})),
+                            broker_err,
+                            body: Some(json!({
+                                (fields::TOPIC): topic,
+                                (fields::BROKER_URL): url,
+                            })),
                         },
                         &[],
                     )
                     .await?;
                 }
-                "Producer" => {
+                types::PRODUCER => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let topic = body.get("topic").and_then(|v| v.as_str()).unwrap_or("");
+                    let topic = body.get(fields::TOPIC).and_then(|v| v.as_str()).unwrap_or("");
                     let name = body
-                        .get("producerName")
+                        .get(fields::PRODUCER_NAME)
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let idem = body
-                        .get("enableIdempotency")
+                        .get(fields::ENABLE_IDEMPOTENCY)
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let mut pid = body.get("producerId").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let err = match TopicName::parse(topic) {
+                    let mut pid = body
+                        .get(fields::PRODUCER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let broker_err = match TopicName::parse(topic) {
                         Ok(tn) => match self.get_or_load_topic(&tn).await {
                             Ok(_) => None,
-                            Err(e) if e.to_string().contains("not owner") => Some("NotOwner"),
-                            Err(_) => Some("Unavailable"),
+                            Err(e) if e.to_string().contains("not owner") => Some(err::NOT_OWNER),
+                            Err(_) => Some(err::UNAVAILABLE),
                         },
-                        Err(_) => Some("InvalidFrame"),
+                        Err(_) => Some(err::INVALID_FRAME),
                     };
-                    if err.is_none() {
+                    if broker_err.is_none() {
                         if pid == 0 {
                             pid = next_prod;
                             next_prod += 1;
@@ -889,20 +900,29 @@ impl Broker {
                     write_frame(
                         &mut *w,
                         &Header {
-                            type_: "ProducerSuccess".into(),
+                            type_: types::PRODUCER_SUCCESS.into(),
                             request_id: fr.header.request_id,
                             correlation: None,
-                            broker_err: err.map(str::to_string),
-                            body: Some(json!({"producerId": pid, "producerName": name})),
+                            broker_err: broker_err.map(str::to_string),
+                            body: Some(json!({
+                                (fields::PRODUCER_ID): pid,
+                                (fields::PRODUCER_NAME): name,
+                            })),
                         },
                         &[],
                     )
                     .await?;
                 }
-                "Send" => {
+                types::SEND => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let pid = body.get("producerId").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let seq = body.get("sequenceId").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let pid = body
+                        .get(fields::PRODUCER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let seq = body
+                        .get(fields::SEQUENCE_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let req_id = fr.header.request_id;
                     let (topic, name, idem) = producers
                         .get(&pid)
@@ -921,15 +941,15 @@ impl Broker {
                                 let _ = write_frame(
                                     &mut *w,
                                     &Header {
-                                        type_: "SendReceipt".into(),
+                                        type_: types::SEND_RECEIPT.into(),
                                         request_id: req_id,
                                         correlation: None,
                                         broker_err: None,
                                         body: Some(json!({
-                                            "producerId": pid,
-                                            "sequenceId": seq,
-                                            "ledgerId": lid,
-                                            "entryId": eid,
+                                            (fields::PRODUCER_ID): pid,
+                                            (fields::SEQUENCE_ID): seq,
+                                            (fields::LEDGER_ID): lid,
+                                            (fields::ENTRY_ID): eid,
                                         })),
                                     },
                                     &[],
@@ -938,26 +958,26 @@ impl Broker {
                             }
                             Err(e) => {
                                 let code = if e.to_string().contains("not owner") {
-                                    "NotOwner"
+                                    err::NOT_OWNER
                                 } else if e.to_string().contains("draining") {
-                                    "Unavailable"
+                                    err::UNAVAILABLE
                                 } else if e.to_string().contains("quota") {
-                                    "QuotaExceeded"
+                                    err::QUOTA_EXCEEDED
                                 } else {
-                                    "Unavailable"
+                                    err::UNAVAILABLE
                                 };
                                 let _ = write_frame(
                                     &mut *w,
                                     &Header {
-                                        type_: "SendError".into(),
+                                        type_: types::SEND_ERROR.into(),
                                         request_id: req_id,
                                         correlation: None,
                                         broker_err: Some(code.into()),
                                         body: Some(json!({
-                                            "producerId": pid,
-                                            "sequenceId": seq,
-                                            "code": code,
-                                            "message": e.to_string(),
+                                            (fields::PRODUCER_ID): pid,
+                                            (fields::SEQUENCE_ID): seq,
+                                            (fields::CODE): code,
+                                            (fields::MESSAGE): e.to_string(),
                                         })),
                                     },
                                     &[],
@@ -967,18 +987,21 @@ impl Broker {
                         }
                     });
                 }
-                "Subscribe" => {
+                types::SUBSCRIBE => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let topic = body.get("topic").and_then(|v| v.as_str()).unwrap_or("");
+                    let topic = body.get(fields::TOPIC).and_then(|v| v.as_str()).unwrap_or("");
                     let sub = body
-                        .get("subscription")
+                        .get(fields::SUBSCRIPTION)
                         .and_then(|v| v.as_str())
                         .unwrap_or("sub");
                     let mode = body
-                        .get("mode")
+                        .get(fields::MODE)
                         .and_then(|v| v.as_str())
                         .unwrap_or("Exclusive");
-                    let mut cid = body.get("consumerId").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let mut cid = body
+                        .get(fields::CONSUMER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
                     match self.get_or_load_topic(&tn).await {
                         Ok(rt) => {
@@ -987,15 +1010,20 @@ impl Broker {
                                 next_cons += 1;
                             }
                             let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
-                            let priority = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                            let priority = body
+                                .get(fields::PRIORITY)
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32;
                             let key_ranges = body
-                                .get("keyRanges")
+                                .get(fields::KEY_RANGES)
                                 .and_then(|v| v.as_array())
                                 .map(|arr| {
                                     arr.iter()
                                         .filter_map(|r| {
-                                            let from = r.get("from").and_then(|v| v.as_u64())? as u32;
-                                            let to = r.get("to").and_then(|v| v.as_u64())? as u32;
+                                            let from =
+                                                r.get(fields::FROM).and_then(|v| v.as_u64())? as u32;
+                                            let to =
+                                                r.get(fields::TO).and_then(|v| v.as_u64())? as u32;
                                             Some((from, to))
                                         })
                                         .collect()
@@ -1015,12 +1043,12 @@ impl Broker {
                                 priority,
                                 key_ranges,
                             }));
-                            let err = if rt.disp.subscribe(Arc::clone(&cs)).is_err() {
-                                Some("ConsumerBusy")
+                            let broker_err = if rt.disp.subscribe(Arc::clone(&cs)).is_err() {
+                                Some(err::CONSUMER_BUSY)
                             } else {
                                 None
                             };
-                            if err.is_none() {
+                            if broker_err.is_none() {
                                 consumers.insert(cid, (topic.into(), sub.into(), tx));
                                 let w2 = Arc::clone(&write);
                                 tokio::spawn(async move {
@@ -1029,15 +1057,15 @@ impl Broker {
                                         let _ = write_frame(
                                             &mut *w,
                                             &Header {
-                                                type_: "Message".into(),
+                                                type_: types::MESSAGE.into(),
                                                 request_id: 0,
                                                 correlation: None,
                                                 broker_err: None,
                                                 body: Some(json!({
-                                                    "consumerId": cid,
-                                                    "ledgerId": d.ledger_id,
-                                                    "entryId": d.entry_id,
-                                                    "redelivery": 0,
+                                                    (fields::CONSUMER_ID): cid,
+                                                    (fields::LEDGER_ID): d.ledger_id,
+                                                    (fields::ENTRY_ID): d.entry_id,
+                                                    (fields::REDELIVERY): 0,
                                                 })),
                                             },
                                             &d.payload,
@@ -1050,11 +1078,11 @@ impl Broker {
                             write_frame(
                                 &mut *w,
                                 &Header {
-                                    type_: "SubscribeSuccess".into(),
+                                    type_: types::SUBSCRIBE_SUCCESS.into(),
                                     request_id: fr.header.request_id,
                                     correlation: None,
-                                    broker_err: err.map(str::to_string),
-                                    body: Some(json!({"consumerId": cid})),
+                                    broker_err: broker_err.map(str::to_string),
+                                    body: Some(json!({ (fields::CONSUMER_ID): cid })),
                                 },
                                 &[],
                             )
@@ -1062,15 +1090,15 @@ impl Broker {
                         }
                         Err(e) => {
                             let code = if e.to_string().contains("not owner") {
-                                "NotOwner"
+                                err::NOT_OWNER
                             } else {
-                                "Unavailable"
+                                err::UNAVAILABLE
                             };
                             let mut w = write.lock().await;
                             write_frame(
                                 &mut *w,
                                 &Header {
-                                    type_: "SubscribeSuccess".into(),
+                                    type_: types::SUBSCRIBE_SUCCESS.into(),
                                     request_id: fr.header.request_id,
                                     correlation: None,
                                     broker_err: Some(code.into()),
@@ -1082,10 +1110,16 @@ impl Broker {
                         }
                     }
                 }
-                "Flow" => {
+                types::FLOW => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let cid = body.get("consumerId").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let permits = body.get("permits").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cid = body
+                        .get(fields::CONSUMER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let permits = body
+                        .get(fields::PERMITS)
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
                     if let Some((topic, _, _)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
@@ -1094,20 +1128,23 @@ impl Broker {
                         }
                     }
                 }
-                "Ack" => {
+                types::ACK => {
                     let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let cid = body.get("consumerId").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cid = body
+                        .get(fields::CONSUMER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     if let Some((topic, sub, _)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                if let Some(cum) = body.get("cumulative") {
+                                if let Some(cum) = body.get(fields::CUMULATIVE) {
                                     let pos = Position {
                                         ledger_id: cum
-                                            .get("ledgerId")
+                                            .get(fields::LEDGER_ID)
                                             .and_then(|v| v.as_u64())
                                             .unwrap_or(0),
                                         entry_id: cum
-                                            .get("entryId")
+                                            .get(fields::ENTRY_ID)
                                             .and_then(|v| v.as_i64())
                                             .unwrap_or(0),
                                     };
@@ -1120,16 +1157,17 @@ impl Broker {
                                     );
                                     let _ = rt.disp.ack_cumulative(cid, pos).await;
                                 }
-                                if let Some(inds) = body.get("individual").and_then(|v| v.as_array())
+                                if let Some(inds) =
+                                    body.get(fields::INDIVIDUAL).and_then(|v| v.as_array())
                                 {
                                     for ind in inds {
                                         let pos = Position {
                                             ledger_id: ind
-                                                .get("ledgerId")
+                                                .get(fields::LEDGER_ID)
                                                 .and_then(|v| v.as_u64())
                                                 .unwrap_or(0),
                                             entry_id: ind
-                                                .get("entryId")
+                                                .get(fields::ENTRY_ID)
                                                 .and_then(|v| v.as_i64())
                                                 .unwrap_or(0),
                                         };
@@ -1143,11 +1181,11 @@ impl Broker {
                     write_frame(
                         &mut *w,
                         &Header {
-                            type_: "AckResponse".into(),
+                            type_: types::ACK_RESPONSE.into(),
                             request_id: fr.header.request_id,
                             correlation: None,
                             broker_err: None,
-                            body: Some(json!({"consumerId": cid})),
+                            body: Some(json!({ (fields::CONSUMER_ID): cid })),
                         },
                         &[],
                     )
@@ -1161,7 +1199,7 @@ impl Broker {
                             type_: fr.header.type_.clone(),
                             request_id: fr.header.request_id,
                             correlation: None,
-                            broker_err: Some("UnsupportedVersion".into()),
+                            broker_err: Some(err::UNSUPPORTED_VERSION.into()),
                             body: None,
                         },
                         &[],

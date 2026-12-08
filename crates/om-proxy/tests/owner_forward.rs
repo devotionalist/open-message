@@ -1,7 +1,7 @@
 //! Proxy must Lookup Owner and forward Producer/Send there (not only bootstrap).
 
 use om_proxy::{Config, Proxy};
-use om_wire::{read_raw_frame, write_frame, Header};
+use om_wire::{fields, read_raw_frame, types, write_frame, Header};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,29 +34,11 @@ async fn producer_send_reaches_owner_not_bootstrap() {
     write_frame(
         &mut w,
         &hdr(
-            "Connect",
+            types::CONNECT,
             1,
-            json!({"protocolVersion": 1, "clientVersion": "t"}),
-        ),
-        &[],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        read_raw_frame(&mut r).await.unwrap().header.type_,
-        "Connected"
-    );
-
-    write_frame(
-        &mut w,
-        &hdr(
-            "Producer",
-            2,
             json!({
-                "topic": "public/default/t1",
-                "producerName": "p",
-                "producerId": 7,
-                "enableIdempotency": false
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): "t"
             }),
         ),
         &[],
@@ -65,19 +47,44 @@ async fn producer_send_reaches_owner_not_bootstrap() {
     .unwrap();
     assert_eq!(
         read_raw_frame(&mut r).await.unwrap().header.type_,
-        "ProducerSuccess"
+        types::CONNECTED
     );
 
     write_frame(
         &mut w,
-        &hdr("Send", 3, json!({"producerId": 7, "sequenceId": 1})),
+        &hdr(
+            types::PRODUCER,
+            2,
+            json!({
+                (fields::TOPIC): "public/default/t1",
+                (fields::PRODUCER_NAME): "p",
+                (fields::PRODUCER_ID): 7,
+                (fields::ENABLE_IDEMPOTENCY): false
+            }),
+        ),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_raw_frame(&mut r).await.unwrap().header.type_,
+        types::PRODUCER_SUCCESS
+    );
+
+    write_frame(
+        &mut w,
+        &hdr(
+            types::SEND,
+            3,
+            json!({ (fields::PRODUCER_ID): 7, (fields::SEQUENCE_ID): 1 }),
+        ),
         b"hi",
     )
     .await
     .unwrap();
     assert_eq!(
         read_raw_frame(&mut r).await.unwrap().header.type_,
-        "SendReceipt"
+        types::SEND_RECEIPT
     );
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -131,37 +138,40 @@ async fn spawn_owner(hits: Arc<AtomicUsize>) -> String {
                 let mut r = BufReader::new(r);
                 while let Ok(fr) = read_raw_frame(&mut r).await {
                     match fr.header.type_.as_str() {
-                        "Connect" => {
-                            reply(&mut w, "Connected", fr.header.request_id, None).await;
+                        types::CONNECT => {
+                            reply(&mut w, types::CONNECTED, fr.header.request_id, None).await;
                         }
-                        "Producer" => {
+                        types::PRODUCER => {
                             hits.fetch_add(1, Ordering::SeqCst);
                             let pid = fr
                                 .header
                                 .body
                                 .as_ref()
-                                .and_then(|b| b.get("producerId"))
+                                .and_then(|b| b.get(fields::PRODUCER_ID))
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(1);
                             reply(
                                 &mut w,
-                                "ProducerSuccess",
+                                types::PRODUCER_SUCCESS,
                                 fr.header.request_id,
-                                Some(json!({"producerId": pid, "producerName": "p"})),
+                                Some(json!({
+                                    (fields::PRODUCER_ID): pid,
+                                    (fields::PRODUCER_NAME): "p"
+                                })),
                             )
                             .await;
                         }
-                        "Send" => {
+                        types::SEND => {
                             hits.fetch_add(1, Ordering::SeqCst);
                             reply(
                                 &mut w,
-                                "SendReceipt",
+                                types::SEND_RECEIPT,
                                 fr.header.request_id,
                                 Some(json!({
-                                    "producerId": 7,
-                                    "sequenceId": 1,
-                                    "ledgerId": 1,
-                                    "entryId": 0
+                                    (fields::PRODUCER_ID): 7,
+                                    (fields::SEQUENCE_ID): 1,
+                                    (fields::LEDGER_ID): 1,
+                                    (fields::ENTRY_ID): 0
                                 })),
                             )
                             .await;
@@ -187,29 +197,29 @@ async fn spawn_bootstrap(data_hits: Arc<AtomicUsize>, owner_url: String) -> Stri
                 let mut r = BufReader::new(r);
                 while let Ok(fr) = read_raw_frame(&mut r).await {
                     match fr.header.type_.as_str() {
-                        "Connect" => {
-                            reply(&mut w, "Connected", fr.header.request_id, None).await;
+                        types::CONNECT => {
+                            reply(&mut w, types::CONNECTED, fr.header.request_id, None).await;
                         }
-                        "Lookup" => {
+                        types::LOOKUP => {
                             let topic = fr
                                 .header
                                 .body
                                 .as_ref()
-                                .and_then(|b| b.get("topic"))
+                                .and_then(|b| b.get(fields::TOPIC))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             reply(
                                 &mut w,
-                                "LookupResponse",
+                                types::LOOKUP_RESPONSE,
                                 fr.header.request_id,
                                 Some(json!({
-                                    "topic": topic,
-                                    "brokerUrl": owner_url
+                                    (fields::TOPIC): topic,
+                                    (fields::BROKER_URL): owner_url
                                 })),
                             )
                             .await;
                         }
-                        "Producer" | "Send" => {
+                        types::PRODUCER | types::SEND => {
                             data_hits.fetch_add(1, Ordering::SeqCst);
                         }
                         _ => {}

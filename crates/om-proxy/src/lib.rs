@@ -6,7 +6,7 @@
 //! - forwards data frames as raw wire bytes (no re-encode)
 //! - invalidates cache entries on `NotOwner` so clients recover after ownership moves
 
-use om_wire::{read_raw_frame, write_frame, write_raw, Header, RawFrame};
+use om_wire::{err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame};
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -337,14 +337,14 @@ impl Proxy {
         let mut boot_r = BufReader::new(br);
 
         let connect = read_raw_frame(&mut cr).await?;
-        if connect.header.type_ != "Connect" {
+        if connect.header.type_ != types::CONNECT {
             anyhow::bail!("first frame must be Connect");
         }
         let connect_body = connect.header.body.clone();
         write_locked(&boot_w, &connect.raw).await?;
         let connected = read_raw_frame(&mut boot_r).await?;
         write_locked(&client_w, &connected.raw).await?;
-        if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+        if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
             anyhow::bail!("auth failed");
         }
 
@@ -357,7 +357,7 @@ impl Proxy {
             tokio::spawn(async move {
                 let mut r = boot_r;
                 while let Ok(fr) = read_raw_frame(&mut r).await {
-                    if fr.header.type_ == "LookupResponse" {
+                    if fr.header.type_ == types::LOOKUP_RESPONSE {
                         ingest_lookup(&proxy.lookup, &fr);
                     }
                     if write_locked(&cw, &fr.raw).await.is_err() {
@@ -370,8 +370,8 @@ impl Proxy {
         loop {
             let fr = read_raw_frame(&mut cr).await?;
             match fr.header.type_.as_str() {
-                "Lookup" => self.handle_lookup(&fr, &boot_w, &client_w).await?,
-                "Producer" => {
+                types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
+                types::PRODUCER => {
                     self.forward_bound(
                         &fr,
                         &connect_body,
@@ -382,7 +382,7 @@ impl Proxy {
                     )
                     .await?;
                 }
-                "Subscribe" => {
+                types::SUBSCRIBE => {
                     self.forward_bound(
                         &fr,
                         &connect_body,
@@ -393,16 +393,16 @@ impl Proxy {
                     )
                     .await?;
                 }
-                "Send" => {
-                    let pid = body_u64(&fr.header.body, "producerId").unwrap_or(0);
+                types::SEND => {
+                    let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
                     let url = {
                         let m = maps.lock().await;
                         m.route_url(m.producers.get(&pid), &boot_addr)
                     };
                     write_to_owner_or_boot(&owners, &boot_w, &url, &boot_addr, &fr.raw).await?;
                 }
-                "Flow" | "Ack" | "AckCumulative" => {
-                    let cid = body_u64(&fr.header.body, "consumerId").unwrap_or(0);
+                types::FLOW | types::ACK | types::ACK_CUMULATIVE => {
+                    let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
                     let url = {
                         let m = maps.lock().await;
                         m.route_url(m.consumers.get(&cid), &boot_addr)
@@ -429,7 +429,7 @@ impl Proxy {
         maps: &Arc<Mutex<SessionMaps>>,
         binding: Binding,
     ) -> anyhow::Result<()> {
-        let topic = body_str(&fr.header.body, "topic").unwrap_or_default();
+        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
         let url = self
             .ensure_owner(&topic, connect_body, client_w, owners, maps)
             .await?;
@@ -437,10 +437,20 @@ impl Proxy {
             let mut m = maps.lock().await;
             match binding {
                 Binding::Producer => {
-                    m.bind_topic(topic, url.clone(), body_u64(&fr.header.body, "producerId"), None);
+                    m.bind_topic(
+                        topic,
+                        url.clone(),
+                        body_u64(&fr.header.body, fields::PRODUCER_ID),
+                        None,
+                    );
                 }
                 Binding::Consumer => {
-                    m.bind_topic(topic, url.clone(), None, body_u64(&fr.header.body, "consumerId"));
+                    m.bind_topic(
+                        topic,
+                        url.clone(),
+                        None,
+                        body_u64(&fr.header.body, fields::CONSUMER_ID),
+                    );
                 }
             }
         }
@@ -459,7 +469,7 @@ impl Proxy {
         boot_w: &SharedWrite,
         client_w: &SharedWrite,
     ) -> anyhow::Result<()> {
-        let topic = body_str(&fr.header.body, "topic").unwrap_or_default();
+        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
         if let Some(url) = self.lookup.get(&topic) {
             return reply_lookup(client_w, fr.header.request_id, &topic, &url).await;
         }
@@ -563,12 +573,12 @@ impl Proxy {
         write_frame(
             &mut w,
             &hdr(
-                "Connect",
+                types::CONNECT,
                 1,
                 Some(connect_body.clone().unwrap_or_else(|| {
                     json!({
-                        "protocolVersion": 1,
-                        "clientVersion": "om-proxy-lookup",
+                        (fields::PROTOCOL_VERSION): 1,
+                        (fields::CLIENT_VERSION): "om-proxy-lookup",
                     })
                 })),
             ),
@@ -578,12 +588,12 @@ impl Proxy {
         let _ = read_raw_frame(&mut r).await?;
         write_frame(
             &mut w,
-            &hdr("Lookup", 2, Some(json!({"topic": topic}))),
+            &hdr(types::LOOKUP, 2, Some(json!({ (fields::TOPIC): topic }))),
             &[],
         )
         .await?;
         let fr = read_raw_frame(&mut r).await?;
-        if fr.header.type_ != "LookupResponse" {
+        if fr.header.type_ != types::LOOKUP_RESPONSE {
             anyhow::bail!("expected LookupResponse, got {}", fr.header.type_);
         }
         ingest_lookup(&self.lookup, &fr);
@@ -619,12 +629,12 @@ impl Proxy {
             write_frame(
                 &mut *wg,
                 &hdr(
-                    "Connect",
+                    types::CONNECT,
                     1,
                     Some(connect_body.clone().unwrap_or_else(|| {
                         json!({
-                            "protocolVersion": 1,
-                            "clientVersion": "om-proxy",
+                            (fields::PROTOCOL_VERSION): 1,
+                            (fields::CLIENT_VERSION): "om-proxy",
                         })
                     })),
                 ),
@@ -633,7 +643,7 @@ impl Proxy {
             .await?;
         }
         let connected = read_raw_frame(&mut r).await?;
-        if connected.header.broker_err.as_deref() == Some("AuthFailed") {
+        if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
             anyhow::bail!("owner auth failed");
         }
 
@@ -646,13 +656,13 @@ impl Proxy {
             let mut r = r;
             while let Ok(fr) = read_raw_frame(&mut r).await {
                 match fr.header.type_.as_str() {
-                    "ProducerSuccess" => {
-                        if let Some(pid) = body_u64(&fr.header.body, "producerId") {
+                    types::PRODUCER_SUCCESS => {
+                        if let Some(pid) = body_u64(&fr.header.body, fields::PRODUCER_ID) {
                             maps_c.lock().await.producers.insert(pid, url_owned.clone());
                         }
                     }
-                    "SubscribeSuccess" => {
-                        if let Some(cid) = body_u64(&fr.header.body, "consumerId") {
+                    types::SUBSCRIBE_SUCCESS => {
+                        if let Some(cid) = body_u64(&fr.header.body, fields::CONSUMER_ID) {
                             maps_c.lock().await.consumers.insert(cid, url_owned.clone());
                         }
                     }
@@ -730,8 +740,8 @@ async fn forward_to(owners: &OwnerConns, url: &str, raw: &[u8]) -> anyhow::Resul
 /// 2. On non-empty URL, `put` into the lookup cache.
 /// 3. `finish_inflight` for the topic so singleflight waiters wake.
 fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
-    let topic = body_str(&fr.header.body, "topic").unwrap_or_default();
-    if let Some(url) = body_str(&fr.header.body, "brokerUrl") {
+    let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
+    if let Some(url) = body_str(&fr.header.body, fields::BROKER_URL) {
         if !url.is_empty() {
             cache.put(&topic, &url);
         }
@@ -741,10 +751,10 @@ fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
 
 /// Detect `NotOwner` from header `broker_err` or body `code`.
 ///
-/// Steps: compare `broker_err` and body `code` against `"NotOwner"`.
+/// Steps: compare `broker_err` and body `code` against [`err::NOT_OWNER`].
 fn is_not_owner(fr: &RawFrame) -> bool {
-    fr.header.broker_err.as_deref() == Some("NotOwner")
-        || body_str(&fr.header.body, "code").as_deref() == Some("NotOwner")
+    fr.header.broker_err.as_deref() == Some(err::NOT_OWNER)
+        || body_str(&fr.header.body, fields::CODE).as_deref() == Some(err::NOT_OWNER)
 }
 
 /// Synthesize a cache-hit `LookupResponse` back to the client.
@@ -760,9 +770,9 @@ async fn reply_lookup(
     write_frame(
         &mut *w,
         &hdr(
-            "LookupResponse",
+            types::LOOKUP_RESPONSE,
             request_id,
-            Some(json!({"topic": topic, "brokerUrl": url})),
+            Some(json!({ (fields::TOPIC): topic, (fields::BROKER_URL): url })),
         ),
         &[],
     )
