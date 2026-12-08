@@ -180,6 +180,7 @@ Prefix `/open-ledger/...` (same cluster, different prefix OK). Duty master table
 | Role | Function | Does | Does not |
 |---|---|---|---|
 | **Admin API** | Human/CI change entry | Unload, create/delete topic, policies, dangerous deletes (double confirm) | Bypass Ownership CAS “only change local map” and claim migrate success ([25](./25-admin-api.md)) |
+| **Console (Web UI + BFF)** | Ops visualization and click entry | Aggregate topology; proxy implemented Admin; show design/25 gaps | Own Ownership; invent unimplemented Admin paths; hot-path Lookup/ordering |
 | **Ops / Runbook executor** | Install deploy scale drill recover | Per [32](./32-operations.md) / [../ops/](../ops/README.md) | Skip Fence; sample-delete orphan |
 | **Reconcile job** | See ReconcileWorker | C13–C15 / metrics | Single-face recovery as full DR |
 | **Object store** | Cold replicas | Store offload objects | Hot Produce primary path |
@@ -201,6 +202,8 @@ Prefix `/open-ledger/...` (same cluster, different prefix OK). Duty master table
 | Standby → Primary | Soft-state stream ([26](./26-standby-wire.md)) |
 | AR → Bookie / OL Meta | Under-replication repair |
 | Admin → OwnershipService | Unload etc. |
+| Console BFF → Meta NodeStore | list_brokers / topology |
+| Console BFF → Broker Admin | Proxy implemented HTTP |
 
 Forbidden edges:
 

@@ -49,6 +49,7 @@ flowchart TB
   subgraph kind [Local_K8s]
     Proxy[Deployment_proxy]
     Broker[StatefulSet_broker_x2+]
+    Console[Deployment_console]
     Bookie[StatefulSet_bookie_or_openledgerd]
     MetaKV[Oxia_or_OpenKV]
     Chaos[Job_or_Pod_chaos_driver]
@@ -58,12 +59,15 @@ flowchart TB
   Bookie --> PVC
   MetaKV --> PVC
   Broker -->|Get_Cas| MetaKV
+  Console -->|Admin_proxy| Broker
+  Console -->|NodeStore| MetaKV
 ```
 
 | 组件 | 工作负载建议 | 存储 |
 |---|---|---|
 | Proxy | Deployment，可 2 副本 | 无状态 |
 | Broker | StatefulSet，≥2 | 可选空Dir（无消息盘） |
+| Console | Deployment×1（拓扑 + Admin BFF，见 [design/25](../design/25-admin-api.md) §6） | 无状态；静态页打进镜像 |
 | Bookie / openledgerd | StatefulSet，≥2（M1 可 1） | **PVC → hostPath**（Journal + ledger；见 open-ledger） |
 | **Metadata（二选一）** | **Oxia（默认）** 或 **OpenKV** Gateway+Meta+Storage | **PVC → hostPath**（见 design/02 §9） |
 | Chaos / Traffic | Job/Deployment | 无 |
@@ -147,6 +151,7 @@ deploy/k8s/
   bookie/statefulset.yaml   # 或对接 open-ledger openledgerd
   broker/statefulset.yaml   # METADATA_BACKEND=oxia|openkv + 对应 ADDR
   proxy/deployment.yaml
+  console.yaml              # om-console BFF + SPA（:8090）
   traffic/generator.yaml
   chaos/rbac.yaml           # 允许删 Pod / 断网络的权限（慎用）
   chaos/driver.yaml

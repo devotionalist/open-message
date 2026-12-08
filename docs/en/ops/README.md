@@ -6,6 +6,22 @@
 Spec (L4): [../design/32-operations.md](../design/32-operations.md).  
 Test topology (not production): [../deploy/local-k8s.md](../deploy/local-k8s.md).
 
+## Console (topology + Admin)
+
+Local ops Web entry (design: [../design/25-admin-api.md](../design/25-admin-api.md) §6):
+
+```bash
+# Local: build SPA then start BFF (default :8090)
+(cd web/console && npm ci && npm run build)
+cargo run -p console
+# Env: METADATA_* / OXIA_*, OM_CONSOLE_BROKER_ADMIN, optional OM_CONSOLE_TOKEN / PROXY_URLS / BOOKIE_ADDRS
+
+# K8s (via ./scripts/k8s-up.sh): deploy/k8s/console.yaml
+kubectl -n open-message port-forward svc/console 8090:8090
+# Open http://127.0.0.1:8090
+# Local manifests omit OM_CONSOLE_TOKEN (Browser→BFF open); Broker Admin uses OM_CONSOLE_UPSTREAM_TOKEN=dev-token
+```
+
 ## Runbook index (must follow 32 / operator structure)
 
 Suggested paths: `docs/ops/runbooks/<name>.md`.

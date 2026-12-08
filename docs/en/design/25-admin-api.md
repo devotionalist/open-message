@@ -57,3 +57,46 @@ Unload/Load **must** go through Ownership CAS + epoch; Admin must not “only ch
 1. After Unload, old Owner rejects writes; Lookup points at new Owner.  
 2. No token → reject Admin.  
 3. Delete topic does not leave forever-OPEN Index tails.  
+
+---
+
+## 6. Console (Web UI + BFF)
+
+Human topology view and click-ops entry; **does not** replace Broker Admin as the semantic authority. Implementation: `crates/om-console` + `bins/om-console` (binary `om-console`) + `web/console` ([35](./35-component-roles.md) §6).
+
+### 6.1 Auth
+
+| Rule | Notes |
+|---|---|
+| Browser → BFF | Optional `OM_CONSOLE_TOKEN`; when set, require `Authorization: Bearer …` |
+| BFF → Broker Admin | **Forward** the browser Bearer as-is (aligned with Broker `AUTH_TOKEN`) |
+| Forbidden | Browser talking directly to each Broker Admin (CORS / multi-origin tokens) |
+
+### 6.2 BFF aggregation API
+
+| API | Semantics |
+|---|---|
+| `GET /api/v1/topology` | Topology JSON: Meta NodeStore brokers + optional env-decorated Proxy/Bookie/Oxia |
+| `GET /api/v1/capabilities` | `{ implemented, gaps }` drives the UI; never fake gap requests |
+| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | Reverse-proxy to that Broker Admin HTTP (base from `OM_CONSOLE_BROKER_ADMIN` map) |
+
+BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONSOLE_BROKER_ADMIN=id=http://host:8080,...`.
+
+### 6.3 Implemented vs §2 (Console capabilities)
+
+| §2 / ops surface | Status |
+|---|---|
+| Unload (ns/bundle) | **Implemented** |
+| Standby assign / promote | **Implemented** |
+| health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** |
+| `PUT` tenants | **Implemented** (Meta `tenant/{t}`; design/07 M1) |
+| `PUT` namespaces (persistence/retention/quota) | **Implemented** (durable `ns/policy/{ns}` + in-memory limiter mirror; new ledgers use ns persistence else process quorum) |
+| `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
+| Topic partitions ensure / orphan reconcile | **Implemented** |
+| `GET .../topics/{topic}/stats` | **Implemented** (owner + Index + local load/LAC; not full throughput histograms) |
+| `GET .../brokers` | **Implemented** (NodeStore); Console topology may still synthesize via Meta |
+| `POST .../load` | **Implemented** (local Acquire); `?broker=` to another broker → **409** (cross-broker LoadManager is M2) |
+| `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
+| `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
+
+`GET /api/v1/capabilities` `gaps` is empty once the §2 minimum surface lands; cross-broker Load / automatic orphan reconcile / trim scheduling remain later milestones — **must not** pretend delivery in the UI.  

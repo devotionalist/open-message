@@ -32,4 +32,11 @@ impl Store {
             })
             .collect())
     }
+
+    /// Load one broker node registration by id.
+    ///
+    /// Steps: `get_json` at [`node_key`]; propagate NotFound / decode errors.
+    pub async fn get_node(&self, broker_id: &str) -> Result<crate::Record<BrokerNode>> {
+        get_json::<BrokerNode>(self.raw.as_ref(), &node_key(broker_id)).await
+    }
 }

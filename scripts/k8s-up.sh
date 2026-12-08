@@ -12,6 +12,7 @@ echo "==> stage docker context at $CTX"
 mkdir -p "$CTX/open-message" "$CTX/open-ledger-client-rust"
 rsync -a --delete \
   --exclude target --exclude .build --exclude .git --exclude tmp \
+  --exclude node_modules --exclude web/console/dist \
   "$ROOT/" "$CTX/open-message/"
 rsync -a --delete \
   --exclude target --exclude .git \
@@ -28,7 +29,10 @@ kubectl -n open-message delete deploy,svc metakv --ignore-not-found
 # Same tag `open-message:local` needs an explicit restart to pick up the new digest.
 kubectl -n open-message rollout restart statefulset/broker
 kubectl -n open-message rollout restart deploy/proxy
+kubectl -n open-message rollout restart deploy/console
 kubectl -n open-message rollout status statefulset/broker --timeout=240s
 kubectl -n open-message rollout status deploy/proxy --timeout=180s
+kubectl -n open-message rollout status deploy/console --timeout=180s
 kubectl -n open-message get pods -o wide
 echo "ready"
+echo "console UI: kubectl -n open-message port-forward svc/console 8090:8090"

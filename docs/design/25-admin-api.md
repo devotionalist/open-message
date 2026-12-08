@@ -57,3 +57,46 @@ Unload/Load **必须**走 Ownership CAS + epoch；Admin 不得「只改本地图
 1. Unload 后旧 Owner 拒写；Lookup 指向新 Owner。  
 2. 无 token 拒绝 Admin。  
 3. 删 topic 不留下永远 OPEN 的 Index 尾。  
+
+---
+
+## 6. Console（Web UI + BFF）
+
+人读拓扑与点选运维入口；**不**替代 Broker Admin 语义权威。实现：`crates/om-console` + `bins/om-console`（二进制 `om-console`）+ `web/console`（[35](./35-component-roles.md) §6）。
+
+### 6.1 鉴权
+
+| 规则 | 说明 |
+|---|---|
+| Browser → BFF | 可选 `OM_CONSOLE_TOKEN`；设置则要求 `Authorization: Bearer …` |
+| BFF → Broker Admin | **原样转发**浏览器带来的 Bearer（与 Broker `AUTH_TOKEN` 对齐） |
+| 禁止 | 浏览器直连各 Broker Admin（CORS / 多源 token） |
+
+### 6.2 BFF 聚合 API
+
+| API | 语义 |
+|---|---|
+| `GET /api/v1/topology` | 拓扑 JSON：Meta NodeStore 经纪人 + 可选 env 装饰的 Proxy/Bookie/Oxia |
+| `GET /api/v1/capabilities` | `{ implemented, gaps }`：驱动 UI，禁止对 gap 发假请求 |
+| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | 反代到该 Broker Admin HTTP（基址来自 `OM_CONSOLE_BROKER_ADMIN` 映射） |
+
+BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 `OM_CONSOLE_BROKER_ADMIN=id=http://host:8080,...`。
+
+### 6.3 实现 vs §2（Console capabilities）
+
+| §2 / 运维面 | 现状 |
+|---|---|
+| Unload（ns/bundle） | **已实现** |
+| Standby assign / promote | **已实现** |
+| health / stats / metrics / load alerts / drain / scale-in-check | **已实现** |
+| `PUT` tenants | **已实现**（Meta `tenant/{t}`；design/07 M1） |
+| `PUT` namespaces（含 persistence/retention/quota） | **已实现**（Durable `ns/policy/{ns}` + 内存限流镜像；新 ledger 用 ns persistence，否则进程默认 quorum） |
+| `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index；链非空须 `.../force` 或先 trim） |
+| Topic partitions ensure / orphan reconcile | **已实现** |
+| `GET .../topics/{topic}/stats` | **已实现**（owner + Index + 本地 load/LAC；非完整吞吐直方图） |
+| `GET .../brokers` | **已实现**（NodeStore）；Console 拓扑仍可 Meta 合成 |
+| `POST .../load` | **已实现**（本机 Acquire）；`?broker=` 指向他机 → **409**（跨机 LoadManager 属 M2） |
+| `GET .../ledgers/orphans` | **已实现**（OL MarkOrphan 列表） |
+| `POST .../ledgers/{id}/delete` | **已实现**（`?confirm=delete`；经 OL Client Delete，禁扫盘） |
+
+`GET /api/v1/capabilities` 的 `gaps` 在 §2 最小集落地后为空；跨机 Load / 自动 orphan 对账 / trim 调度仍属后续里程碑，**不得**在 UI 冒充已交付。

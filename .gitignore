@@ -5,6 +5,8 @@
 tmp/
 .DS_Store
 .cursor/
+web/console/node_modules/
+web/console/dist/
 # Process artifacts (docs/STRUCTURE.md): keep local only
 docs/implementation-plan.md
 docs/roles/

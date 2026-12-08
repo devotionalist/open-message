@@ -6,6 +6,22 @@
 规格（L4）：[../design/32-operations.md](../design/32-operations.md)。  
 测试拓扑（非生产）：[../deploy/local-k8s.md](../deploy/local-k8s.md)。
 
+## Console（拓扑 + Admin）
+
+本地运维 Web 入口（设计：[../design/25-admin-api.md](../design/25-admin-api.md) §6）：
+
+```bash
+# 本地：构建 SPA 后启动 BFF（默认 :8090）
+(cd web/console && npm ci && npm run build)
+cargo run -p console
+# 环境：METADATA_* / OXIA_*、OM_CONSOLE_BROKER_ADMIN、可选 OM_CONSOLE_TOKEN / PROXY_URLS / BOOKIE_ADDRS
+
+# K8s（随 ./scripts/k8s-up.sh）：deploy/k8s/console.yaml
+kubectl -n open-message port-forward svc/console 8090:8090
+# 浏览器打开 http://127.0.0.1:8090
+# 本地清单不设 OM_CONSOLE_TOKEN（Browser→BFF 免登）；Broker Admin 靠 OM_CONSOLE_UPSTREAM_TOKEN=dev-token
+```
+
 ## Runbook 目录（须按 32 / operator 结构填写）
 
 落盘建议路径：`docs/ops/runbooks/<name>.md`。

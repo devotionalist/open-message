@@ -169,6 +169,49 @@ impl OxiaLedgerMetaStore {
         }
         Ok(self.get_raw(&self.orphan_key(ledger_id))?.is_some())
     }
+
+    /// List orphan ledger ids from local cache union Oxia `orphan/` prefix.
+    ///
+    /// Steps:
+    /// 1. Range-scan `{prefix}orphan/` → parse trailing id segments.
+    /// 2. Union with the local `orphans` set; sort unique ids.
+    pub fn list_orphans(&self) -> OlResult<Vec<LedgerId>> {
+        let min = self.full(&format!("{}/", ol_kv::ORPHAN));
+        let max = format!("{min}\u{ff}");
+        let mut ids: HashSet<LedgerId> = self.orphans.lock().iter().copied().collect();
+        let rows = self
+            .kv
+            .range_sync(&min, &max)
+            .map_err(|e| OlError::Internal(e.to_string()))?;
+        for (k, _, _) in rows {
+            if let Some(Ok(id)) = k.strip_prefix(&min).map(str::parse) {
+                ids.insert(id);
+            }
+        }
+        let mut out: Vec<LedgerId> = ids.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Best-effort versioned delete of one key when present.
+    fn delete_key_if_present(&self, key: &str) -> OlResult<()> {
+        if let Some((_, ver)) = self.get_raw(key)? {
+            let _ = self.kv.delete_sync(key, ver);
+        }
+        Ok(())
+    }
+
+    /// Delete LedgerMeta and orphan mark for `ledger_id` (best-effort versioned delete).
+    ///
+    /// Steps:
+    /// 1. If `led/{id}` exists, `delete_sync` at its version (ignore NotFound).
+    /// 2. If `orphan/{id}` exists, delete it; remove from local cache.
+    pub fn delete_ledger_records(&self, ledger_id: LedgerId) -> OlResult<()> {
+        self.delete_key_if_present(&self.led_key(ledger_id))?;
+        self.delete_key_if_present(&self.orphan_key(ledger_id))?;
+        self.orphans.lock().remove(&ledger_id);
+        Ok(())
+    }
 }
 
 /// Encode [`LedgerMeta`] as JSON [`WireMeta`] bytes for Oxia.

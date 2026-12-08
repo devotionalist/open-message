@@ -70,17 +70,27 @@ pub mod paths {
     pub const STATS: &str = "/admin/v1/stats";
     pub const DRAIN: &str = "/admin/v1/brokers/drain";
     pub const SCALE_IN_CHECK: &str = "/admin/v1/brokers/scale-in-check";
+    pub const BROKERS: &str = "/admin/v1/brokers";
+    pub const TENANT: &str = "/admin/v1/tenants/{tenant}";
+    pub const NAMESPACE: &str = "/admin/v1/namespaces/{ns}";
     pub const UNLOAD: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/unload";
+    pub const LOAD: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/load";
     pub const ASSIGN_STANDBY: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/assign-standby";
     pub const PROMOTE: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/promote";
     pub const POLICIES: &str = "/admin/v1/namespaces/{ns}/policies";
     pub const TOPICS: &str = "/admin/v1/topics/{*path}";
+    pub const LEDGER_ORPHANS: &str = "/admin/v1/ledgers/orphans";
+    pub const LEDGER_DELETE: &str = "/admin/v1/ledgers/{id}/delete";
     pub const LOAD_ALERTS: &str = "/admin/v1/load/alerts";
     pub const METRICS: &str = "/metrics";
     /// Topic admin path suffix for partition ensure.
     pub const TOPIC_PARTITIONS_SUFFIX: &str = "/partitions";
     /// Topic admin path suffix for orphan reconcile.
     pub const TOPIC_ORPHANS_RECONCILE_SUFFIX: &str = "/orphans/reconcile";
+    /// Topic admin path suffix for stats.
+    pub const TOPIC_STATS_SUFFIX: &str = "/stats";
+    /// Topic admin path suffix for force-delete (skip trim wait).
+    pub const TOPIC_FORCE_SUFFIX: &str = "/force";
 }
 
 /// Admin HTTP JSON / header / query keys (non-wire).
@@ -99,12 +109,21 @@ pub mod admin {
     pub const AUTHORIZATION: &str = "Authorization";
     pub const BEARER_PREFIX: &str = "Bearer ";
     pub const QUERY_N: &str = "n";
+    pub const QUERY_BROKER: &str = "broker";
+    pub const QUERY_FORCE: &str = "force";
+    pub const QUERY_CONFIRM: &str = "confirm";
+    /// Required confirm value for force ledger delete (design/22).
+    pub const CONFIRM_DELETE: &str = "delete";
+    pub const LOADED: &str = "loaded";
+    pub const DELETED: &str = "deleted";
+    pub const CREATED: &str = "created";
     /// Admin drain response status value (`{"status":"draining"}`).
     pub const STATUS_DRAINING: &str = super::fail::DRAINING;
     pub const UNAUTHORIZED: &str = "unauthorized";
     pub const NOT_FOUND: &str = "not found";
     pub const HEALTH_OK: &str = OK;
     pub const EMPTY_JSON_ARRAY: &str = "[]";
+    pub const CONFIRM_REQUIRED: &str = "confirm=delete required";
 }
 
 /// Namespace policy JSON field names (Admin PUT body; PascalCase).
@@ -118,4 +137,10 @@ pub mod policy {
     pub const MIN_BROKERS: &str = "MinBrokers";
     pub const MIN_BOOKIES: &str = "MinBookies";
     pub const ISOLATION_GROUP: &str = "IsolationGroup";
+    pub const RETENTION_MS: &str = "RetentionMs";
+    pub const TTL_MS: &str = "TtlMs";
+    pub const DISPATCH_RATE_MSG: &str = "DispatchRateMsg";
+    pub const PERSISTENCE_E: &str = "PersistenceE";
+    pub const PERSISTENCE_QW: &str = "PersistenceQw";
+    pub const PERSISTENCE_QA: &str = "PersistenceQa";
 }

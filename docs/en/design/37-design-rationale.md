@@ -125,6 +125,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | **Dispatcher** | Four modes cannot unify | Multi-subscription semantics on one log | Separate storage per mode |
 | **SDK** | Users self-write retries, error-prone | Default retry + idempotency fields | Bare protocol as default |
 | **Admin/LoadManager** | Can only kill process to migrate | Controlled Unload/density | SSH-edit Meta |
+| **Console BFF + SPA** | Ops dial many Broker Admins (CORS/token sprawl); or embed in one Broker and see only a slice | Aggregate Meta+Admin for topology; unified proxy; gaps explicit | Browser direct to each Admin; embed in Broker pretending cluster-wide; invent unimplemented APIs |
 
 ---
 

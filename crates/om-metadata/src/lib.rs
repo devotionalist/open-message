@@ -9,8 +9,10 @@ mod idem;
 mod index;
 mod memory;
 mod node;
+mod ns_policy;
 mod ownership;
 mod oxia_store;
+mod tenant;
 mod types;
 
 pub use constants::{
@@ -23,8 +25,10 @@ pub use idem::*;
 pub use index::*;
 pub use memory::MemoryStore;
 pub use node::*;
+pub use ns_policy::*;
 pub use ownership::*;
 pub use oxia_store::{OxiaKv, OxiaStore};
+pub use tenant::*;
 pub use types::*;
 
 use async_trait::async_trait;

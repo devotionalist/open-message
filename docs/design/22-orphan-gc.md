@@ -33,7 +33,7 @@
 | **ManagedLedger** | Index Cas 失败且**永久放弃**挂链时，必须 `Client.MarkOrphan(ledgerId)`；**不得**自己扫删 Bookie |
 | **open-ledger GC** | 仅删除 `orphanMarked=true`（或等价）且超过 grace 的本；真正 Delete Meta + bookie 目录 |
 | **OM 控制面** | 提供 **完整** Index 引用导出（对账用）；**禁止抽样**当删除依据 |
-| **Broker Admin** | 列出 MarkOrphan / 强制删（危险二次确认） |
+| **Broker Admin** | 列出 MarkOrphan / 强制删（危险二次确认：`POST .../ledgers/{id}/delete?confirm=delete`） |
 
 ## 3. 安全规则（已定）
 

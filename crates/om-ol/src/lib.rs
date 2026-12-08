@@ -129,6 +129,19 @@ pub trait OlClient: Send + Sync {
     ///
     /// Steps: check local cache, then durable meta if applicable.
     async fn is_orphan(&self, ledger_id: u64) -> Result<bool>;
+    /// List ledger ids currently marked orphan (Admin / GC listing).
+    ///
+    /// Steps: union local cache with durable orphan keys when present.
+    async fn list_orphans(&self) -> Result<Vec<u64>>;
+    /// Force-delete a ledger (Admin / GC): bookie fragments + meta + orphan mark.
+    ///
+    /// Steps:
+    /// 1. Best-effort fence/close when still open.
+    /// 2. Delete bookie copies for known ensemble members.
+    /// 3. Remove LedgerMeta and orphan mark from the OL meta store.
+    ///
+    /// Failure: bookie/meta errors after best-effort cleanup may still return Err.
+    async fn delete(&self, ledger_id: u64) -> Result<()>;
     /// Last add confirmed entry id, or `-1` if none.
     ///
     /// Steps: prefer local writer LAC; else read `LedgerMeta::last_entry_id`.
@@ -369,6 +382,31 @@ impl OlClient for MemoryOl {
     /// Steps: `orphans.contains(ledger_id)`.
     async fn is_orphan(&self, ledger_id: u64) -> Result<bool> {
         Ok(self.orphans.lock().contains(&ledger_id))
+    }
+
+    /// Snapshot the in-process orphan set as a sorted vec.
+    ///
+    /// Steps: clone ids from `orphans` → sort → return.
+    async fn list_orphans(&self) -> Result<Vec<u64>> {
+        let mut ids: Vec<u64> = self.orphans.lock().iter().copied().collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// Force-delete a memory ledger (bookie + local maps; meta left closed if present).
+    ///
+    /// Steps:
+    /// 1. Best-effort `close` / ignore sealed.
+    /// 2. `bookie.delete_ledger`.
+    /// 3. Drop writer slot, payloads for this id, orphan mark, offload entry.
+    async fn delete(&self, ledger_id: u64) -> Result<()> {
+        let _ = self.close(ledger_id).await;
+        let _ = self.bookie.delete_ledger(ledger_id as LedgerId);
+        self.writers.lock().remove(&ledger_id);
+        self.orphans.lock().remove(&ledger_id);
+        self.offload.lock().remove(&ledger_id);
+        self.payloads.lock().retain(|&(lid, _), _| lid != ledger_id);
+        Ok(())
     }
 
     /// Return writer LAC, or meta `last_entry_id` if no local slot.

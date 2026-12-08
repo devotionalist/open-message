@@ -180,6 +180,7 @@ flowchart TB
 | 角色 | 职能 | 做 | 不做 |
 |---|---|---|---|
 | **Admin API** | 人/CI 变更入口 | Unload、建删 topic、策略、危险删（二次确认） | 绕过 Ownership CAS「只改本地图」宣称迁主成功（[25](./25-admin-api.md)） |
+| **Console（Web UI + BFF）** | 运维可视化与点选入口 | 聚合拓扑；反代已实现 Admin；展示 design/25 缺口 | 自写 Ownership；发明未实现 Admin 路径；热路径 Lookup/赋序 |
 | **Ops / Runbook 执行者** | 安装部署扩缩演练恢复 | 按 [32](./32-operations.md) / [../ops/](../ops/README.md) | 跳过 Fence；抽样删 orphan |
 | **对账任务** | 见 ReconcileWorker | C13–C15 / 指标 | 单面恢复当完整 DR |
 | **对象存储** | 冷副本 | 存 offload 对象 | 热 Produce 主路径 |
@@ -201,6 +202,8 @@ flowchart TB
 | Standby → Primary | 软状态流（[26](./26-standby-wire.md)） |
 | AR → Bookie / OL Meta | 补副本 |
 | Admin → OwnershipService | Unload 等 |
+| Console BFF → Meta NodeStore | list_brokers / 拓扑 |
+| Console BFF → Broker Admin | 反代已实现 HTTP |
 
 禁止边：
 

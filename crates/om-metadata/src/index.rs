@@ -107,4 +107,21 @@ impl Store {
         cas_json(self.raw.as_ref(), &key, rec.version, &rec.value).await?;
         Ok(())
     }
+
+    /// Delete the topic ledger index at the expected version.
+    ///
+    /// Steps: `raw.delete(index_key, expect)`.
+    ///
+    /// Failure: `NotFound` / `VersionConflict` from the backend.
+    pub async fn delete_index(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        expect: u64,
+    ) -> Result<()> {
+        self.raw
+            .delete(&index_key(tenant, ns, topic), expect)
+            .await
+    }
 }

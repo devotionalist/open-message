@@ -98,6 +98,56 @@ pub struct IdemValue {
     pub receipts: std::collections::HashMap<String, MsgId>,
 }
 
+/// Tenant registry entry (design/07 M1: roles + allowed clusters + optional quota hint).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantValue {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_clusters: Vec<String>,
+    /// Soft cluster quota hint (bytes); `0` / absent means unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_quota_bytes: Option<i64>,
+}
+
+/// Durable namespace policy (design/07); Broker also mirrors rate/backlog into memory limiter.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NamespacePolicyValue {
+    /// Retention after mark-delete before trim is allowed (ms); `0` = unset / cluster default.
+    #[serde(default)]
+    pub retention_ms: i64,
+    /// Soft backlog ceiling in bytes; `0` = unlimited.
+    #[serde(default)]
+    pub backlog_bytes: i64,
+    /// Persistence quorum for new ledgers (`0` = use broker process default).
+    #[serde(default)]
+    pub persistence_e: u32,
+    #[serde(default)]
+    pub persistence_qw: u32,
+    #[serde(default)]
+    pub persistence_qa: u32,
+    /// Publish rate msg/s; `<=0` unlimited.
+    #[serde(default)]
+    pub publish_rate_msg: i64,
+    /// Max single publish size when `>0`.
+    #[serde(default)]
+    pub publish_rate_byte: i64,
+    /// Dispatch rate msg/s hint; `<=0` unlimited (M2 enforcement).
+    #[serde(default)]
+    pub dispatch_rate_msg: i64,
+    /// Message TTL ms; `0` = unset.
+    #[serde(default)]
+    pub ttl_ms: i64,
+    #[serde(default)]
+    pub min_brokers: i32,
+    #[serde(default)]
+    pub min_bookies: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isolation_group: String,
+}
+
 /// Returns true if `a` is strictly after `b` in ledger/entry order.
 ///
 /// Steps:

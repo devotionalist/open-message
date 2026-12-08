@@ -125,6 +125,7 @@
 | **Dispatcher** | 四模式无法统一 | 同日志多订阅语义 | 每模式一份存储 |
 | **SDK** | 用户自写重试易错 | 默认重试+幂等字段 | 裸协议当默认 |
 | **Admin/LoadManager** | 只能杀进程迁主 | 受控 Unload/密度 | SSH 改 Meta |
+| **Console BFF + SPA** | 运维直连多 Broker Admin（CORS/token 散落）；或嵌进单 Broker 只见局部 | 聚合 Meta+Admin 画拓扑；统一反代；缺口显式 | 浏览器直连各 Admin；嵌进 Broker 冒充全集群面；编造未实现 API |
 
 ---
 

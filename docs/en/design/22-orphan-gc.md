@@ -33,7 +33,7 @@ Root cause is almost always **cross-system non-atomicity**: in the three-step ro
 | **ManagedLedger** | When Index Cas fails and attach is **permanently abandoned**, must `Client.MarkOrphan(ledgerId)`; **must not** self-scan-delete Bookie |
 | **open-ledger GC** | Only deletes ledgers with `orphanMarked=true` (or equivalent) past grace; truly Delete Meta + bookie dirs |
 | **OM control plane** | Provides **complete** Index reference export (for reconciliation); **bans sampling** as delete basis |
-| **Broker Admin** | List MarkOrphan / force delete (dangerous second confirmation) |
+| **Broker Admin** | List MarkOrphan / force delete (dangerous second confirmation: `POST .../ledgers/{id}/delete?confirm=delete`) |
 
 ## 3. Safety rules (decided)
 

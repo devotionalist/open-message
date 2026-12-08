@@ -22,6 +22,8 @@
 | **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`；`openLedgerId?`；`openStateHint?`（非权威，权威 state 在 open-ledger）；`truncatedBefore?`；**`version`≡chainVersion** | hash(topic) |
 | **CursorStore** | `cur/{tenant}/{ns}/{topic}/{sub}` | `markDelete`：`{ledgerId, entryId}`；`individualAcks` | hash(**topic**) |
 | **NodeStore** | `node/broker/{id}` | Broker：`addr`；`status`；`lastHeartbeatAt`；`isolationGroups[]`；`labels?`（**不含 Bookie**；Bookie 注册在 open-ledger） | **单分片 / 固定小集** |
+| **TenantStore** | `tenant/{tenant}` | `adminRoles[]`；`allowedClusters[]`；`resourceQuotaBytes?`（design/07 M1） | hash(tenant) |
+| **NamespacePolicyStore** | `ns/policy/{ns}` | `retentionMs`；`backlogBytes`；`persistence{E,Qw,Qa}`；`publishRate*`；`dispatchRateMsg`；`ttlMs`；`minBrokers`/`minBookies`；`isolationGroup` | hash(ns) |
 | **SchemaStore** | `sch/{tenant}/{ns}/{topic}` | `versions[]`；`compatibility` | hash(topic) |
 | **RoutingTable** | `meta/routing` | `epoch`；`numShards`；`shards[]` | 协调分片 / 固定配置片 |
 

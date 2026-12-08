@@ -17,6 +17,16 @@ pub struct Policy {
     pub min_brokers: i32,
     pub min_bookies: i32,
     pub isolation_group: String,
+    /// Retention after mark-delete (ms); `0` = unset.
+    pub retention_ms: i64,
+    /// Message TTL (ms); `0` = unset.
+    pub ttl_ms: i64,
+    /// Dispatch rate hint (msg/s); `<=0` unlimited.
+    pub dispatch_rate_msg: i64,
+    /// Persistence for new ledgers; `0` means use broker process quorum.
+    pub persistence_e: u32,
+    pub persistence_qw: u32,
+    pub persistence_qa: u32,
 }
 
 impl Default for Policy {
@@ -28,6 +38,63 @@ impl Default for Policy {
             min_brokers: 1,
             min_bookies: 1,
             isolation_group: String::new(),
+            retention_ms: 0,
+            ttl_ms: 0,
+            dispatch_rate_msg: 0,
+            persistence_e: 0,
+            persistence_qw: 0,
+            persistence_qa: 0,
+        }
+    }
+}
+
+impl Policy {
+    /// Map from durable Meta [`om_metadata::NamespacePolicyValue`].
+    pub fn from_meta(v: &om_metadata::NamespacePolicyValue) -> Self {
+        Self {
+            publish_rate_msg: v.publish_rate_msg,
+            publish_rate_byte: v.publish_rate_byte,
+            backlog_bytes: v.backlog_bytes,
+            min_brokers: v.min_brokers,
+            min_bookies: v.min_bookies,
+            isolation_group: v.isolation_group.clone(),
+            retention_ms: v.retention_ms,
+            ttl_ms: v.ttl_ms,
+            dispatch_rate_msg: v.dispatch_rate_msg,
+            persistence_e: v.persistence_e,
+            persistence_qw: v.persistence_qw,
+            persistence_qa: v.persistence_qa,
+        }
+    }
+
+    /// Convert to durable Meta value for Admin PUT.
+    pub fn to_meta(&self) -> om_metadata::NamespacePolicyValue {
+        om_metadata::NamespacePolicyValue {
+            retention_ms: self.retention_ms,
+            backlog_bytes: self.backlog_bytes,
+            persistence_e: self.persistence_e,
+            persistence_qw: self.persistence_qw,
+            persistence_qa: self.persistence_qa,
+            publish_rate_msg: self.publish_rate_msg,
+            publish_rate_byte: self.publish_rate_byte,
+            dispatch_rate_msg: self.dispatch_rate_msg,
+            ttl_ms: self.ttl_ms,
+            min_brokers: self.min_brokers,
+            min_bookies: self.min_bookies,
+            isolation_group: self.isolation_group.clone(),
+        }
+    }
+
+    /// Quorum for new ledgers: namespace persistence when fully set, else `fallback`.
+    pub fn quorum_or(&self, fallback: om_ol::QuorumPolicy) -> om_ol::QuorumPolicy {
+        let set = self.persistence_e > 0 && self.persistence_qw > 0 && self.persistence_qa > 0;
+        if !set {
+            return fallback;
+        }
+        om_ol::QuorumPolicy {
+            e: self.persistence_e,
+            qw: self.persistence_qw,
+            qa: self.persistence_qa,
         }
     }
 }

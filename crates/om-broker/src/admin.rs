@@ -1,4 +1,4 @@
-//! HTTP admin API: health, stats, drain, unload, standby, policies, orphans, metrics.
+//! HTTP admin API: health, stats, drain, unload/load, standby, policies, topics, orphans, metrics.
 //!
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
@@ -12,13 +12,19 @@ const _POLICY_JSON_KEYS: &[&str] = &[
     policy::MIN_BROKERS,
     policy::MIN_BOOKIES,
     policy::ISOLATION_GROUP,
+    policy::RETENTION_MS,
+    policy::TTL_MS,
+    policy::DISPATCH_RATE_MSG,
+    policy::PERSISTENCE_E,
+    policy::PERSISTENCE_QW,
+    policy::PERSISTENCE_QA,
 ];
 use crate::quota::Policy;
 use crate::server::Broker;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -28,7 +34,7 @@ use std::sync::Arc;
 /// Purpose: Bind and serve the admin router on `addr` until the process exits.
 ///
 /// Steps:
-/// 1. Register health/stats/drain/scale-in/unload/standby/promote/policy/topic/alerts/metrics routes.
+/// 1. Register design/25 resource-surface routes (tenants, ns, brokers, load, ledgers, topics).
 /// 2. Bind a TCP listener on `addr`.
 /// 3. Hand the router to `axum::serve` (blocks for the lifetime of the admin task).
 pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> {
@@ -37,11 +43,18 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::STATS, get(stats))
         .route(paths::DRAIN, post(drain))
         .route(paths::SCALE_IN_CHECK, get(scale_in))
+        .route(paths::BROKERS, get(list_brokers))
+        .route(paths::TENANT, put(put_tenant))
+        .route(paths::NAMESPACE, put(put_namespace))
         .route(paths::UNLOAD, post(unload))
+        .route(paths::LOAD, post(load_bundle))
         .route(paths::ASSIGN_STANDBY, post(assign_standby))
         .route(paths::PROMOTE, post(promote))
         .route(paths::POLICIES, put(put_policy))
-        .route(paths::TOPICS, put(topic_put).post(topic_post))
+        .route(paths::TOPICS, put(topic_put).post(topic_post).get(topic_get))
+        .route(paths::TOPICS, delete(admin_delete_topic))
+        .route(paths::LEDGER_ORPHANS, get(ledger_orphans))
+        .route(paths::LEDGER_DELETE, post(ledger_delete))
         .route(paths::LOAD_ALERTS, get(alerts))
         .route(paths::METRICS, get(metrics))
         .with_state(broker);
@@ -73,11 +86,31 @@ fn unauthorized() -> (StatusCode, String) {
     (StatusCode::UNAUTHORIZED, admin::UNAUTHORIZED.to_string())
 }
 
+/// Map `Ok(body)` → 200, `Err` → 500 with error text.
+fn ok_or_500(r: anyhow::Result<String>) -> (StatusCode, String) {
+    match r {
+        Ok(s) => (StatusCode::OK, s),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Map `Ok(())` → 200 + JSON body, `Err` → 500 with error text.
+fn ok_json_or_500(r: anyhow::Result<()>, body: serde_json::Value) -> (StatusCode, String) {
+    match r {
+        Ok(()) => (StatusCode::OK, body.to_string()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Map `Ok(())` → 200 + JSON body, `Err` → `conflict` status with error text.
+fn ok_json_or(r: anyhow::Result<()>, body: serde_json::Value, conflict: StatusCode) -> (StatusCode, String) {
+    match r {
+        Ok(()) => (StatusCode::OK, body.to_string()),
+        Err(e) => (conflict, e.to_string()),
+    }
+}
+
 /// Purpose: Return broker JSON counters for operators.
-///
-/// Steps:
-/// 1. Reject unauthorized requests with 401.
-/// 2. Return [`Broker::stats_json`] as the response body.
 async fn stats(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
@@ -86,11 +119,6 @@ async fn stats(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRes
 }
 
 /// Purpose: Enter drain—stop accepting, flush cursors, unload all owned bundles.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. Call [`Broker::drain`] (errors ignored at HTTP layer; status still reported as draining).
-/// 3. Return `{"status":"draining"}`.
 async fn drain(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
@@ -109,11 +137,6 @@ struct ScaleQ {
 }
 
 /// Purpose: Check whether scaling in to `after` brokers still meets namespace min-broker policy.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. Default `ns` to `"default"` and `after` to 0 when query params are absent.
-/// 3. Call [`Broker::can_scale_in`]; return 200 with `allowed=true` or 409 with `allowed=false`.
 async fn scale_in(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
@@ -138,75 +161,33 @@ async fn scale_in(
     (code, body)
 }
 
-/// Purpose: Unload one namespace bundle from this broker.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. [`Broker::unload_bundle`]; map Ok → 200, Err → 500 with error text.
-async fn unload(
+/// Purpose: List brokers from Meta NodeStore (design/25 GET /brokers).
+async fn list_brokers(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_or_500(b.list_brokers_json().await)
+}
+
+/// Purpose: Create or replace a tenant registry entry.
+async fn put_tenant(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
+    Path(tenant): Path<String>,
+    Json(value): Json<om_metadata::TenantValue>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
-    match b.unload_bundle(&ns, &bundle).await {
-        Ok(()) => (
-            StatusCode::OK,
-            json!({ (admin::UNLOADED): true }).to_string(),
-        ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    ok_json_or_500(
+        b.put_tenant(&tenant, value).await,
+        json!({ (admin::CREATED): true, "tenant": tenant }),
+    )
 }
 
-/// Purpose: Register this broker as standby for a bundle.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. [`Broker::assign_standby`]; conflicts return 409.
-async fn assign_standby(
-    State(b): State<Arc<Broker>>,
-    headers: HeaderMap,
-    axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
-) -> impl IntoResponse {
-    if !auth_ok(&b, &headers) {
-        return unauthorized();
-    }
-    match b.assign_standby(&ns, &bundle).await {
-        Ok(()) => (
-            StatusCode::OK,
-            json!({ (admin::STANDBY): true }).to_string(),
-        ),
-        Err(e) => (StatusCode::CONFLICT, e.to_string()),
-    }
-}
-
-/// Purpose: Promote this standby to owner for a bundle.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. [`Broker::promote_standby`]; conflicts (not standby / CAS fail) return 409.
-async fn promote(
-    State(b): State<Arc<Broker>>,
-    headers: HeaderMap,
-    axum::extract::Path((ns, bundle)): axum::extract::Path<(String, String)>,
-) -> impl IntoResponse {
-    if !auth_ok(&b, &headers) {
-        return unauthorized();
-    }
-    match b.promote_standby(&ns, &bundle).await {
-        Ok(()) => (
-            StatusCode::OK,
-            json!({ (admin::PROMOTED): true }).to_string(),
-        ),
-        Err(e) => (StatusCode::CONFLICT, e.to_string()),
-    }
-}
-
+/// Admin PUT body for namespace policy (PascalCase wire names; design/25).
 #[derive(Deserialize, Default)]
 struct PolicyBody {
-    // rename literals must match `crate::keys::policy::*` (serde needs literals).
     #[serde(default, rename = "PublishRateMsg")]
     publish_rate_msg: i64,
     #[serde(default, rename = "PublishRateByte")]
@@ -219,48 +200,160 @@ struct PolicyBody {
     min_bookies: i32,
     #[serde(default, rename = "IsolationGroup")]
     isolation_group: String,
+    #[serde(default, rename = "RetentionMs")]
+    retention_ms: i64,
+    #[serde(default, rename = "TtlMs")]
+    ttl_ms: i64,
+    #[serde(default, rename = "DispatchRateMsg")]
+    dispatch_rate_msg: i64,
+    #[serde(default, rename = "PersistenceE")]
+    persistence_e: u32,
+    #[serde(default, rename = "PersistenceQw")]
+    persistence_qw: u32,
+    #[serde(default, rename = "PersistenceQa")]
+    persistence_qa: u32,
 }
 
-/// Purpose: Replace the in-memory namespace quota/backlog/min-broker policy.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. Map JSON body fields into [`Policy`] and call [`Broker::set_policy`].
-/// 3. Return `{"ok":true}`.
-async fn put_policy(
+impl From<PolicyBody> for Policy {
+    fn from(b: PolicyBody) -> Self {
+        Self {
+            publish_rate_msg: b.publish_rate_msg,
+            publish_rate_byte: b.publish_rate_byte,
+            backlog_bytes: b.backlog_bytes,
+            min_brokers: b.min_brokers,
+            min_bookies: b.min_bookies,
+            isolation_group: b.isolation_group,
+            retention_ms: b.retention_ms,
+            ttl_ms: b.ttl_ms,
+            dispatch_rate_msg: b.dispatch_rate_msg,
+            persistence_e: b.persistence_e,
+            persistence_qw: b.persistence_qw,
+            persistence_qa: b.persistence_qa,
+        }
+    }
+}
+
+/// Persist namespace policy (shared by `/namespaces/{ns}` and `/policies`).
+async fn write_ns_policy(
+    b: &Broker,
+    headers: &HeaderMap,
+    ns: &str,
+    body: PolicyBody,
+) -> (StatusCode, String) {
+    if !auth_ok(b, headers) {
+        return unauthorized();
+    }
+    ok_json_or_500(
+        b.put_ns_policy_durable(ns, body.into()).await,
+        json!({ (admin::OK): true }),
+    )
+}
+
+/// Purpose: Durable namespace policy PUT (design/25 `PUT .../namespaces/{ns}`).
+async fn put_namespace(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    axum::extract::Path(ns): axum::extract::Path<String>,
+    Path(ns): Path<String>,
     Json(body): Json<PolicyBody>,
+) -> impl IntoResponse {
+    write_ns_policy(&b, &headers, &ns, body).await
+}
+
+/// Purpose: Unload one namespace bundle from this broker.
+async fn unload(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((ns, bundle)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
-    b.set_policy(
-        &ns,
-        Policy {
-            publish_rate_msg: body.publish_rate_msg,
-            publish_rate_byte: body.publish_rate_byte,
-            backlog_bytes: body.backlog_bytes,
-            min_brokers: body.min_brokers,
-            min_bookies: body.min_bookies,
-            isolation_group: body.isolation_group,
-        },
-    );
-    (StatusCode::OK, json!({ (admin::OK): true }).to_string())
+    ok_json_or_500(
+        b.unload_bundle(&ns, &bundle).await,
+        json!({ (admin::UNLOADED): true }),
+    )
 }
 
-/// Purpose: Topic admin PUT—ensure partitioned topics exist/load on this broker.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. If path ends with `/partitions`, parse `n` (default 2, minimum 2 when `n<=0`).
-/// 3. [`Broker::ensure_partitioned_topic`] for the base path; return partition count or 500.
-/// 4. Otherwise 404.
+#[derive(Deserialize, Default)]
+struct LoadQ {
+    broker: Option<String>,
+}
+
+/// Purpose: Local bundle load / acquire (remote `?broker=` → 409 until LoadManager M2).
+async fn load_bundle(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((ns, bundle)): Path<(String, String)>,
+    Query(q): Query<LoadQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    match b.load_bundle(&ns, &bundle, q.broker.as_deref()).await {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::LOADED): true }).to_string(),
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let conflict = msg.contains("remote load") || msg.contains(crate::keys::fail::NOT_OWNER);
+            let code = if conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, msg)
+        }
+    }
+}
+
+/// Purpose: Register this broker as standby for a bundle.
+async fn assign_standby(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((ns, bundle)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_json_or(
+        b.assign_standby(&ns, &bundle).await,
+        json!({ (admin::STANDBY): true }),
+        StatusCode::CONFLICT,
+    )
+}
+
+/// Purpose: Promote this standby to owner for a bundle.
+async fn promote(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((ns, bundle)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_json_or(
+        b.promote_standby(&ns, &bundle).await,
+        json!({ (admin::PROMOTED): true }),
+        StatusCode::CONFLICT,
+    )
+}
+
+/// Purpose: Durable+memory namespace policy (compat path `/policies`).
+async fn put_policy(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    Json(body): Json<PolicyBody>,
+) -> impl IntoResponse {
+    write_ns_policy(&b, &headers, &ns, body).await
+}
+
+/// Purpose: Topic admin PUT — bare create/load or ensure partitions.
 async fn topic_put(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    axum::extract::Path(path): axum::extract::Path<String>,
+    Path(path): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
@@ -272,15 +365,15 @@ async fn topic_put(
             .and_then(|s| s.parse().ok())
             .unwrap_or(2);
         let n = if n <= 0 { 2 } else { n };
-        return match b.ensure_partitioned_topic(base, n).await {
-            Ok(()) => (
-                StatusCode::OK,
-                json!({ (admin::PARTITIONS): n }).to_string(),
-            ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+        return ok_json_or_500(
+            b.ensure_partitioned_topic(base, n).await,
+            json!({ (admin::PARTITIONS): n }),
+        );
     }
-    (StatusCode::NOT_FOUND, admin::NOT_FOUND.into())
+    ok_json_or_500(
+        b.ensure_topic(&path).await,
+        json!({ (admin::CREATED): true, "topic": path }),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -289,44 +382,117 @@ struct OrphanBody {
     candidates: Vec<u64>,
 }
 
-/// Purpose: Topic admin POST—reconcile OL orphan ledger candidates for a topic.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. If path ends with `/orphans/reconcile`, parse candidate ledger ids from JSON.
-/// 3. [`Broker::reconcile_orphans`]; return Marked/Orphans or 500.
-/// 4. Otherwise 404.
+/// Purpose: Topic admin POST — orphan reconcile.
 async fn topic_post(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    axum::extract::Path(path): axum::extract::Path<String>,
+    Path(path): Path<String>,
     body: String,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
-    if let Some(topic) = path.strip_suffix(paths::TOPIC_ORPHANS_RECONCILE_SUFFIX) {
-        let parsed: OrphanBody = serde_json::from_str(&body).unwrap_or_default();
-        return match b.reconcile_orphans(topic, &parsed.candidates).await {
-            Ok((marked, orphans)) => (
-                StatusCode::OK,
-                json!({
-                    (admin::MARKED): marked,
-                    (admin::ORPHANS): orphans
-                })
-                .to_string(),
-            ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+    let Some(topic) = path.strip_suffix(paths::TOPIC_ORPHANS_RECONCILE_SUFFIX) else {
+        return (StatusCode::NOT_FOUND, admin::NOT_FOUND.into());
+    };
+    let parsed: OrphanBody = serde_json::from_str(&body).unwrap_or_default();
+    match b.reconcile_orphans(topic, &parsed.candidates).await {
+        Ok((marked, orphans)) => (
+            StatusCode::OK,
+            json!({
+                (admin::MARKED): marked,
+                (admin::ORPHANS): orphans
+            })
+            .to_string(),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
-    (StatusCode::NOT_FOUND, admin::NOT_FOUND.into())
+}
+
+/// Purpose: Topic admin GET — `/stats` suffix.
+async fn topic_get(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    let Some(topic) = path.strip_suffix(paths::TOPIC_STATS_SUFFIX) else {
+        return (StatusCode::NOT_FOUND, admin::NOT_FOUND.into());
+    };
+    ok_or_500(b.topic_stats_json(topic).await)
+}
+
+/// Purpose: Topic admin DELETE — close open + delete index.
+///
+/// Path ending with `/force` marks remaining ledgers orphan then deletes the index
+/// (design/25 close→trim→delete; force skips trim wait).
+async fn admin_delete_topic(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    if !auth_ok(&b, &headers) {
+        return Err(unauthorized());
+    }
+    let (topic, force) = match path.strip_suffix(paths::TOPIC_FORCE_SUFFIX) {
+        Some(base) => (base.to_string(), true),
+        None => (path, false),
+    };
+    match b.delete_topic(&topic, force).await {
+        Ok(()) => Ok((
+            StatusCode::OK,
+            json!({ (admin::DELETED): true, "topic": topic, "force": force }).to_string(),
+        )),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("still has") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((code, msg))
+        }
+    }
+}
+
+/// Purpose: List MarkOrphan ledger ids.
+async fn ledger_orphans(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_or_500(b.list_orphans_json().await)
+}
+
+#[derive(Deserialize, Default)]
+struct ConfirmQ {
+    confirm: Option<String>,
+}
+
+/// Purpose: Force-delete a ledger (`?confirm=delete` required; design/22).
+async fn ledger_delete(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Query(q): Query<ConfirmQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    if q.confirm.as_deref() != Some(admin::CONFIRM_DELETE) {
+        return (
+            StatusCode::BAD_REQUEST,
+            admin::CONFIRM_REQUIRED.to_string(),
+        );
+    }
+    ok_json_or_500(
+        b.force_delete_ledger(id).await,
+        json!({ (admin::DELETED): true, "ledgerId": id }),
+    )
 }
 
 /// Purpose: Return load-manager density alerts as JSON.
-///
-/// Steps:
-/// 1. Auth check.
-/// 2. Serialize [`Broker::load_alerts`] (fallback `[]` on serialize failure).
 async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
@@ -339,10 +505,6 @@ async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRe
 }
 
 /// Purpose: Expose broker stats under a Prometheus-friendly JSON envelope (no auth).
-///
-/// Steps:
-/// 1. Read [`Broker::stats_json`].
-/// 2. Wrap as `{"broker": <parsed-or-empty>}` and return 200.
 async fn metrics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
     let s = b.stats_json();
     (

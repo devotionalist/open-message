@@ -468,6 +468,44 @@ impl OlClient for RemoteOl {
         self.inner.metas.is_orphan(ledger_id).map_err(map_err)
     }
 
+    /// List orphan ids (local ∪ Oxia `orphan/` prefix).
+    ///
+    /// Steps: blocking [`OxiaLedgerMetaStore::list_orphans`].
+    async fn list_orphans(&self) -> Result<Vec<u64>> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.metas.list_orphans().map_err(map_err)).await
+    }
+
+    /// Force-delete: fence/close → bookie delete_ledger → drop Oxia meta/orphan.
+    ///
+    /// Steps:
+    /// 1. Best-effort `fence_and_recover` then `close` (ignore sealed/missing).
+    /// 2. Load meta ensemble; call `delete_ledger` on each unique bookie (best-effort).
+    /// 3. Drop local writer/offload slots; [`OxiaLedgerMetaStore::delete_ledger_records`].
+    async fn delete(&self, ledger_id: u64) -> Result<()> {
+        let _ = self.fence_and_recover(ledger_id).await;
+        let _ = self.close(ledger_id).await;
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            if let Ok(meta) = inner.metas.as_ref().get(ledger_id as LedgerId) {
+                let mut seen = HashSet::new();
+                for bid in meta.fragments.iter().flat_map(|f| f.ensemble.iter()) {
+                    if !seen.insert(bid.as_str()) {
+                        continue;
+                    }
+                    if let Some(b) = inner.bookies.get(bid) {
+                        let _ = b.delete_ledger(ledger_id as LedgerId);
+                    }
+                }
+            }
+            inner.writers.lock().remove(&ledger_id);
+            inner.offload.lock().remove(&ledger_id);
+            // Orphan mark + local orphan cache cleared inside delete_ledger_records.
+            inner.metas.delete_ledger_records(ledger_id).map_err(map_err)
+        })
+        .await
+    }
+
     /// Prefer pipeline LAC; else read meta on a blocking task.
     ///
     /// Steps:

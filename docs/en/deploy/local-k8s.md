@@ -49,6 +49,7 @@ flowchart TB
   subgraph kind [Local_K8s]
     Proxy[Deployment_proxy]
     Broker[StatefulSet_broker_x2+]
+    Console[Deployment_console]
     Bookie[StatefulSet_bookie_or_openledgerd]
     MetaKV[Oxia_or_OpenKV]
     Chaos[Job_or_Pod_chaos_driver]
@@ -58,12 +59,15 @@ flowchart TB
   Bookie --> PVC
   MetaKV --> PVC
   Broker -->|Get_Cas| MetaKV
+  Console -->|Admin_proxy| Broker
+  Console -->|NodeStore| MetaKV
 ```
 
 | Component | Workload suggestion | Storage |
 |---|---|---|
 | Proxy | Deployment, 2 replicas OK | Stateless |
 | Broker | StatefulSet, ≥2 | Optional emptyDir (no message disk) |
+| Console | Deployment×1 (topology + Admin BFF; see [design/25](../design/25-admin-api.md) §6) | Stateless; SPA baked into image |
 | Bookie / openledgerd | StatefulSet, ≥2 (M1 may be 1) | **PVC → hostPath** (Journal + ledger; see open-ledger) |
 | **Metadata (pick one)** | **Oxia (default)** or **OpenKV** Gateway+Meta+Storage | **PVC → hostPath** (see design/02 §9) |
 | Chaos / Traffic | Job/Deployment | None |
@@ -147,6 +151,7 @@ deploy/k8s/
   bookie/statefulset.yaml   # or wire open-ledger openledgerd
   broker/statefulset.yaml   # METADATA_BACKEND=oxia|openkv + matching ADDR
   proxy/deployment.yaml
+  console.yaml              # om-console BFF + SPA (:8090)
   traffic/generator.yaml
   chaos/rbac.yaml           # allow delete Pod / break network (use carefully)
   chaos/driver.yaml

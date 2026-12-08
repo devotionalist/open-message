@@ -5,3 +5,4 @@ resources:
   - namespace.yaml
   - broker.yaml
   - proxy.yaml
+  - console.yaml

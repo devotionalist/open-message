@@ -406,13 +406,14 @@ impl Broker {
                 return Ok(rt);
             }
         }
+        let quorum = self.policy(&tn.namespace).quorum_or(self.cfg.quorum);
         let ml = Arc::new(ManagedLedger::new(
             &tn.tenant,
             &tn.namespace,
             &tn.topic,
             Arc::clone(&self.meta),
             Arc::clone(&self.ol),
-            self.cfg.quorum,
+            quorum,
         ));
         ml.load().await?;
         let disp = Dispatcher::new(Arc::clone(&ml), Arc::clone(&self.meta), tn.clone(), modes::EXCLUSIVE);
@@ -585,6 +586,230 @@ impl Broker {
     /// Steps: forward to [`Limiter::set_policy`].
     pub fn set_policy(&self, ns: &str, p: Policy) {
         self.quota.set_policy(ns, p);
+    }
+
+    /// Purpose: Persist namespace policy to Meta and mirror into the memory limiter.
+    ///
+    /// Steps:
+    /// 1. `meta.put_ns_policy` with [`Policy::to_meta`].
+    /// 2. [`Self::set_policy`] so produce-path enforcement sees the update immediately.
+    pub async fn put_ns_policy_durable(&self, ns: &str, p: Policy) -> anyhow::Result<()> {
+        self.meta.put_ns_policy(ns, &p.to_meta()).await?;
+        self.set_policy(ns, p);
+        Ok(())
+    }
+
+    /// Purpose: Create/replace a tenant registry entry in Meta (design/07 M1).
+    ///
+    /// Steps: forward to `meta.put_tenant`.
+    pub async fn put_tenant(
+        &self,
+        tenant: &str,
+        value: om_metadata::TenantValue,
+    ) -> anyhow::Result<()> {
+        self.meta.put_tenant(tenant, &value).await?;
+        Ok(())
+    }
+
+    /// Purpose: Local bundle load — acquire ownership on this broker (design/25 load).
+    ///
+    /// Steps:
+    /// 1. Reject when not Serving (`draining`).
+    /// 2. If `target_broker` is set and not this broker id → bail `"remote load not supported"`.
+    /// 3. `try_acquire` / insert into `owned` (same as promote path without standby).
+    ///
+    /// Edge: cross-broker directed load requires LoadManager RPC (M2); Admin returns conflict.
+    pub async fn load_bundle(
+        &self,
+        ns: &str,
+        bundle_id: &str,
+        target_broker: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if self.status.lock().as_str() != status::SERVING {
+            anyhow::bail!("{}", fail::DRAINING);
+        }
+        let remote = target_broker
+            .filter(|t| !t.is_empty() && *t != self.cfg.broker_id.as_str());
+        if let Some(t) = remote {
+            anyhow::bail!("remote load not supported (LoadManager M2); target={t}");
+        }
+        let (rec, _) = self
+            .meta
+            .try_acquire(
+                ns,
+                bundle_id,
+                &self.cfg.broker_id,
+                &self.cfg.advertise,
+                self.cfg.lease_ttl.as_millis() as i64,
+            )
+            .await
+            .map_err(|e| match e {
+                om_metadata::Error::CasRejected => anyhow::anyhow!("{}", fail::NOT_OWNER),
+                other => other.into(),
+            })?;
+        self.owned.lock().insert(
+            format!("{ns}/{bundle_id}"),
+            OwnedBundle {
+                namespace: ns.into(),
+                bundle_id: bundle_id.into(),
+                epoch: rec.epoch,
+            },
+        );
+        Ok(())
+    }
+
+    /// Purpose: Ensure a non-partitioned topic is owned and loaded on this broker (Admin PUT).
+    ///
+    /// Steps: parse topic → [`Self::get_or_load_topic`].
+    pub async fn ensure_topic(&self, topic: &str) -> anyhow::Result<()> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        self.get_or_load_topic(&tn).await?;
+        Ok(())
+    }
+
+    /// Load topic index, treating missing as `None`.
+    async fn get_index_opt(
+        &self,
+        tn: &TopicName,
+    ) -> anyhow::Result<Option<om_metadata::Record<om_metadata::LedgerIndexValue>>> {
+        match self
+            .meta
+            .get_index(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(r) => Ok(Some(r)),
+            Err(om_metadata::Error::NotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    
+    /// Purpose: Delete topic index after closing the open ledger (Admin DELETE lifecycle).
+    ///
+    /// Steps:
+    /// 1. Parse topic; if loaded locally, fence + `close_for_unload` and drop runtime.
+    /// 2. Load index; if open id set, OL close + `clear_open_ledger`.
+    /// 3. Without `force`: refuse when `ledger_ids` still non-empty (trim not run).
+    /// 4. With `force`: `mark_orphan` each remaining id, then `delete_index`.
+    /// 5. When chain already empty, delete the index key.
+    pub async fn delete_topic(&self, topic: &str, force: bool) -> anyhow::Result<()> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        let key = tn.as_str();
+        // Drop the topics mutex before any `.await` (parking_lot guards are !Send;
+        // do not fold into `if let … = self.topics.lock()…` or the guard spans the await).
+        let removed = self.topics.lock().remove(&key);
+        if let Some(rt) = removed {
+            rt.ml.fence_local();
+            rt.disp.stop();
+            let _ = rt.ml.close_for_unload().await;
+        }
+        let Some(rec) = self.get_index_opt(&tn).await? else {
+            return Ok(());
+        };
+        if let Some(open) = rec.value.open_ledger_id {
+            let _ = self.ol.close(open).await;
+            let _ = self
+                .meta
+                .clear_open_ledger(&tn.tenant, &tn.namespace, &tn.topic, open)
+                .await;
+        }
+        // Re-read after clear_open_ledger so delete_index uses the current version.
+        let Some(rec) = self.get_index_opt(&tn).await? else {
+            return Ok(());
+        };
+        if !rec.value.ledger_ids.is_empty() && !force {
+            anyhow::bail!(
+                "topic still has {} ledger(s); trim/cursors first or DELETE ?force=1",
+                rec.value.ledger_ids.len()
+            );
+        }
+        if force {
+            for id in &rec.value.ledger_ids {
+                let _ = self.ol.mark_orphan(*id).await;
+            }
+        }
+        self.meta
+            .delete_index(&tn.tenant, &tn.namespace, &tn.topic, rec.version)
+            .await?;
+        Ok(())
+    }
+
+    /// Purpose: Topic stats for Admin — owner, index, local load (design/25 M2 partial).
+    ///
+    /// Steps:
+    /// 1. Parse topic; metadata lookup for owner; load index (empty if missing).
+    /// 2. Inspect local `topics` map for ready/loaded.
+    /// 3. Optionally read OL `last_entry_id` for open ledger.
+    pub async fn topic_stats_json(&self, topic: &str) -> anyhow::Result<String> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        let now = self.meta.clock.now_unix_milli();
+        let owner = match self.meta.lookup(&tn.namespace, tn.bundle_id()).await {
+            Ok(rec) if !rec.broker_id.is_empty() && now <= rec.lease_expire_at => Some(json!({
+                "brokerId": rec.broker_id,
+                "brokerAddr": rec.broker_addr,
+                "epoch": rec.epoch,
+            })),
+            _ => None,
+        };
+        let (ledger_ids, open_ledger_id) = match self.get_index_opt(&tn).await? {
+            Some(rec) => (rec.value.ledger_ids, rec.value.open_ledger_id),
+            None => (Vec::new(), None),
+        };
+        let key = tn.as_str();
+        let (loaded, ready) = match self.topics.lock().get(&key) {
+            Some(rt) => (true, rt.ml.ready()),
+            None => (false, false),
+        };
+        let open_lac = match open_ledger_id {
+            Some(oid) => self.ol.last_entry_id(oid).await.ok(),
+            None => None,
+        };
+        Ok(json!({
+            "topic": key,
+            "owner": owner,
+            "ledgerIds": ledger_ids,
+            "openLedgerId": open_ledger_id,
+            "openLac": open_lac,
+            "loadedLocally": loaded,
+            "ready": ready,
+        })
+        .to_string())
+    }
+
+    /// Purpose: List BrokerNode records from Meta NodeStore (Admin GET /brokers).
+    ///
+    /// Steps: `list_brokers` → `get_node` each id → JSON array (skip missing).
+    pub async fn list_brokers_json(&self) -> anyhow::Result<String> {
+        let ids = self.meta.list_brokers().await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Ok(rec) = self.meta.get_node(&id).await else {
+                continue;
+            };
+            out.push(json!({
+                "brokerId": id,
+                "addr": rec.value.addr,
+                "status": rec.value.status,
+                "lastHeartbeatAt": rec.value.last_heartbeat_at,
+                "isolationGroups": rec.value.isolation_groups,
+            }));
+        }
+        Ok(serde_json::to_string(&out)?)
+    }
+
+    /// Purpose: List OL MarkOrphan ids for Admin GET /ledgers/orphans.
+    ///
+    /// Steps: `ol.list_orphans` → JSON `{"orphans":[...]}`.
+    pub async fn list_orphans_json(&self) -> anyhow::Result<String> {
+        let orphans = self.ol.list_orphans().await?;
+        Ok(json!({ "orphans": orphans }).to_string())
+    }
+
+    /// Purpose: Force-delete one ledger via OL Client (design/22 Admin danger path).
+    ///
+    /// Steps: `ol.delete(ledger_id)` (also clears the orphan mark).
+    pub async fn force_delete_ledger(&self, ledger_id: u64) -> anyhow::Result<()> {
+        self.ol.delete(ledger_id).await.map_err(Into::into)
     }
 
     /// Purpose: Return namespace policy with broker-level `min_brokers` filled when the stored value is unset.

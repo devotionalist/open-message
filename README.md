@@ -70,6 +70,7 @@ k8s：
 |---|---|
 | `broker` | Broker（Oxia Meta + OM 协议 + Admin + OL） |
 | `proxy` | 生产入口；多 Broker bootstrap |
+| `om-console` | 运维 Console（拓扑 + Admin BFF；见 [25 §6](./docs/design/25-admin-api.md)） |
 | `faultdrill` | Admin Drain 演练 |
 | `omexample` | 客户验收示例 |
 
