@@ -693,6 +693,80 @@ main {
   max-height: min(70vh, 36rem);
 }
 
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(8, 12, 18, 0.72);
+}
+
+.confirm-dialog {
+  width: min(28rem, 100%);
+  margin: 0;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  border-left: 3px solid var(--bad);
+}
+
+.confirm-dialog h2 {
+  margin: 0 0 0.5rem;
+}
+
+.confirm-title-line {
+  margin: 0 0 0.35rem;
+  font-weight: 600;
+}
+
+.confirm-meta {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.85rem 0 1rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #121820;
+  font-size: 0.85rem;
+}
+
+.confirm-meta div {
+  display: grid;
+  grid-template-columns: 4.5rem 1fr;
+  gap: 0.5rem;
+}
+
+.confirm-meta dt {
+  margin: 0;
+  color: var(--muted);
+}
+
+.confirm-meta dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.confirm-path {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 0.78rem;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.confirm-actions button.secondary {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.confirm-dialog button.danger {
+  background: var(--bad);
+}
+
 .gap-grid {
   list-style: none;
   padding: 0;

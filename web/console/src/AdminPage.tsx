@@ -6,12 +6,17 @@ import {
   type Capabilities,
 } from "./api";
 
+type DangerConfirm = {
+  title: string;
+  detail: string;
+};
+
 type RunOpts = {
   label: string;
   path: string;
   init?: RequestInit;
-  /** If set, user must type this exact word before the call runs. */
-  confirmWord?: string;
+  /** When set, show a confirm dialog before calling Admin. */
+  danger?: DangerConfirm;
 };
 
 type Tone = "safe" | "write" | "danger";
@@ -124,7 +129,7 @@ export function AdminPage() {
   const [tenantJson, setTenantJson] = useState(
     '{"adminRoles":[],"allowedClusters":[],"resourceQuotaBytes":null}',
   );
-  const [confirmDraft, setConfirmDraft] = useState("");
+  const [pending, setPending] = useState<RunOpts | null>(null);
   const [busy, setBusy] = useState(false);
   const [lastLabel, setLastLabel] = useState("");
   const [out, setOut] = useState("");
@@ -153,29 +158,38 @@ export function AdminPage() {
   const mappedOk = Boolean(brokerId) && (caps?.brokerAdminMapped ?? []).includes(brokerId);
   const active = NAV.find((n) => n.id === nav) ?? NAV[0];
 
-  async function run(opts: RunOpts) {
+  async function execute(opts: RunOpts) {
     setErr("");
     setOut("");
     setLastLabel(opts.label);
-    if (opts.confirmWord && confirmDraft !== opts.confirmWord) {
-      setErr(`危险操作未确认：请在「确认词」中输入 ${opts.confirmWord}`);
-      return;
-    }
     if (!brokerId) {
       setErr("请先选择目标 Broker（并配置 OM_CONSOLE_BROKER_ADMIN）");
       return;
     }
     setBusy(true);
+    setPending(null);
     try {
       const r = await adminFetch(brokerId, opts.path, opts.init);
       const text = await r.text();
       setOut(`HTTP ${r.status}\n${text || "(empty body)"}`);
-      if (opts.confirmWord) setConfirmDraft("");
     } catch (e) {
       setErr(String(e));
     } finally {
       setBusy(false);
     }
+  }
+
+  function run(opts: RunOpts) {
+    if (opts.danger) {
+      if (!brokerId) {
+        setErr("请先选择目标 Broker（并配置 OM_CONSOLE_BROKER_ADMIN）");
+        return;
+      }
+      setErr("");
+      setPending(opts);
+      return;
+    }
+    void execute(opts);
   }
 
   let panel: ReactNode = null;
@@ -321,7 +335,7 @@ export function AdminPage() {
       panel = (
         <OpsSection
           title="Bundle 归属"
-          blurb="Load 仅本机 Acquire；跨机 ?broker= → 409。Unload / Promote 须确认词。"
+          blurb="Load 仅本机 Acquire；跨机 ?broker= → 409。Unload / Promote 会弹出确认。"
           tone="danger"
         >
           <FieldRow>
@@ -381,11 +395,14 @@ export function AdminPage() {
                   label: "unload",
                   path: bundleActionPath(ns, bundle, "unload"),
                   init: { method: "POST" },
-                  confirmWord: "unload",
+                  danger: {
+                    title: "Unload bundle",
+                    detail: `从 ${brokerId} 卸载 ${ns}/${bundle}。旧 Owner 将拒写，Client 需 Lookup 到新主。`,
+                  },
                 })
               }
             >
-              Unload · 需 unload
+              Unload
             </button>
             <button
               type="button"
@@ -396,11 +413,14 @@ export function AdminPage() {
                   label: "promote",
                   path: bundleActionPath(ns, bundle, "promote"),
                   init: { method: "POST" },
-                  confirmWord: "promote",
+                  danger: {
+                    title: "Promote standby",
+                    detail: `将 ${brokerId} 上 ${ns}/${bundle} 的 Standby 提升为 Owner（Ownership CAS）。`,
+                  },
                 })
               }
             >
-              Promote · 需 promote
+              Promote
             </button>
           </div>
         </OpsSection>
@@ -410,7 +430,7 @@ export function AdminPage() {
       panel = (
         <OpsSection
           title="Topic"
-          blurb="PUT 确保加载；GET stats；DELETE 关开本+删 Index（有链须 …/force）。"
+          blurb="PUT 确保加载；GET stats；DELETE / orphan 会弹出确认（有链须 Force）。"
           tone="write"
         >
           <FieldRow>
@@ -471,11 +491,14 @@ export function AdminPage() {
                   label: "delete topic",
                   path: `/admin/v1/topics/${topic}`,
                   init: { method: "DELETE" },
-                  confirmWord: "delete",
+                  danger: {
+                    title: "Delete topic",
+                    detail: `关闭开本并删除 Index：${topic}。若仍有 ledger 链会返回冲突，需改用 Force。`,
+                  },
                 })
               }
             >
-              DELETE topic · 需 delete
+              DELETE topic
             </button>
             <button
               type="button"
@@ -486,11 +509,14 @@ export function AdminPage() {
                   label: "delete topic force",
                   path: `/admin/v1/topics/${topic}/force`,
                   init: { method: "DELETE" },
-                  confirmWord: "delete",
+                  danger: {
+                    title: "Force delete topic",
+                    detail: `强制删除 ${topic}：剩余 ledger 将 MarkOrphan，再删 Index。不可恢复。`,
+                  },
                 })
               }
             >
-              DELETE …/force · 需 delete
+              DELETE force
             </button>
             <button
               type="button"
@@ -505,11 +531,14 @@ export function AdminPage() {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ candidates: [] }),
                   },
-                  confirmWord: "orphan",
+                  danger: {
+                    title: "Orphan reconcile",
+                    detail: `对 ${topic} 执行 orphan reconcile（当前 candidates 为空列表）。`,
+                  },
                 })
               }
             >
-              Orphan reconcile · 需 orphan
+              Orphan reconcile
             </button>
           </div>
         </OpsSection>
@@ -519,7 +548,7 @@ export function AdminPage() {
       panel = (
         <OpsSection
           title="Ledger / Orphan"
-          blurb="全局 MarkOrphan 列表；强制删须 confirm=delete（经 OL Client，不扫盘）。"
+          blurb="全局 MarkOrphan 列表；强制删除会弹出确认（API 仍带 confirm=delete）。"
           tone="danger"
         >
           <FieldRow>
@@ -551,11 +580,14 @@ export function AdminPage() {
                   label: "delete ledger",
                   path: `/admin/v1/ledgers/${encodeURIComponent(ledgerId.trim())}/delete?confirm=delete`,
                   init: { method: "POST" },
-                  confirmWord: "delete",
+                  danger: {
+                    title: "Force delete ledger",
+                    detail: `经 OL Client 删除 ledger ${ledgerId.trim()}（不扫盘）。误删不可恢复。`,
+                  },
                 })
               }
             >
-              Force delete ledger · 需 delete
+              Force delete ledger
             </button>
           </div>
         </OpsSection>
@@ -565,7 +597,7 @@ export function AdminPage() {
       panel = (
         <OpsSection
           title="节点生命周期"
-          blurb="缩容前检查；Drain 拒绝新流量并卸载本机 bundle。"
+          blurb="缩容前检查；Drain 会弹出确认并拒绝新流量、卸载本机 bundle。"
           tone="danger"
         >
           <FieldRow>
@@ -596,11 +628,14 @@ export function AdminPage() {
                   label: "drain",
                   path: "/admin/v1/brokers/drain",
                   init: { method: "POST" },
-                  confirmWord: "drain",
+                  danger: {
+                    title: "Drain broker",
+                    detail: `对 ${brokerId} 执行 Drain：停止接新连接，刷 cursor，卸载全部 owned bundle。`,
+                  },
                 })
               }
             >
-              Drain · 需 drain
+              Drain
             </button>
           </div>
         </OpsSection>
@@ -641,7 +676,7 @@ export function AdminPage() {
                 {active.label} {toneBadge(active.tone)}
               </h2>
               <p className="muted" style={{ margin: "0.25rem 0 0" }}>
-                目标 Broker 与确认词对所有分区生效；危险操作需输入确认词。
+                选择目标 Broker；危险操作会弹出确认对话框（取消 / 确认执行）。
               </p>
             </div>
             <button className="secondary" type="button" onClick={() => void refresh()}>
@@ -660,15 +695,6 @@ export function AdminPage() {
                   </option>
                 ))}
               </select>
-            </div>
-            <div className="field">
-              <label>危险操作确认词</label>
-              <input
-                value={confirmDraft}
-                onChange={(e) => setConfirmDraft(e.target.value)}
-                placeholder="unload / promote / drain / orphan / delete"
-                autoComplete="off"
-              />
             </div>
           </FieldRow>
           {!mappedOk && brokerId && (
@@ -707,6 +733,60 @@ export function AdminPage() {
           <pre className="pre admin-pre">{out || "在左侧选分区，执行操作后响应显示在这里。"}</pre>
         </div>
       </aside>
+
+      {pending?.danger && (
+        <div
+          className="confirm-backdrop"
+          role="presentation"
+          onClick={() => !busy && setPending(null)}
+        >
+          <div
+            className="confirm-dialog panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="confirm-title">
+              确认危险操作 <span className="badge bad">危险</span>
+            </h2>
+            <p className="confirm-title-line">{pending.danger.title}</p>
+            <p className="muted">{pending.danger.detail}</p>
+            <dl className="confirm-meta">
+              <div>
+                <dt>Broker</dt>
+                <dd>{brokerId || "—"}</dd>
+              </div>
+              <div>
+                <dt>操作</dt>
+                <dd>{pending.label}</dd>
+              </div>
+              <div>
+                <dt>路径</dt>
+                <dd className="confirm-path">{pending.path}</dd>
+              </div>
+            </dl>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => setPending(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={busy}
+                onClick={() => void execute(pending)}
+              >
+                {busy ? "执行中…" : "确认执行"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
