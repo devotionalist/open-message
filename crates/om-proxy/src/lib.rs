@@ -337,14 +337,19 @@ impl Proxy {
         let (bootstrap, boot_addr) = self.dial_bootstrap().await?;
         tracing::debug!(broker=%boot_addr, "client bootstrap");
 
+        // Split the client and bootstrap streams into reader and writer halves.
         let (cr, cw) = client.into_split();
         let (br, bw) = bootstrap.into_split();
         let mut cr = BufReader::new(cr);
+
+        // Wrap the writer halves in an Arc<Mutex<OwnedWriteHalf>> to allow concurrent access.
         let client_w: SharedWrite = Arc::new(Mutex::new(cw));
         let boot_w: SharedWrite = Arc::new(Mutex::new(bw));
         let mut boot_r = BufReader::new(br);
 
+        // Read the first frame from the client.
         let connect = read_raw_frame(&mut cr).await?;
+        // Check if the first frame is a CONNECT frame.
         if connect.header.type_ != types::CONNECT {
             anyhow::bail!("{}", client_msg::FIRST_FRAME_MUST_BE_CONNECT);
         }
@@ -359,15 +364,21 @@ impl Proxy {
         let owners: OwnerConns = Arc::new(Mutex::new(HashMap::new()));
         let maps: Arc<Mutex<SessionMaps>> = Arc::new(Mutex::new(SessionMaps::default()));
 
+        // Spawn a task to read frames from the bootstrap and write them to the client.
         {
             let cw = Arc::clone(&client_w);
             let proxy = Arc::clone(&self);
             tokio::spawn(async move {
+                // Read frames from the bootstrap and write them to the client.
                 let mut r = boot_r;
                 while let Ok(fr) = read_raw_frame(&mut r).await {
+
+                    // If the frame is a LOOKUP_RESPONSE, ingest it into the lookup cache.
                     if fr.header.type_ == types::LOOKUP_RESPONSE {
                         ingest_lookup(&proxy.lookup, &fr);
                     }
+
+                    // Write the frame to the client.
                     if write_locked(&cw, &fr.raw).await.is_err() {
                         break;
                     }
@@ -375,11 +386,17 @@ impl Proxy {
             });
         }
 
+        // Loop on client frames: Lookup / Producer / Subscribe / Send / Flow|Ack → handlers; all other types passthrough to bootstrap.
         loop {
+            // Read a raw frame from the client.
             let fr = read_raw_frame(&mut cr).await?;
             match fr.header.type_.as_str() {
+                // Handle Lookup requests by forwarding to the bootstrap or client.
                 types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
+                // Handle Producer requests by forwarding to the appropriate Owner.
                 types::PRODUCER => {
+
+                    // Forward the Producer request to the appropriate Owner.
                     self.forward_bound(
                         &fr,
                         &connect_body,
@@ -390,7 +407,11 @@ impl Proxy {
                     )
                     .await?;
                 }
+
+                // Handle Subscribe requests by forwarding to the appropriate Owner.
                 types::SUBSCRIBE => {
+
+                    // Forward the Subscribe request to the appropriate Owner.
                     self.forward_bound(
                         &fr,
                         &connect_body,
@@ -401,6 +422,8 @@ impl Proxy {
                     )
                     .await?;
                 }
+
+                // Handle Send requests by forwarding to the appropriate Owner.
                 types::SEND => {
                     let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
                     let url = {
@@ -409,6 +432,8 @@ impl Proxy {
                     };
                     write_to_owner_or_boot(&owners, &boot_w, &url, &boot_addr, &fr.raw).await?;
                 }
+
+                // Handle Flow/Ack/AckCumulative requests by forwarding to the appropriate Owner.
                 types::FLOW | types::ACK | types::ACK_CUMULATIVE => {
                     let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
                     let url = {
@@ -442,9 +467,11 @@ impl Proxy {
             .ensure_owner(&topic, connect_body, client_w, owners, maps)
             .await?;
         {
+            // Lock the session maps and bind the producer or consumer id to the Owner URL.
             let mut m = maps.lock().await;
             match binding {
                 Binding::Producer => {
+                    // Bind the producer id to the Owner URL in the session maps.
                     m.bind_topic(
                         topic,
                         url.clone(),
@@ -453,6 +480,7 @@ impl Proxy {
                     );
                 }
                 Binding::Consumer => {
+                    // Bind the consumer id to the Owner URL in the session maps.
                     m.bind_topic(
                         topic,
                         url.clone(),
@@ -462,6 +490,7 @@ impl Proxy {
                 }
             }
         }
+        // Forward the raw frame to the Owner connection.
         forward_to(owners, &url, &fr.raw).await
     }
 
@@ -711,19 +740,18 @@ async fn write_locked(w: &SharedWrite, raw: &[u8]) -> anyhow::Result<()> {
 /// Write to the Owner connection when available; otherwise fall back to bootstrap.
 ///
 /// Steps:
-/// 1. If `url` differs from bootstrap and an Owner write half exists, write there.
+/// 1. If an Owner write half exists for `url`, write there (even when `url == boot_addr`).
+///    Producer/Subscribe bind on the Owner session; bootstrap is a different TCP conn.
 /// 2. Otherwise write to the bootstrap connection.
 async fn write_to_owner_or_boot(
     owners: &OwnerConns,
     boot_w: &SharedWrite,
     url: &str,
-    boot_addr: &str,
+    _boot_addr: &str,
     raw: &[u8],
 ) -> anyhow::Result<()> {
-    if url != boot_addr {
-        if let Some(w) = owners.lock().await.get(url).cloned() {
-            return write_locked(&w, raw).await;
-        }
+    if let Some(w) = owners.lock().await.get(url).cloned() {
+        return write_locked(&w, raw).await;
     }
     write_locked(boot_w, raw).await
 }

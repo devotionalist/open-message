@@ -38,7 +38,8 @@ Subscribe(topic, subscription, mode) → Flow(permits)
 # permits 用尽后需再 Flow，否则不再推送
 ```
 
-Go 可运行示例见 [sdk-go.md](./sdk-go.md)。本地 K8s：`./scripts/k8s-customer-accept.sh`。
+本仓无 SDK 也可跑通：[`examples/README.md`](../../examples/README.md) 或 `./scripts/local-example.sh`。  
+Go SDK 见 [sdk-go.md](./sdk-go.md)。本地 K8s：`./scripts/k8s-customer-accept.sh`。
 
 端到端验收：Lookup（由 SDK/Proxy 完成）→ Produce → Consume → Ack。
 
