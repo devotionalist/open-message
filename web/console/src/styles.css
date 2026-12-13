@@ -794,3 +794,55 @@ main {
   color: #6b7c90;
   font-family: "IBM Plex Mono", ui-monospace, monospace;
 }
+
+.obs-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: 0.55rem;
+  margin: 0.85rem 0 0.35rem;
+}
+
+.obs-kpi {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 0.65rem;
+  background: #121820;
+}
+
+.obs-kpi strong {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 1.05rem;
+}
+
+.obs-sub {
+  margin: 1rem 0 0.45rem;
+  font-size: 0.85rem;
+}
+
+.obs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.obs-table th,
+.obs-table td {
+  text-align: left;
+  padding: 0.35rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.obs-table th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.obs-alerts {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}

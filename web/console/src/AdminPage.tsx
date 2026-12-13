@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  alert as alertKeys,
+  brokerNode,
+  capability,
+  HEALTH_OK,
+  paths,
+  stats as statsKeys,
+} from "./adminKeys";
+import {
   adminFetch,
+  adminJson,
+  adminText,
   fetchCapabilities,
   fetchTopology,
   type Capabilities,
@@ -36,7 +46,7 @@ const NAV: {
   hint: string;
   tone: Tone;
 }[] = [
-  { id: "observe", label: "观测", hint: "Health / Stats / Brokers", tone: "safe" },
+  { id: "observe", label: "观测", hint: "本机健康 / 计数 / 告警", tone: "safe" },
   { id: "tenant", label: "租户", hint: "TenantStore", tone: "write" },
   { id: "namespace", label: "Namespace", hint: "策略 / 配额", tone: "write" },
   { id: "bundle", label: "Bundle", hint: "Load / Unload", tone: "danger" },
@@ -98,6 +108,27 @@ function bundleActionPath(ns: string, bundle: string, action: string, query = ""
   return `/admin/v1/namespaces/${encodeURIComponent(ns)}/bundles/${encodeURIComponent(bundle)}/${action}${query}`;
 }
 
+type ObserveSnap = {
+  healthOk: boolean;
+  healthBody: string;
+  stats: Record<string, unknown> | null;
+  brokers: Record<string, unknown>[];
+  alerts: Record<string, unknown>[];
+  atMs: number;
+};
+
+function numField(obj: Record<string, unknown> | null, key: string): string {
+  if (!obj) return "—";
+  const v = obj[key];
+  if (typeof v === "number") return String(v);
+  if (typeof v === "string") return v;
+  return v == null ? "—" : String(v);
+}
+
+function asRecords(v: unknown): Record<string, unknown>[] {
+  return Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object") : [];
+}
+
 const DEFAULT_NS_POLICY = `{
   "PublishRateMsg": 0,
   "PublishRateByte": 0,
@@ -134,6 +165,9 @@ export function AdminPage() {
   const [lastLabel, setLastLabel] = useState("");
   const [out, setOut] = useState("");
   const [err, setErr] = useState("");
+  const [observe, setObserve] = useState<ObserveSnap | null>(null);
+  const [observeErr, setObserveErr] = useState("");
+  const [observeBusy, setObserveBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     setErr("");
@@ -157,6 +191,50 @@ export function AdminPage() {
   const has = (id: string) => caps?.implemented.includes(id) ?? false;
   const mappedOk = Boolean(brokerId) && (caps?.brokerAdminMapped ?? []).includes(brokerId);
   const active = NAV.find((n) => n.id === nav) ?? NAV[0];
+
+  const loadObserve = useCallback(async () => {
+    if (!brokerId || !(caps?.brokerAdminMapped ?? []).includes(brokerId)) {
+      setObserve(null);
+      return;
+    }
+    setObserveBusy(true);
+    setObserveErr("");
+    try {
+      const impl = caps?.implemented ?? [];
+      const want = (id: string) => impl.includes(id);
+      const [healthBody, stats, brokersJson, alertsJson] = await Promise.all([
+        want(capability.HEALTH) ? adminText(brokerId, paths.HEALTH) : Promise.resolve(""),
+        want(capability.STATS)
+          ? adminJson<Record<string, unknown>>(brokerId, paths.STATS)
+          : Promise.resolve(null),
+        want(capability.GET_BROKERS)
+          ? adminJson<unknown>(brokerId, paths.BROKERS)
+          : Promise.resolve([]),
+        want(capability.LOAD_ALERTS)
+          ? adminJson<unknown>(brokerId, paths.LOAD_ALERTS)
+          : Promise.resolve([]),
+      ]);
+      setObserve({
+        healthOk: healthBody.trim() === HEALTH_OK,
+        healthBody: healthBody.trim(),
+        stats,
+        brokers: asRecords(brokersJson),
+        alerts: asRecords(alertsJson),
+        atMs: Date.now(),
+      });
+    } catch (e) {
+      setObserveErr(String(e));
+    } finally {
+      setObserveBusy(false);
+    }
+  }, [brokerId, caps]);
+
+  useEffect(() => {
+    if (nav !== "observe") return;
+    void loadObserve();
+    const t = setInterval(() => void loadObserve(), 5000);
+    return () => clearInterval(t);
+  }, [nav, loadObserve]);
 
   async function execute(opts: RunOpts) {
     setErr("");
@@ -196,44 +274,121 @@ export function AdminPage() {
   switch (nav) {
     case "observe":
       panel = (
-        <OpsSection title="观测" blurb="只读探活、集群成员与负载告警。" tone="safe">
+        <OpsSection
+          title="观测"
+          blurb="进入本页即拉取目标 Broker 的 health / stats / 成员 / 密度告警，每 5s 刷新。拓扑页看连线，这里看计数。"
+          tone="safe"
+        >
           <div className="actions">
             <button
               type="button"
-              disabled={busy || !has("broker.health")}
-              onClick={() => void run({ label: "health", path: "/admin/v1/health" })}
+              className="secondary"
+              disabled={observeBusy || !mappedOk}
+              onClick={() => void loadObserve()}
             >
-              Health
+              {observeBusy ? "刷新中…" : "立即刷新"}
             </button>
             <button
               type="button"
-              disabled={busy || !has("broker.stats")}
-              onClick={() => void run({ label: "stats", path: "/admin/v1/stats" })}
+              className="secondary"
+              disabled={busy || !has(capability.METRICS)}
+              onClick={() => void run({ label: "metrics", path: paths.METRICS })}
             >
-              Stats
-            </button>
-            <button
-              type="button"
-              disabled={busy || !has("broker.metrics")}
-              onClick={() => void run({ label: "metrics", path: "/metrics" })}
-            >
-              Metrics
-            </button>
-            <button
-              type="button"
-              disabled={busy || !has("broker.load_alerts")}
-              onClick={() => void run({ label: "load alerts", path: "/admin/v1/load/alerts" })}
-            >
-              Load alerts
-            </button>
-            <button
-              type="button"
-              disabled={busy || !has("broker.get_brokers")}
-              onClick={() => void run({ label: "brokers", path: "/admin/v1/brokers" })}
-            >
-              List brokers
+              原始 metrics
             </button>
           </div>
+          {observeErr && <p className="error">{observeErr}</p>}
+          {!mappedOk && <p className="muted ops-hint">选中已映射的 Broker 后才会拉观测。</p>}
+          {observe && (
+            <>
+              <div className="obs-kpis">
+                <div className="obs-kpi">
+                  <span className="muted">Health</span>
+                  <strong>
+                    {observe.healthOk ? (
+                      <span className="badge ok">{HEALTH_OK}</span>
+                    ) : (
+                      <span className="badge bad">{observe.healthBody || "fail"}</span>
+                    )}
+                  </strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Status</span>
+                  <strong>{numField(observe.stats, statsKeys.STATUS)}</strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Owned bundles</span>
+                  <strong>{numField(observe.stats, statsKeys.OWNED)}</strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Loaded topics</span>
+                  <strong>{numField(observe.stats, statsKeys.TOPICS)}</strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Produce ok / err</span>
+                  <strong>
+                    {numField(observe.stats, statsKeys.PRODUCE_OK)}
+                    {" / "}
+                    {numField(observe.stats, statsKeys.PRODUCE_ERR)}
+                  </strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">NotOwner</span>
+                  <strong>{numField(observe.stats, statsKeys.NOT_OWNER)}</strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Idempotent hit</span>
+                  <strong>{numField(observe.stats, statsKeys.IDEMPOTENT_HIT)}</strong>
+                </div>
+                <div className="obs-kpi">
+                  <span className="muted">Orphan marked</span>
+                  <strong>{numField(observe.stats, statsKeys.ORPHAN_MARKED)}</strong>
+                </div>
+              </div>
+              <p className="muted ops-hint">
+                {brokerId} · 更新于 {new Date(observe.atMs).toLocaleTimeString()}
+              </p>
+              <h3 className="obs-sub">集群成员（Meta NodeStore）</h3>
+              {observe.brokers.length === 0 ? (
+                <p className="muted">暂无成员记录</p>
+              ) : (
+                <table className="obs-table">
+                  <thead>
+                    <tr>
+                      <th>broker</th>
+                      <th>addr</th>
+                      <th>status</th>
+                      <th>heartbeat</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {observe.brokers.map((row, i) => (
+                      <tr key={String(row[brokerNode.BROKER_ID] ?? i)}>
+                        <td>{String(row[brokerNode.BROKER_ID] ?? "")}</td>
+                        <td>{String(row[brokerNode.ADDR] ?? "")}</td>
+                        <td>{String(row[brokerNode.STATUS] ?? "")}</td>
+                        <td>{String(row[brokerNode.LAST_HEARTBEAT] ?? "")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <h3 className="obs-sub">密度告警</h3>
+              {observe.alerts.length === 0 ? (
+                <p className="muted">当前无告警（topic 密度未超阈值）</p>
+              ) : (
+                <ul className="obs-alerts">
+                  {observe.alerts.map((a, i) => (
+                    <li key={`${a[alertKeys.AT]}-${i}`}>
+                      <span className="badge warn">alert</span>{" "}
+                      {String(a[alertKeys.BROKER] ?? "")} · topics={String(a[alertKeys.TOPICS] ?? "")}{" "}
+                      · {String(a[alertKeys.MESSAGE] ?? "")}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
         </OpsSection>
       );
       break;

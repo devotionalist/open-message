@@ -82,3 +82,19 @@ export async function adminFetch(
     },
   });
 }
+
+/** GET Admin path and parse JSON; throws on non-2xx. */
+export async function adminJson<T>(brokerId: string, adminPath: string): Promise<T> {
+  const r = await adminFetch(brokerId, adminPath);
+  const text = await r.text();
+  if (!r.ok) throw new Error(`${adminPath} ${r.status}: ${text}`);
+  return JSON.parse(text) as T;
+}
+
+/** GET Admin path as text; throws on non-2xx. */
+export async function adminText(brokerId: string, adminPath: string): Promise<string> {
+  const r = await adminFetch(brokerId, adminPath);
+  const text = await r.text();
+  if (!r.ok) throw new Error(`${adminPath} ${r.status}: ${text}`);
+  return text;
+}
