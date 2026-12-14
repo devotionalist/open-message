@@ -31,6 +31,20 @@ English docs under `docs/en/` mirror Chinese paths; Chinese remains authoritativ
 - **多 bundle / 分区并行**：异 bundle 生产、Shared / Key_Shared 消费抬吞吐
 - **半自动负载**：least-loaded 选主 + 密度告警 / 半自动 Unload（LoadManager）
 
+### 消息存储（open-ledger）
+
+语义对齐 BookKeeper；实现为独立仓 [open-ledger](https://github.com/devotionalist/open-ledger)（Bookie / Journal / LedgerMeta / AutoRecovery）。细章见 [01](./docs/design/01-ledger.md) · [17](./docs/design/17-storage-vs-bookkeeper.md) · [19](./docs/design/19-open-ledger-integration.md)。
+
+- **Append-only Ledger**：CLOSED 不可变；`MessageID=(ledgerId,entryId)` 生命周期内唯一不复用
+- **ManagedLedger 链**：Broker 只编排 topic → ledger id 链（Index）；单本 LedgerMeta / ensemble / fragment 由 OL 自管
+- **E / Qw / Qa**：并行写 Qw、等 Qa 确认；Receipt 前 entry 须已在 ≥Qa 个 Bookie **Journal 落盘**（Broker 不做消息 WAL）
+- **LAC 可读**：仅 `entryId ≤ LAC` 对外可读；读走 sticky / 任意持有副本
+- **Fence → Recover → 新本**：切主或遇 Fenced 后尾唯一 `lastEntryId`，再开新 OPEN ledger
+- **AutoRecovery**：underreplicated 由存储侧补副本；加 Bookie 只服务**新** ledger/fragment，不强制搬 CLOSED 历史
+- **换 ensemble**：写路径单 bookie 失败可换 fragment 重试未确认 entry；已 Qa 确认不丢
+- **策略可配**：namespace `persistence{E,Qw,Qa}`、retention / backlog；提高耐久只影响**新** ledger
+- **Offload（设计 / M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL LedgerMeta（见 [24](./docs/design/24-offload.md)）
+
 ### 各节点扩容 / 缩容
 
 | 面 | 扩容 | 缩容 |
