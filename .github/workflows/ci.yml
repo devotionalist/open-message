@@ -19,6 +19,10 @@ jobs:
           repository: devotionalist/open-ledger-client-rust
           path: open-ledger-client-rust
       - uses: dtolnay/rust-toolchain@stable
+      # open-ledger-client build.rs needs `protoc` (prost); missing on bare ubuntu-latest.
+      - name: Install protoc
+        working-directory: ${{ github.workspace }}
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Test
         run: cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-console -p om-tests -- --test-threads=4
       - name: Build bins
