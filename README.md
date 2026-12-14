@@ -5,6 +5,16 @@
 
 面向**超大规模、高并发、高可用、高吞吐**的存算分离消息系统（Rust · Apache-2.0）。
 
+**能力主张（合同见 [34](./docs/design/34-architecture-goals.md)）**
+
+| | |
+|---|---|
+| **水平无限扩容** | 加 Broker / Bookie / Meta shard / 分区 → 并行度上升；**不搬历史消息体** |
+| **无感扩缩** | Drain / Unload / 滚动：业务不改代码；SDK 消化 `NotOwner` / 超时 |
+| **数据一致性** | 已 Receipt 耐久到 Qa；Ownership 线性化；切主尾唯一，禁双主分叉 |
+| **数据存储** | 消息体在 open-ledger；业务 Meta 在 Oxia；LedgerMeta/AR 由 OL 自管 |
+| **故障自恢复** | 单点宕机停在 L0–L2 自愈；日常不依赖人工搬盘 |
+
 | 层 | 权威落点 |
 |---|---|
 | 消息体 | [open-ledger](https://github.com/devotionalist/open-ledger) Bookie（Journal + ledger） |
@@ -12,67 +22,87 @@
 | LedgerMeta / AR | open-ledger Metadata `/open-ledger/`（与 OM 前缀隔离） |
 | 生产入口 | Proxy（`om://host:port`）；Broker 对应用透明 |
 
-验收边界以 [架构目标](./docs/design/34-architecture-goals.md) 为准；**不加未压测的 QPS 口号**。默认 **at-least-once**；跨切主精确一次见 [23](./docs/design/23-producer-idempotency.md)。
+默认 **at-least-once**；跨切主精确一次见 [23](./docs/design/23-producer-idempotency.md)。**不加未压测的 QPS 口号**。
 
 ---
 
 ## 核心能力
 
-呈现方式对标 [Apache Pulsar Main features](https://github.com/apache/pulsar#main-features)；细节见设计细章。
+### 1. 水平无限扩容
 
-### 消息存储
+并发度随资源近似水平扩展——加节点即抬并行面，**禁止把搬迁历史消息体当作扩容必经路径**。
 
-语义对齐 BookKeeper；实现仓 [open-ledger](https://github.com/devotionalist/open-ledger)。细章：[01](./docs/design/01-ledger.md) · [17](./docs/design/17-storage-vs-bookkeeper.md) · [19](./docs/design/19-open-ledger-integration.md)。
-
-- **Append-only Ledger**：CLOSED 不可变；`MessageID=(ledgerId,entryId)` 生命周期内唯一
-- **ManagedLedger**：Broker 只编排 topic → ledger id 链；单本 Meta / ensemble / fragment 由 OL 自管
-- **E / Qw / Qa**：并行写 Qw、等 Qa；Receipt 前须 ≥Qa 个 Bookie **Journal 落盘**（Broker 无消息 WAL）
-- **LAC**：仅 `entryId ≤ LAC` 可读；读 sticky 或任意持有副本
-- **Fence → Recover → 新本**：切主后尾唯一 `lastEntryId`，再开 OPEN ledger
-- **AutoRecovery**：underreplicated 由存储侧补副本；加盘只打**新** ledger/fragment，不搬 CLOSED 历史
-- **换 ensemble**：单 bookie 写失败可换 fragment 重试未确认 entry；已 Qa 不丢
-- **策略**：namespace `persistence{E,Qw,Qa}`、retention / backlog；调耐久只影响新 ledger
-- **Offload（M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL（[24](./docs/design/24-offload.md)）
-
-### 一致性
-
-- **已 Receipt**：耐久在 Qa；容忍丢 Qa−1 盘不丢已确认
-- **Ownership**：租约 + Meta CAS + epoch；至多一主，禁止双主分叉
-- **同 Owner 全序**：单 writer；跨切主精确一次按幂等里程碑诚实分期
-- **Cursor**：持久位点；崩溃窗口允许重复投递
-
-### 吞吐与扩展
-
-- **四面并行**：Broker（多 Owner）· Meta（多 key/shard）· Bookie（多 ledger）· 消费（Shared / 分区）
-- **不搬历史消息体**：加节点抬并行度；热点靠拆 partition / split bundle / 打散 key
+- **Broker**：多 bundle / 多 Owner；Unload 把流量接到新节点
+- **Bookie**：注册即服务**新** ledger / fragment；CLOSED 历史默认不动
+- **Meta**：加 shard 抬异 key CAS 并行
+- **消费**：Shared / Key_Shared / 加分区抬消费并行
+- **热点**：拆 partition · split bundle · 打散 key——**不是**搬盘
 - **半自动负载**：least-loaded 选主 + 密度告警 / 半自动 Unload（LoadManager）
-- **背压**：Producer pending / Flow permits；Proxy Lookup 缓存 + NotOwner 纠偏
-- **不承诺**：单 bundle 无限写并发；单 Meta key 写 QPS 随机器线性；跨分区全局有序且无限并行
+- **边界（诚实）**：单 bundle 写并发有上限；单 Meta key 写不随机器线性；跨分区全局有序 ≠ 无限并行
 
-### 扩容 / 缩容
+### 2. 无感扩缩
+
+「无感」= 应用默认路径**无需人工介入、无需改代码**；不是零错误帧。计划内变更由 Proxy + SDK 消化。
 
 | 面 | 扩容 | 缩容 |
 |---|---|---|
 | **Broker** | 注册 → Unload 迁 bundle → 新 Owner 接流 | Drain → Unload 清 owned → `scale-in-check` → 下线 |
-| **Bookie** | 注册；**新** ledger/fragment 可落新节点 | 摘候选 + AutoRecovery；不靠搬 CLOSED 历史 |
-| **Meta（Oxia）** | 加 shard / 扩副本，抬异 key CAS 并行 | 窗口内允许 ErrRetry；禁假装切主完成 |
-| **Proxy** | 加副本 + 入口 LB；客户端仍用同一 service URL | 摘副本；未确认 Send 按可重试语义恢复 |
-| **Console** | 扩副本；Admin BFF 指向当前 Broker 集 | 更新 `OM_CONSOLE_BROKER_ADMIN` 后滚动 |
+| **Bookie** | 注册；新 ledger/fragment 落新节点 | 摘候选 + AutoRecovery；不靠搬 CLOSED |
+| **Meta（Oxia）** | 加 shard / 扩副本 | 窗口内允许 ErrRetry；禁假装切主完成 |
+| **Proxy** | 加副本 + 入口 LB；**同一 service URL** | 摘副本；未确认 Send 可重试恢复 |
+| **Console** | 扩副本 | 更新 `OM_CONSOLE_BROKER_ADMIN` 后滚动 |
 
-手册：[扩容](./docs/ops/runbooks/scale-out.md) · [缩容](./docs/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/ops/runbooks/broker-drain-unload.md)
+- 客户端对 `NotOwner` / `Timeout` / 断连：**Lookup → 换后端 → 有限退避重试**（Go / Rust SDK）
+- 统一入口连 Proxy；Broker 地址对应用透明
+- 手册：[扩容](./docs/ops/runbooks/scale-out.md) · [缩容](./docs/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/ops/runbooks/broker-drain-unload.md)
 
-### 高可用与近无感
+### 3. 数据一致性
 
-- **计划内**：Drain / 滚动 / 扩缩 → SDK 对 `NotOwner` / 超时 **Lookup → 重连重试**
-- **崩溃切主**：短暂不可写后自动 Acquire；允许超时帧，业务无需改代码
-- **统一入口**：连 Proxy；Broker 地址对应用透明
-- **多租户**：tenant / namespace 策略；Admin HTTP + Console
-- **可观测**：stats / metrics、`faultdrill`、本地 K8s 验收
+按对象分档「强」，禁止口号化全局线性化。
+
+| 对象 | 合同 |
+|---|---|
+| **已 Receipt 的 Produce** | 耐久在 Qa；容忍丢 Qa−1 盘不丢已确认 |
+| **Ownership** | 租约 + Meta CAS + epoch；**至多一主** |
+| **Ledger 尾** | Fence → Recover → 全局同一 `lastEntryId`；禁双主分叉日志 |
+| **同 Owner 消息序** | 单 writer 全序 |
+| **Cursor** | 持久位点；崩溃窗口允许重复投递 |
+| **Lookup 缓存** | 允许短暂陈旧，靠 NotOwner 纠正 |
+
+硬禁：未 Recover 完成对外成功写；双 Owner 同时 Append；对外宣称超过里程碑的 exactly-once。
+
+### 4. 数据存储
+
+语义对齐 BookKeeper；实现仓 [open-ledger](https://github.com/devotionalist/open-ledger)。细章：[01](./docs/design/01-ledger.md) · [17](./docs/design/17-storage-vs-bookkeeper.md) · [19](./docs/design/19-open-ledger-integration.md)。
+
+- **Append-only Ledger**：CLOSED 不可变；`MessageID=(ledgerId,entryId)` 生命周期唯一
+- **ManagedLedger**：Broker 只编 topic → ledger id 链；单本 Meta / ensemble / fragment 由 OL 自管
+- **E / Qw / Qa**：并行写 Qw、等 Qa；Receipt 前须 ≥Qa 个 Bookie **Journal 落盘**（Broker **无**消息 WAL）
+- **LAC**：仅 `entryId ≤ LAC` 可读
+- **换 ensemble**：写路径单盘失败可换 fragment；已 Qa 确认不丢
+- **策略**：`persistence{E,Qw,Qa}`、retention / backlog；调耐久只影响**新** ledger
+- **Offload（M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL（[24](./docs/design/24-offload.md)）
+
+### 5. 节点故障自恢复
+
+常见故障停在 **L0–L2 自愈**（[00 §2](./docs/design/00-principles.md)）；日常依赖人工搬盘 = 设计失败。
+
+| 故障面 | 自愈路径 | 用户观感 |
+|---|---|---|
+| **Broker Owner 崩溃** | 租约过期 → 他者 Acquire → Fence → Recover → 新 ledger | 该 bundle 短暂不可写后自动续服 |
+| **计划内下线** | Drain → Unload CAS → 他者 Acquire | SDK 近无感重试 |
+| **Bookie 单挂（Qa 仍满足）** | 写继续；AutoRecovery 补副本；新写可用新盘 | 已 Receipt 不丢 |
+| **写路径单 bookie 失败** | 换 ensemble / fragment 重试未确认 entry | 未确认可重试 |
+| **Meta 分片切换** | ErrRetry / 法定人数恢复；禁假装切主完成 | Lookup / 租约恢复后继续 |
+| **旧主诈尸** | epoch / Fence 拒绝旧写 | 防双主分叉 |
+
+演练：`faultdrill`、本地 K8s fault drill（[32](./docs/design/32-operations.md)）。
 
 ### 消息与订阅
 
 - Topic / 队列语义；订阅 **Exclusive · Failover · Shared · Key_Shared**（按里程碑）
 - 官方 SDK：**Go** / **Rust**（Produce · Consume · Ack；默认可重试码集对齐）
+- 多租户与配额：tenant / namespace；Admin HTTP + Console；stats / metrics
 
 ---
 
