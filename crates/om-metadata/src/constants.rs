@@ -42,6 +42,6 @@ pub mod kv {
     pub const NODE_BROKER_PREFIX: &str = "node/broker/";
     /// Tenant registry: `tenant/{tenant}`.
     pub const TENANT_PREFIX: &str = "tenant/";
-    /// Namespace policy: `ns/policy/{ns}` (design/07; durable Admin PUT).
+    /// Namespace policy: `ns/policy/{tenant}/{ns}` (design/07; durable Admin PUT).
     pub const NS_POLICY_PREFIX: &str = "ns/policy/";
 }

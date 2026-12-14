@@ -28,10 +28,13 @@
 | API | 语义 |
 |---|---|
 | `PUT /admin/v1/tenants/{t}` | 建租户 |
-| `PUT .../namespaces/{ns}` | 策略：persistence E/Qw/Qa、retention、quota |
+| `DELETE /admin/v1/tenants/{t}` | 删租户（有下属 ns/topic 时 409；`?force=true` 级联） |
+| `PUT .../namespaces/{tenant}/{ns}` | 策略：persistence E/Qw/Qa、retention、quota（Namespace 挂在租户下） |
+| `DELETE .../namespaces/{tenant}/{ns}` | 删 ns（有 topic/ownership 时 409；`?force=true` 级联） |
 | `PUT .../topics/{topic}` | 建逻辑 topic / partitions |
 | `DELETE .../topics/{topic}` | 关闭写 → 等 cursor → trim → 删 Index |
-| `GET .../topics/{topic}/stats` | 吞吐、积压、owner |
+| `GET .../topics/{topic}/stats` | 吞吐摘要、积压、owner、链长（不含全量 ledger 列表） |
+| `GET .../topics/{topic}/internalStats` | 单 topic 有序 `ledgers[]`（Pulsar stats-internal；按需） |
 | `GET .../brokers` | NodeStore 列表 |
 | `POST .../bundles/{id}/unload` | 优雅 Unload |
 | `POST .../bundles/{id}/load?broker=` | 指定迁入（可选） |
@@ -78,7 +81,10 @@ Unload/Load **必须**走 Ownership CAS + epoch；Admin 不得「只改本地图
 |---|---|
 | `GET /api/v1/topology` | 拓扑 JSON：Meta NodeStore 经纪人 + 可选 env 装饰的 Proxy/Bookie/Oxia |
 | `GET /api/v1/capabilities` | `{ implemented, gaps }`：驱动 UI，禁止对 gap 发假请求 |
-| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | 反代到该 Broker Admin HTTP（基址来自 `OM_CONSOLE_BROKER_ADMIN` 映射） |
+| `GET /api/v1/catalog` | 资源目录：Meta 租户 / ns 策略 / bundle 归属 / topic Index（**不以 Broker 为维度**） |
+| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | 反代到该 Broker Admin HTTP（写操作由 UI 选 Owner / 迁入目标，不要求运维先选 Broker） |
+
+Console 导航：**Ledger 不是一级资源**；链在 Topic Internal；`Orphan` 页仅 MarkOrphan 列表 + 强制删除（可从 Topic 链点入）。
 
 BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 `OM_CONSOLE_BROKER_ADMIN=id=http://host:8080,...`。
 
@@ -89,13 +95,16 @@ BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 
 | Unload（ns/bundle） | **已实现** |
 | Standby assign / promote | **已实现** |
 | health / stats / metrics / load alerts / drain / scale-in-check | **已实现** |
-| `PUT` tenants | **已实现**（Meta `tenant/{t}`；design/07 M1） |
-| `PUT` namespaces（含 persistence/retention/quota） | **已实现**（Durable `ns/policy/{ns}` + 内存限流镜像；新 ledger 用 ns persistence，否则进程默认 quorum） |
+| `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
+| `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership） |
 | `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index；链非空须 `.../force` 或先 trim） |
 | Topic partitions ensure / orphan reconcile | **已实现** |
-| `GET .../topics/{topic}/stats` | **已实现**（owner + Index + 本地 load/LAC；非完整吞吐直方图） |
+| `GET .../topics/{topic}/stats` | **已实现**（owner + 链长 + open LAC + 本地 load；非完整吞吐直方图；**不含**全量 `ledgerIds`） |
+| `GET .../topics/{topic}/internalStats` | **已实现**（按需返回有序 `ledgers[]`；entries/size 待 OL 暴露） |
+| `GET /api/v1/catalog` topics | **摘要**：`ledgerCount` + `openLedgerId`（对齐 Pulsar list，不内嵌全链） |
 | `GET .../brokers` | **已实现**（NodeStore）；Console 拓扑仍可 Meta 合成 |
-| `POST .../load` | **已实现**（本机 Acquire）；`?broker=` 指向他机 → **409**（跨机 LoadManager 属 M2） |
+| `POST .../load` | **已实现**（本机 Acquire）；`?broker=` → **Admin HTTP 转发**到目标机本地 load（NodeStore `admin_http`；防环头 `X-OM-Load-Forwarded`） |
+| Topic PUT 选主 | **已实现**：非 least-loaded → **409** JSON `preferredBroker` / `preferredAddr`（Console 可 hop 重试） |
 | `GET .../ledgers/orphans` | **已实现**（OL MarkOrphan 列表） |
 | `POST .../ledgers/{id}/delete` | **已实现**（`?confirm=delete`；经 OL Client Delete，禁扫盘） |
 

@@ -95,3 +95,14 @@ Policy: over quota Unload heaviest; forbid back-and-forth moves without cool-dow
 - M1: fixed N bundles; **manual** Unload; multi-bundle on one machine for development only.  
 - M2: **partitioned topics + reporting + semi-auto LoadManager + density alerts** (exit gate).  
 - M3: automatic split / merge bundles.
+
+## 9. Implementation notes (Rust vs §6)
+
+| Item | Status |
+|---|---|
+| Fixed N bundles | **Done**: `NUM_BUNDLES` (default 4); topic→bundle = FNV-1a(`tenant/ns/topic`) |
+| Unowned placement | **Done**: least owned among Serving (tie → smallest broker id) may `try_acquire`; Lookup returns preferred advertise otherwise |
+| Density alerts | **Done**: topic density + semi-auto unload alerts |
+| Semi-auto Unload | **Done**: renew loop unloads one bundle when over `MAX_BUNDLES_PER_BROKER` or `local > cluster_min+1` (with cool-down) |
+| LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); dedicated gRPC can harden later |
+| Console hop | Least `owned` from topology + retry on 409 `preferredBroker` |

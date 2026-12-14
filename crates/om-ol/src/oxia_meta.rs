@@ -177,13 +177,17 @@ impl OxiaLedgerMetaStore {
     /// 2. Union with the local `orphans` set; sort unique ids.
     pub fn list_orphans(&self) -> OlResult<Vec<LedgerId>> {
         let min = self.full(&format!("{}/", ol_kv::ORPHAN));
-        let max = format!("{min}\u{ff}");
         let mut ids: HashSet<LedgerId> = self.orphans.lock().iter().copied().collect();
+        // Unbounded end + prefix filter: Oxia slash-aware order rejects shallow
+        // `min+\u{ff}` upper bounds for nested keys (same as om-metadata list_prefix).
         let rows = self
             .kv
-            .range_sync(&min, &max)
+            .range_sync(&min, "")
             .map_err(|e| OlError::Internal(e.to_string()))?;
         for (k, _, _) in rows {
+            if !k.starts_with(&min) {
+                continue;
+            }
             if let Some(Ok(id)) = k.strip_prefix(&min).map(str::parse) {
                 ids.insert(id);
             }

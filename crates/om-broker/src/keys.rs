@@ -19,14 +19,17 @@ pub mod fail {
     pub const UNAVAILABLE: &str = "unavailable";
     pub const BUSY: &str = "busy";
     pub const TOPIC_NOT_READY: &str = "topic not ready";
+    /// This broker is not the least-loaded candidate for an unowned bundle.
+    pub const NOT_PREFERRED: &str = "not preferred";
 }
 
 /// Topic / bundle defaults.
 pub mod topic {
+    pub const DEFAULT_TENANT: &str = "public";
     pub const DEFAULT_NS: &str = "default";
     pub const DEFAULT_BROKER_ID: &str = "broker-0";
-    /// Single-bundle id until multi-bundle lands.
-    pub const FULL_RANGE_BUNDLE: &str = "00000000-ffffffff";
+    /// Single-bundle id when `NUM_BUNDLES=1` (also [`om_metadata::FULL_RANGE_BUNDLE`]).
+    pub const FULL_RANGE_BUNDLE: &str = om_metadata::FULL_RANGE_BUNDLE;
     pub const SPLIT_LEFT: &str = "00000000-7fffffff";
     pub const SPLIT_RIGHT: &str = "80000000-ffffffff";
 }
@@ -46,6 +49,12 @@ pub mod env {
     pub const MIN_BOOKIES: &str = "MIN_BOOKIES";
     pub const MIN_BROKERS: &str = "MIN_BROKERS";
     pub const PERSIST_IDEM: &str = "PERSIST_IDEM";
+    /// Fixed namespace bundle count for topic→ownership routing (design/05).
+    pub const NUM_BUNDLES: &str = "NUM_BUNDLES";
+    /// Soft density cap; over this LoadManager semi-auto unloads (design/05).
+    pub const MAX_BUNDLES_PER_BROKER: &str = "MAX_BUNDLES_PER_BROKER";
+    /// Cool-down between semi-auto unloads (seconds).
+    pub const REBALANCE_COOLDOWN_SECS: &str = "REBALANCE_COOLDOWN_SECS";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";
@@ -72,12 +81,13 @@ pub mod paths {
     pub const SCALE_IN_CHECK: &str = "/admin/v1/brokers/scale-in-check";
     pub const BROKERS: &str = "/admin/v1/brokers";
     pub const TENANT: &str = "/admin/v1/tenants/{tenant}";
-    pub const NAMESPACE: &str = "/admin/v1/namespaces/{ns}";
-    pub const UNLOAD: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/unload";
-    pub const LOAD: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/load";
-    pub const ASSIGN_STANDBY: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/assign-standby";
-    pub const PROMOTE: &str = "/admin/v1/namespaces/{ns}/bundles/{bundle}/promote";
-    pub const POLICIES: &str = "/admin/v1/namespaces/{ns}/policies";
+    pub const NAMESPACE: &str = "/admin/v1/namespaces/{tenant}/{ns}";
+    pub const UNLOAD: &str = "/admin/v1/namespaces/{tenant}/{ns}/bundles/{bundle}/unload";
+    pub const LOAD: &str = "/admin/v1/namespaces/{tenant}/{ns}/bundles/{bundle}/load";
+    pub const ASSIGN_STANDBY: &str =
+        "/admin/v1/namespaces/{tenant}/{ns}/bundles/{bundle}/assign-standby";
+    pub const PROMOTE: &str = "/admin/v1/namespaces/{tenant}/{ns}/bundles/{bundle}/promote";
+    pub const POLICIES: &str = "/admin/v1/namespaces/{tenant}/{ns}/policies";
     pub const TOPICS: &str = "/admin/v1/topics/{*path}";
     pub const LEDGER_ORPHANS: &str = "/admin/v1/ledgers/orphans";
     pub const LEDGER_DELETE: &str = "/admin/v1/ledgers/{id}/delete";
@@ -87,10 +97,38 @@ pub mod paths {
     pub const TOPIC_PARTITIONS_SUFFIX: &str = "/partitions";
     /// Topic admin path suffix for orphan reconcile.
     pub const TOPIC_ORPHANS_RECONCILE_SUFFIX: &str = "/orphans/reconcile";
-    /// Topic admin path suffix for stats.
+    /// Topic admin path suffix for operational stats (Pulsar `topics stats`).
     pub const TOPIC_STATS_SUFFIX: &str = "/stats";
+    /// Topic admin path suffix for managed-ledger chain (Pulsar `stats-internal`).
+    pub const TOPIC_INTERNAL_STATS_SUFFIX: &str = "/internalStats";
     /// Topic admin path suffix for force-delete (skip trim wait).
     pub const TOPIC_FORCE_SUFFIX: &str = "/force";
+}
+
+/// Topic `/stats` and `/internalStats` JSON field names (Admin).
+pub mod topic_stats {
+    pub const TOPIC: &str = "topic";
+    pub const OWNER: &str = "owner";
+    pub const BROKER_ID: &str = "brokerId";
+    pub const BROKER_ADDR: &str = "brokerAddr";
+    pub const EPOCH: &str = "epoch";
+    pub const LEDGER_COUNT: &str = "ledgerCount";
+    pub const OPEN_LEDGER_ID: &str = "openLedgerId";
+    pub const OPEN_LAC: &str = "openLac";
+    pub const LOADED_LOCALLY: &str = "loadedLocally";
+    pub const READY: &str = "ready";
+    pub const STATE: &str = "state";
+    pub const LAST_CONFIRMED_ENTRY: &str = "lastConfirmedEntry";
+    pub const LEDGERS: &str = "ledgers";
+    pub const LEDGER_ID: &str = "ledgerId";
+    pub const ENTRIES: &str = "entries";
+    pub const SIZE: &str = "size";
+    pub const OFFLOADED: &str = "offloaded";
+    pub const CURSORS: &str = "cursors";
+    /// `state` when an open ledger id is set.
+    pub const STATE_LEDGER_OPENED: &str = "LedgerOpened";
+    /// `state` when no open ledger.
+    pub const STATE_NO_OPEN: &str = "NoOpen";
 }
 
 /// Admin HTTP JSON / header / query keys (non-wire).
@@ -108,6 +146,9 @@ pub mod admin {
     pub const BROKER: &str = "broker";
     pub const AUTHORIZATION: &str = "Authorization";
     pub const BEARER_PREFIX: &str = "Bearer ";
+    /// Hop-count guard for cross-broker Admin load forward (design/05 internal control).
+    pub const FORWARD_HEADER: &str = "X-OM-Load-Forwarded";
+    pub const FORWARD_VALUE: &str = "1";
     pub const QUERY_N: &str = "n";
     pub const QUERY_BROKER: &str = "broker";
     pub const QUERY_FORCE: &str = "force";
@@ -117,6 +158,10 @@ pub mod admin {
     pub const LOADED: &str = "loaded";
     pub const DELETED: &str = "deleted";
     pub const CREATED: &str = "created";
+    /// Remote target unknown / not Serving / missing admin_http.
+    pub const REMOTE_UNAVAILABLE: &str = "remote broker unavailable";
+    /// Nested `?broker=` forward refused (loop guard).
+    pub const REMOTE_FORWARD_LOOP: &str = "remote load forward loop";
     /// Admin drain response status value (`{"status":"draining"}`).
     pub const STATUS_DRAINING: &str = super::fail::DRAINING;
     pub const UNAUTHORIZED: &str = "unauthorized";
@@ -124,6 +169,16 @@ pub mod admin {
     pub const HEALTH_OK: &str = OK;
     pub const EMPTY_JSON_ARRAY: &str = "[]";
     pub const CONFIRM_REQUIRED: &str = "confirm=delete required";
+    /// Tenant delete refused when namespaces/topics/ownership remain (Pulsar-aligned).
+    pub const TENANT_HAS_NAMESPACES: &str = "tenant still has active namespaces";
+    /// Namespace delete refused when topics/ownership remain (Pulsar-aligned).
+    pub const NS_NOT_EMPTY: &str = "namespace is not empty";
+    /// Placement redirect when this broker should not acquire an unowned bundle.
+    pub const ERROR: &str = "error";
+    pub const PREFERRED_BROKER: &str = "preferredBroker";
+    pub const PREFERRED_ADDR: &str = "preferredAddr";
+    pub const NOT_PREFERRED_MSG: &str = "not preferred for placement";
+    pub const OWNED_BUNDLES: &str = "ownedBundles";
 }
 
 /// Namespace policy JSON field names (Admin PUT body; PascalCase).

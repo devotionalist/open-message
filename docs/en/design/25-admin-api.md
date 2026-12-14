@@ -28,10 +28,13 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 | API | Semantics |
 |---|---|
 | `PUT /admin/v1/tenants/{t}` | Create tenant |
-| `PUT .../namespaces/{ns}` | Policy: persistence E/Qw/Qa, retention, quota |
+| `DELETE /admin/v1/tenants/{t}` | Delete tenant (409 if children remain; `?force=true` cascades) |
+| `PUT .../namespaces/{tenant}/{ns}` | Policy: persistence E/Qw/Qa, retention, quota (namespace is under tenant) |
+| `DELETE .../namespaces/{tenant}/{ns}` | Delete ns (409 if topics/ownership remain; `?force=true` cascades) |
 | `PUT .../topics/{topic}` | Create logical topic / partitions |
 | `DELETE .../topics/{topic}` | Close writes → wait cursors → trim → delete Index |
-| `GET .../topics/{topic}/stats` | Throughput, backlog, owner |
+| `GET .../topics/{topic}/stats` | Throughput summary, backlog, owner, chain length (no full ledger list) |
+| `GET .../topics/{topic}/internalStats` | Per-topic ordered `ledgers[]` (Pulsar stats-internal; on demand) |
 | `GET .../brokers` | NodeStore list |
 | `POST .../bundles/{id}/unload` | Graceful Unload |
 | `POST .../bundles/{id}/load?broker=` | Directed migrate-in (optional) |
@@ -78,7 +81,10 @@ Human topology view and click-ops entry; **does not** replace Broker Admin as th
 |---|---|
 | `GET /api/v1/topology` | Topology JSON: Meta NodeStore brokers + optional env-decorated Proxy/Bookie/Oxia |
 | `GET /api/v1/capabilities` | `{ implemented, gaps }` drives the UI; never fake gap requests |
-| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | Reverse-proxy to that Broker Admin HTTP (base from `OM_CONSOLE_BROKER_ADMIN` map) |
+| `GET /api/v1/catalog` | Resource catalog from Meta: tenants / ns policy / bundle ownership / topic indexes (not broker-scoped) |
+| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | Reverse-proxy to that Broker Admin HTTP; UI routes writes to the owner or a chosen target |
+
+Console nav: **Ledger is not a first-class resource**; chains live under Topic Internal; the **Orphan** page is MarkOrphan list + force-delete only (reachable from a Topic chain id).
 
 BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONSOLE_BROKER_ADMIN=id=http://host:8080,...`.
 
@@ -89,13 +95,16 @@ BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONS
 | Unload (ns/bundle) | **Implemented** |
 | Standby assign / promote | **Implemented** |
 | health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** |
-| `PUT` tenants | **Implemented** (Meta `tenant/{t}`; design/07 M1) |
-| `PUT` namespaces (persistence/retention/quota) | **Implemented** (durable `ns/policy/{ns}` + in-memory limiter mirror; new ledgers use ns persistence else process quorum) |
+| `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
+| `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership) |
 | `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
 | Topic partitions ensure / orphan reconcile | **Implemented** |
-| `GET .../topics/{topic}/stats` | **Implemented** (owner + Index + local load/LAC; not full throughput histograms) |
+| `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load; not full throughput histograms; **no** full `ledgerIds`) |
+| `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; entries/size pending OL) |
+| `GET /api/v1/catalog` topics | **Summary**: `ledgerCount` + `openLedgerId` (Pulsar-style list; no embedded chain) |
 | `GET .../brokers` | **Implemented** (NodeStore); Console topology may still synthesize via Meta |
-| `POST .../load` | **Implemented** (local Acquire); `?broker=` to another broker → **409** (cross-broker LoadManager is M2) |
+| `POST .../load` | **Implemented** (local Acquire); `?broker=` → **Admin HTTP forward** to peer local load (NodeStore `admin_http`; `X-OM-Load-Forwarded` anti-loop) |
+| Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (Console may hop/retry) |
 | `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
 | `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
 

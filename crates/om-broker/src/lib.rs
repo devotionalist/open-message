@@ -42,6 +42,12 @@ pub struct Config {
     pub persist_idem: bool,
     pub min_brokers: usize,
     pub min_bookies: usize,
+    /// Fixed number of hash ranges per namespace (design/05); default 4.
+    pub num_bundles: u32,
+    /// Soft density cap for semi-auto unload (design/05 `max_bundles_per_broker`).
+    pub max_bundles_per_broker: u32,
+    /// Minimum seconds between semi-auto rebalance unloads.
+    pub rebalance_cooldown: Duration,
 }
 
 impl Default for Config {
@@ -59,6 +65,9 @@ impl Default for Config {
             persist_idem: true,
             min_brokers: 1,
             min_bookies: 1,
+            num_bundles: om_metadata::DEFAULT_NUM_BUNDLES,
+            max_bundles_per_broker: 32,
+            rebalance_cooldown: Duration::from_secs(30),
         }
     }
 }
@@ -123,6 +132,15 @@ pub fn env_config() -> Config {
         c.persist_idem =
             v == env::PERSIST_IDEM_ONE || v.eq_ignore_ascii_case(env::PERSIST_IDEM_TRUE);
     }
+    if let Some(n) = env_parse::<u32>(env::NUM_BUNDLES) {
+        c.num_bundles = n.max(1);
+    }
+    if let Some(n) = env_parse::<u32>(env::MAX_BUNDLES_PER_BROKER) {
+        c.max_bundles_per_broker = n.max(1);
+    }
+    if let Some(secs) = env_parse::<u64>(env::REBALANCE_COOLDOWN_SECS) {
+        c.rebalance_cooldown = Duration::from_secs(secs);
+    }
     c
 }
 
@@ -141,5 +159,39 @@ fn normalize_listen(addr: &str) -> String {
         format!("0.0.0.0{addr}")
     } else {
         addr.to_string()
+    }
+}
+
+/// Purpose: Build the Admin HTTP base peers should dial (`http://host:port`).
+///
+/// Steps:
+/// 1. Take the host from `advertise` (`host:wirePort`).
+/// 2. Take the port from `admin_addr` (listen form `:8080` / `0.0.0.0:8080`).
+/// 3. Return `http://{host}:{adminPort}` (default admin port 8080).
+pub fn derive_admin_http(advertise: &str, admin_addr: &str) -> String {
+    let host = advertise
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(advertise);
+    let port = admin_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8080);
+    format!("http://{host}:{port}")
+}
+
+#[cfg(test)]
+mod derive_admin_http_tests {
+    use super::derive_admin_http;
+
+    #[test]
+    fn k8s_style_advertise() {
+        assert_eq!(
+            derive_admin_http(
+                "broker-0.broker.open-message.svc.cluster.local:6650",
+                ":8080"
+            ),
+            "http://broker-0.broker.open-message.svc.cluster.local:8080"
+        );
     }
 }

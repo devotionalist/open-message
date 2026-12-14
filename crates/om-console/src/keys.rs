@@ -25,7 +25,36 @@ pub mod http {
 pub mod paths {
     pub const TOPOLOGY: &str = "/api/v1/topology";
     pub const CAPABILITIES: &str = "/api/v1/capabilities";
+    pub const CATALOG: &str = "/api/v1/catalog";
     pub const ADMIN_PROXY: &str = "/api/v1/brokers/{broker_id}/admin/{*path}";
+}
+
+/// JSON field names for `GET /api/v1/catalog`.
+pub mod json {
+    pub const TENANTS: &str = "tenants";
+    pub const NAMESPACES: &str = "namespaces";
+    pub const BUNDLES: &str = "bundles";
+    pub const TOPICS: &str = "topics";
+    pub const GENERATED_AT: &str = "generatedAtUnixMs";
+    pub const NAME: &str = "name";
+    pub const VALUE: &str = "value";
+    pub const NS: &str = "ns";
+    pub const POLICY: &str = "policy";
+    pub const BUNDLE: &str = "bundle";
+    pub const OWNER: &str = "owner";
+    pub const OWNER_ADDR: &str = "ownerAddr";
+    pub const EPOCH: &str = "epoch";
+    pub const LEASE_EXPIRE_AT: &str = "leaseExpireAt";
+    pub const LEASE_ALIVE: &str = "leaseAlive";
+    pub const STANDBY: &str = "standby";
+    pub const TOPIC: &str = "topic";
+    pub const TENANT: &str = "tenant";
+    /// Catalog list summary only (Pulsar-style: full chain is topic internalStats).
+    pub const LEDGER_COUNT: &str = "ledgerCount";
+    pub const OPEN_LEDGER_ID: &str = "openLedgerId";
+    pub const OPEN_STATE_HINT: &str = "openStateHint";
+    /// Fixed namespace bundle count used for topic→owner join.
+    pub const NUM_BUNDLES: &str = "numBundles";
 }
 
 /// Topology node `kind` values.

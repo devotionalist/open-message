@@ -20,6 +20,7 @@ axum = { workspace = true }
 futures = { workspace = true }
 prometheus = { workspace = true }
 dashmap = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

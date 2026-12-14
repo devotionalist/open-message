@@ -2,7 +2,7 @@
 //!
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
-use crate::keys::{admin, paths, policy, topic};
+use crate::keys::{admin, fail, paths, policy, topic};
 
 /// Keep in sync with `PolicyBody` `#[serde(rename = ...)]` literals.
 const _POLICY_JSON_KEYS: &[&str] = &[
@@ -44,8 +44,8 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::DRAIN, post(drain))
         .route(paths::SCALE_IN_CHECK, get(scale_in))
         .route(paths::BROKERS, get(list_brokers))
-        .route(paths::TENANT, put(put_tenant))
-        .route(paths::NAMESPACE, put(put_namespace))
+        .route(paths::TENANT, put(put_tenant).delete(delete_tenant))
+        .route(paths::NAMESPACE, put(put_namespace).delete(delete_namespace))
         .route(paths::UNLOAD, post(unload))
         .route(paths::LOAD, post(load_bundle))
         .route(paths::ASSIGN_STANDBY, post(assign_standby))
@@ -110,6 +110,34 @@ fn ok_json_or(r: anyhow::Result<()>, body: serde_json::Value, conflict: StatusCo
     }
 }
 
+/// Map topic create/load errors: placement redirect → 409 JSON; else 500 / conflict text.
+fn topic_write_result(r: anyhow::Result<()>, ok_body: serde_json::Value) -> (StatusCode, String) {
+    match r {
+        Ok(()) => (StatusCode::OK, ok_body.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(rest) = msg.strip_prefix(&format!("{}:", fail::NOT_PREFERRED)) {
+                let mut parts = rest.splitn(2, ':');
+                let id = parts.next().unwrap_or("");
+                let addr = parts.next().unwrap_or("");
+                return (
+                    StatusCode::CONFLICT,
+                    json!({
+                        (admin::ERROR): admin::NOT_PREFERRED_MSG,
+                        (admin::PREFERRED_BROKER): id,
+                        (admin::PREFERRED_ADDR): addr,
+                    })
+                    .to_string(),
+                );
+            }
+            if msg.contains(fail::NOT_OWNER) || msg.contains(fail::DRAINING) {
+                return (StatusCode::CONFLICT, msg);
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
+}
+
 /// Purpose: Return broker JSON counters for operators.
 async fn stats(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
@@ -132,6 +160,7 @@ async fn drain(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRes
 
 #[derive(Deserialize)]
 struct ScaleQ {
+    tenant: Option<String>,
     ns: Option<String>,
     after: Option<i32>,
 }
@@ -145,12 +174,13 @@ async fn scale_in(
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
+    let tenant = q.tenant.unwrap_or_else(|| topic::DEFAULT_TENANT.into());
     let ns = q.ns.unwrap_or_else(|| topic::DEFAULT_NS.into());
     let after = q.after.unwrap_or(0);
-    let ok = b.can_scale_in(&ns, after);
+    let ok = b.can_scale_in(&tenant, &ns, after);
     let body = json!({
         (admin::ALLOWED): ok,
-        (admin::MIN_BROKERS): b.policy(&ns).min_brokers,
+        (admin::MIN_BROKERS): b.policy(&tenant, &ns).min_brokers,
     })
     .to_string();
     let code = if ok {
@@ -183,6 +213,39 @@ async fn put_tenant(
         b.put_tenant(&tenant, value).await,
         json!({ (admin::CREATED): true, "tenant": tenant }),
     )
+}
+
+#[derive(Deserialize, Default)]
+struct ForceQ {
+    #[serde(default)]
+    force: bool,
+}
+
+/// Purpose: Delete a tenant (`?force=true` cascades ns/topics like Pulsar).
+async fn delete_tenant(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(tenant): Path<String>,
+    Query(q): Query<ForceQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    match b.delete_tenant(&tenant, q.force).await {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::DELETED): true, "tenant": tenant, "force": q.force }).to_string(),
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains(admin::TENANT_HAS_NAMESPACES) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, msg)
+        }
+    }
 }
 
 /// Admin PUT body for namespace policy (PascalCase wire names; design/25).
@@ -233,43 +296,81 @@ impl From<PolicyBody> for Policy {
     }
 }
 
-/// Persist namespace policy (shared by `/namespaces/{ns}` and `/policies`).
+/// Persist namespace policy (shared by `/namespaces/{tenant}/{ns}` and `/policies`).
 async fn write_ns_policy(
     b: &Broker,
     headers: &HeaderMap,
+    tenant: &str,
     ns: &str,
     body: PolicyBody,
 ) -> (StatusCode, String) {
     if !auth_ok(b, headers) {
         return unauthorized();
     }
+    let policy: Policy = body.into();
+    if let Err(msg) = policy.validate_persistence() {
+        return (StatusCode::BAD_REQUEST, msg);
+    }
     ok_json_or_500(
-        b.put_ns_policy_durable(ns, body.into()).await,
+        b.put_ns_policy_durable(tenant, ns, policy).await,
         json!({ (admin::OK): true }),
     )
 }
 
-/// Purpose: Durable namespace policy PUT (design/25 `PUT .../namespaces/{ns}`).
+/// Purpose: Durable namespace policy PUT (design/25 `PUT .../namespaces/{tenant}/{ns}`).
 async fn put_namespace(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path(ns): Path<String>,
+    Path((tenant, ns)): Path<(String, String)>,
     Json(body): Json<PolicyBody>,
 ) -> impl IntoResponse {
-    write_ns_policy(&b, &headers, &ns, body).await
+    write_ns_policy(&b, &headers, &tenant, &ns, body).await
+}
+
+/// Purpose: Delete a namespace (`?force=true` cascades topics like Pulsar).
+async fn delete_namespace(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((tenant, ns)): Path<(String, String)>,
+    Query(q): Query<ForceQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    match b.delete_namespace(&tenant, &ns, q.force).await {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({
+                (admin::DELETED): true,
+                "tenant": tenant,
+                "ns": ns,
+                "force": q.force
+            })
+            .to_string(),
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains(admin::NS_NOT_EMPTY) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, msg)
+        }
+    }
 }
 
 /// Purpose: Unload one namespace bundle from this broker.
 async fn unload(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path((ns, bundle)): Path<(String, String)>,
+    Path((tenant, ns, bundle)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
     ok_json_or_500(
-        b.unload_bundle(&ns, &bundle).await,
+        b.unload_bundle(&tenant, &ns, &bundle).await,
         json!({ (admin::UNLOADED): true }),
     )
 }
@@ -279,24 +380,50 @@ struct LoadQ {
     broker: Option<String>,
 }
 
-/// Purpose: Local bundle load / acquire (remote `?broker=` → 409 until LoadManager M2).
+/// Purpose: Bundle load / acquire; `?broker=` forwards Admin HTTP to the target (design/05).
+///
+/// Steps:
+/// 1. Auth gate.
+/// 2. Detect `X-OM-Load-Forwarded` so a nested `?broker=` is refused (loop guard).
+/// 3. [`Broker::load_bundle_inner`] — local acquire or peer POST `/load` without query.
 async fn load_bundle(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path((ns, bundle)): Path<(String, String)>,
+    Path((tenant, ns, bundle)): Path<(String, String, String)>,
     Query(q): Query<LoadQ>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
-    match b.load_bundle(&ns, &bundle, q.broker.as_deref()).await {
+    let already_forwarded = headers
+        .get(admin::FORWARD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == admin::FORWARD_VALUE)
+        .unwrap_or(false);
+    match b
+        .load_bundle_inner(
+            &tenant,
+            &ns,
+            &bundle,
+            q.broker.as_deref(),
+            already_forwarded,
+        )
+        .await
+    {
         Ok(()) => (
             StatusCode::OK,
-            json!({ (admin::LOADED): true }).to_string(),
+            json!({
+                (admin::LOADED): true,
+                (admin::BROKER): q.broker.as_deref().unwrap_or(b.cfg().broker_id.as_str()),
+            })
+            .to_string(),
         ),
         Err(e) => {
             let msg = e.to_string();
-            let conflict = msg.contains("remote load") || msg.contains(crate::keys::fail::NOT_OWNER);
+            let conflict = msg.contains(admin::REMOTE_FORWARD_LOOP)
+                || msg.contains(admin::REMOTE_UNAVAILABLE)
+                || msg.contains(crate::keys::fail::NOT_OWNER)
+                || msg.contains(crate::keys::fail::DRAINING);
             let code = if conflict {
                 StatusCode::CONFLICT
             } else {
@@ -311,13 +438,13 @@ async fn load_bundle(
 async fn assign_standby(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path((ns, bundle)): Path<(String, String)>,
+    Path((tenant, ns, bundle)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
     ok_json_or(
-        b.assign_standby(&ns, &bundle).await,
+        b.assign_standby(&tenant, &ns, &bundle).await,
         json!({ (admin::STANDBY): true }),
         StatusCode::CONFLICT,
     )
@@ -327,13 +454,13 @@ async fn assign_standby(
 async fn promote(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path((ns, bundle)): Path<(String, String)>,
+    Path((tenant, ns, bundle)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
     ok_json_or(
-        b.promote_standby(&ns, &bundle).await,
+        b.promote_standby(&tenant, &ns, &bundle).await,
         json!({ (admin::PROMOTED): true }),
         StatusCode::CONFLICT,
     )
@@ -343,10 +470,10 @@ async fn promote(
 async fn put_policy(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
-    Path(ns): Path<String>,
+    Path((tenant, ns)): Path<(String, String)>,
     Json(body): Json<PolicyBody>,
 ) -> impl IntoResponse {
-    write_ns_policy(&b, &headers, &ns, body).await
+    write_ns_policy(&b, &headers, &tenant, &ns, body).await
 }
 
 /// Purpose: Topic admin PUT — bare create/load or ensure partitions.
@@ -365,12 +492,12 @@ async fn topic_put(
             .and_then(|s| s.parse().ok())
             .unwrap_or(2);
         let n = if n <= 0 { 2 } else { n };
-        return ok_json_or_500(
+        return topic_write_result(
             b.ensure_partitioned_topic(base, n).await,
             json!({ (admin::PARTITIONS): n }),
         );
     }
-    ok_json_or_500(
+    topic_write_result(
         b.ensure_topic(&path).await,
         json!({ (admin::CREATED): true, "topic": path }),
     )
@@ -409,7 +536,7 @@ async fn topic_post(
     }
 }
 
-/// Purpose: Topic admin GET — `/stats` suffix.
+/// Purpose: Topic admin GET — `/stats` or `/internalStats` (Pulsar-style split).
 async fn topic_get(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
@@ -417,6 +544,9 @@ async fn topic_get(
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
+    }
+    if let Some(topic) = path.strip_suffix(paths::TOPIC_INTERNAL_STATS_SUFFIX) {
+        return ok_or_500(b.topic_internal_stats_json(topic).await);
     }
     let Some(topic) = path.strip_suffix(paths::TOPIC_STATS_SUFFIX) else {
         return (StatusCode::NOT_FOUND, admin::NOT_FOUND.into());

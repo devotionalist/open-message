@@ -97,6 +97,33 @@ impl Policy {
             qa: self.persistence_qa,
         }
     }
+
+    /// Validate persistence E/Qw/Qa before durable Admin PUT.
+    ///
+    /// Steps:
+    /// 1. All-zero → Ok (means “use broker process quorum”).
+    /// 2. Otherwise require each ≥ 1 and `E >= Qw >= Qa`.
+    ///
+    /// Failure: partial zeros or inverted quorum (e.g. Qw=0 with E>0).
+    pub fn validate_persistence(&self) -> Result<(), String> {
+        let e = self.persistence_e;
+        let qw = self.persistence_qw;
+        let qa = self.persistence_qa;
+        if e == 0 && qw == 0 && qa == 0 {
+            return Ok(());
+        }
+        if e == 0 || qw == 0 || qa == 0 {
+            return Err(
+                "persistence E/Qw/Qa must all be 0 (broker default) or all >= 1".into(),
+            );
+        }
+        if !(e >= qw && qw >= qa) {
+            return Err(format!(
+                "persistence must satisfy E >= Qw >= Qa (got E={e} Qw={qw} Qa={qa})"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Token-bucket + backlog counters for one namespace.
@@ -227,4 +254,36 @@ pub fn allow_scale_in(policy: &Policy, brokers_after: i32) -> bool {
         policy.min_brokers
     };
     brokers_after >= min
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_all_zero_ok() {
+        assert!(Policy::default().validate_persistence().is_ok());
+    }
+
+    #[test]
+    fn persistence_rejects_partial_zero() {
+        let mut p = Policy::default();
+        p.persistence_e = 3;
+        p.persistence_qw = 0;
+        p.persistence_qa = 2;
+        assert!(p.validate_persistence().is_err());
+    }
+
+    #[test]
+    fn persistence_requires_e_ge_qw_ge_qa() {
+        let mut p = Policy::default();
+        p.persistence_e = 2;
+        p.persistence_qw = 3;
+        p.persistence_qa = 2;
+        assert!(p.validate_persistence().is_err());
+        p.persistence_e = 3;
+        p.persistence_qw = 3;
+        p.persistence_qa = 2;
+        assert!(p.validate_persistence().is_ok());
+    }
 }

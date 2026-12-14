@@ -190,16 +190,26 @@ impl RawStore for OxiaStore {
             .map_err(|e| Error::Other(e.into()))?
     }
 
-    /// Steps: range-scan `[prefix, prefix+\u{ff}]` → strip store prefix from keys.
+    /// List keys under `prefix` (Oxia slash-aware / hierarchical order safe).
+    ///
+    /// Steps:
+    /// 1. Range-scan from `full(prefix)` with an **unbounded** end key.
+    ///    Oxia Legacy/Hierarchical order sorts fewer `/` before deeper keys, so
+    ///    a shallow end like `prefix+\u{ff}` excludes nested keys such as
+    ///    `own/{tenant}/{ns}/{bundle}` (see oxia-client `key::compare`).
+    /// 2. Keep only keys that still `starts_with` the full prefix (unbounded
+    ///    end can surface later keys from other trees).
+    /// 3. Strip the store prefix and return logical OM keys.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let s = self.clone();
         let min = self.full(prefix);
-        let max = format!("{min}\u{ff}");
         let strip = self.prefix.clone();
         tokio::task::spawn_blocking(move || {
-            let rows = s.kv.range_sync(&min, &max)?;
+            // Empty exclusive end = no upper bound in oxia-client range_scan.
+            let rows = s.kv.range_sync(&min, "")?;
             Ok(rows
                 .into_iter()
+                .filter(|(k, _, _)| k.starts_with(&min))
                 .filter_map(|(k, _, _)| k.strip_prefix(&strip).map(|s| s.to_string()))
                 .collect())
         })

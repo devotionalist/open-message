@@ -1,3 +1,5 @@
+import { bff } from "./adminKeys";
+
 /** Browser → BFF helpers (Bearer from localStorage). */
 
 const TOKEN_KEY = "om_console_token";
@@ -65,6 +67,58 @@ export async function fetchTopology(): Promise<Topology> {
 export async function fetchCapabilities(): Promise<Capabilities> {
   const r = await fetch("/api/v1/capabilities", { headers: authHeaders() });
   if (!r.ok) throw new Error(`capabilities ${r.status}: ${await r.text()}`);
+  return r.json();
+}
+
+export type CatalogTenant = {
+  name: string;
+  value?: Record<string, unknown> | null;
+};
+
+export type CatalogNs = {
+  tenant: string;
+  ns: string;
+  policy?: Record<string, unknown> | null;
+};
+
+export type CatalogBundle = {
+  tenant: string;
+  ns: string;
+  bundle: string;
+  owner?: string | null;
+  ownerAddr?: string | null;
+  epoch?: number;
+  leaseExpireAt?: number;
+  leaseAlive?: boolean;
+  standby?: { brokerId?: string; brokerAddr?: string; ready?: boolean } | null;
+};
+
+export type CatalogTopic = {
+  topic: string;
+  tenant: string;
+  ns: string;
+  name: string;
+  /** Hash-range ownership key (design/05). */
+  bundle?: string;
+  owner?: string | null;
+  /** Catalog summary only; full chain via Broker internalStats. */
+  ledgerCount?: number;
+  openLedgerId?: number | null;
+  openStateHint?: string | null;
+};
+
+export type Catalog = {
+  tenants: CatalogTenant[];
+  namespaces: CatalogNs[];
+  bundles: CatalogBundle[];
+  topics: CatalogTopic[];
+  generatedAtUnixMs: number;
+  numBundles?: number;
+};
+
+export async function fetchCatalog(): Promise<Catalog> {
+  const r = await fetch(bff.CATALOG, { headers: authHeaders() });
+  if (!r.ok) throw new Error(`catalog ${r.status}: ${await r.text()}`);
   return r.json();
 }
 

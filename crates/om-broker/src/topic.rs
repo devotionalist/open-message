@@ -1,6 +1,6 @@
-//! Topic naming: `tenant/namespace/topic` and the single-bundle id used today.
+//! Topic naming: `tenant/namespace/topic` and hash→bundle ownership routing.
 
-use crate::keys::topic;
+use om_metadata::bundle_id_for_topic;
 
 /// Fully-qualified topic identity used for ownership, index, and wire frames.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -39,10 +39,15 @@ impl TopicName {
         format!("{}/{}/{}", self.tenant, self.namespace, self.topic)
     }
 
-    /// Bundle key for ownership lease (full hash range until multi-bundle lands).
+    /// Namespace id used for ownership, policy, and quota: `tenant/ns`.
+    pub fn ns_id(&self) -> String {
+        om_metadata::ns_id(&self.tenant, &self.namespace)
+    }
+
+    /// Purpose: Ownership bundle id for this topic under a fixed namespace bundle count.
     ///
-    /// Steps: return the static single-bundle id `00000000-ffffffff`.
-    pub fn bundle_id(&self) -> &'static str {
-        topic::FULL_RANGE_BUNDLE
+    /// Steps: delegate to [`om_metadata::bundle_id_for_topic`] with the FQ name and `num_bundles`.
+    pub fn bundle_id(&self, num_bundles: u32) -> String {
+        bundle_id_for_topic(&self.tenant, &self.namespace, &self.topic, num_bundles)
     }
 }

@@ -28,7 +28,7 @@ kubectl -n $NS exec $BROKER -- wget -qO- \
 kubectl -n $NS exec $BROKER -- wget -qO- \
   --header="Authorization: Bearer $TOKEN" \
   --post-data='' \
-  http://127.0.0.1:8080/admin/v1/namespaces/default/bundles/00000000-ffffffff/unload
+  http://127.0.0.1:8080/admin/v1/namespaces/public/default/bundles/00000000-ffffffff/unload
 
 # observe
 kubectl -n $NS exec broker-1 -- wget -qO- \

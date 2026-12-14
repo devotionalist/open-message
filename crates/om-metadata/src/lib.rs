@@ -2,6 +2,7 @@
 //!
 //! Backends: in-memory (tests), Oxia (default), optional OpenKV HTTP.
 
+mod bundle;
 mod constants;
 mod cursor;
 mod http_store;
@@ -15,6 +16,10 @@ mod oxia_store;
 mod tenant;
 mod types;
 
+pub use bundle::{
+    bundle_id_for_topic, bundle_ids, format_bundle_id, fnv1a32, DEFAULT_NUM_BUNDLES,
+    FULL_RANGE_BUNDLE,
+};
 pub use constants::{
     backend, defaults as meta_defaults, env as meta_env, http as meta_http, kv as meta_kv, open_hint,
 };
@@ -118,11 +123,18 @@ impl Store {
     }
 }
 
+/// Fully-qualified namespace id `tenant/ns` (design/07 tree).
+///
+/// Steps: join tenant and namespace with `/`.
+pub fn ns_id(tenant: &str, ns: &str) -> String {
+    format!("{tenant}/{ns}")
+}
+
 /// Key for bundle ownership.
 ///
-/// Steps: format `own/{ns}/{bundle_id}`.
-pub fn ownership_key(ns: &str, bundle_id: &str) -> String {
-    format!("{}/{ns}/{bundle_id}", meta_kv::OWN)
+/// Steps: format `own/{tenant}/{ns}/{bundle_id}`.
+pub fn ownership_key(tenant: &str, ns: &str, bundle_id: &str) -> String {
+    format!("{}/{tenant}/{ns}/{bundle_id}", meta_kv::OWN)
 }
 /// Key for topic ledger index.
 ///

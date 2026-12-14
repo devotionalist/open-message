@@ -1,6 +1,8 @@
 //! Topic ledger-index CAS (open ledger chain under `/om/` index keys).
 
-use crate::{cas_json, get_json, index_key, Error, LedgerIndexValue, Record, Result, Store};
+use crate::{
+    cas_json, get_json, index_key, meta_kv, Error, LedgerIndexValue, Record, Result, Store,
+};
 
 impl Store {
     /// Fetch the ledger index for a topic.
@@ -123,5 +125,38 @@ impl Store {
         self.raw
             .delete(&index_key(tenant, ns, topic), expect)
             .await
+    }
+
+    /// List topic ledger indexes.
+    ///
+    /// Steps:
+    /// 1. `list_prefix("idx/")`.
+    /// 2. Parse `idx/{tenant}/{ns}/{topic}` (topic may contain extra `/` via splitn 3).
+    /// 3. `get_index` each triple; skip `NotFound`.
+    pub async fn list_indexes(&self) -> Result<Vec<(String, String, String, LedgerIndexValue)>> {
+        let prefix = format!("{}/", meta_kv::IDX);
+        let keys = self.raw.list_prefix(&prefix).await?;
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.splitn(3, '/').collect();
+            if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+                continue;
+            }
+            let (tenant, ns, topic) = (parts[0], parts[1], parts[2]);
+            match self.get_index(tenant, ns, topic).await {
+                Ok(rec) => out.push((
+                    tenant.to_string(),
+                    ns.to_string(),
+                    topic.to_string(),
+                    rec.value,
+                )),
+                Err(Error::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 }

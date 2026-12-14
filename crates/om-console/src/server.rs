@@ -1,5 +1,6 @@
 //! Axum router: topology, capabilities, admin reverse-proxy, SPA static files.
 
+use crate::catalog::build_catalog;
 use crate::config::Config;
 use crate::keys::{http as http_keys, paths, GAPS, IMPLEMENTED};
 use crate::topology::{build_topology, Topology};
@@ -34,6 +35,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route(paths::TOPOLOGY, get(topology))
         .route(paths::CAPABILITIES, get(capabilities))
+        .route(paths::CATALOG, get(catalog))
         .route(paths::ADMIN_PROXY, any(admin_proxy))
         .with_state(state.clone());
 
@@ -108,6 +110,17 @@ fn bearer_for_upstream(cfg: &Config, authorization: &str) -> String {
     cfg.upstream_token.clone()
 }
 
+/// Purpose: Return Meta-backed resource catalog (tenants / ns / bundles / topics).
+async fn catalog(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !console_auth_ok(&st.cfg, &headers) {
+        return unauthorized();
+    }
+    match build_catalog(&st.meta).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 /// Purpose: List implemented Admin capabilities vs design/25 gaps.
 async fn capabilities(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !console_auth_ok(&st.cfg, &headers) {
@@ -126,7 +139,9 @@ async fn capabilities(State(st): State<AppState>, headers: HeaderMap) -> Respons
 /// Steps:
 /// 1. Auth gate for console token.
 /// 2. Resolve admin base from `OM_CONSOLE_BROKER_ADMIN`.
-/// 3. Forward method/headers/body to `{base}/{path}`; return status + body.
+/// 3. Forward method/headers/body **and query string** to `{base}/{path}?…`
+///    (required for ops like ledger delete `?confirm=delete`).
+/// 4. Return upstream status + body.
 async fn admin_proxy(
     State(st): State<AppState>,
     Path((broker_id, path)): Path<(String, String)>,
@@ -144,7 +159,11 @@ async fn admin_proxy(
             .into_response();
     };
     let path = path.trim_start_matches('/');
-    let url = format!("{}/{path}", base.trim_end_matches('/'));
+    let mut url = format!("{}/{path}", base.trim_end_matches('/'));
+    if let Some(q) = req.uri().query() {
+        url.push('?');
+        url.push_str(q);
+    }
     let method = req.method().clone();
     let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
         .await

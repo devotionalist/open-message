@@ -72,6 +72,9 @@ pub struct BrokerNode {
     pub last_heartbeat_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isolation_groups: Vec<String>,
+    /// Peer Admin HTTP base (`http://host:8080`) for cross-broker load forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_http: Option<String>,
 }
 
 /// Value plus optimistic-concurrency version from the underlying KV.

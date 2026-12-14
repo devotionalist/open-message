@@ -54,4 +54,29 @@ impl Store {
             })
             .collect())
     }
+
+    /// Delete a tenant registry key at its current version.
+    ///
+    /// Steps:
+    /// 1. `get_tenant` for the expect version (`NotFound` → Ok no-op).
+    /// 2. `raw.delete` at that version; retry once on `VersionConflict` by re-reading.
+    ///
+    /// Does not cascade namespaces/topics — callers enforce emptiness or force-delete children first.
+    pub async fn delete_tenant(&self, tenant: &str) -> Result<()> {
+        let key = tenant_key(tenant);
+        for _ in 0..16 {
+            let expect = match get_json::<TenantValue>(self.raw.as_ref(), &key).await {
+                Ok(rec) => rec.version,
+                Err(Error::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            match self.raw.delete(&key, expect).await {
+                Ok(()) => return Ok(()),
+                Err(Error::VersionConflict) => continue,
+                Err(Error::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::VersionConflict)
+    }
 }

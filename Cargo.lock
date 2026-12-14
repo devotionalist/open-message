@@ -1234,6 +1234,7 @@ dependencies = [
  "om-wire",
  "parking_lot",
  "prometheus",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

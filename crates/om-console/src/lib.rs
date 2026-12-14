@@ -1,5 +1,6 @@
 //! Console BFF: topology aggregation and Broker Admin reverse proxy (design/25 §6).
 
+mod catalog;
 mod config;
 mod keys;
 mod server;

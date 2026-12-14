@@ -4,7 +4,7 @@
 //! the bundle after the owner unloads.
 
 use om_broker::{Broker, BrokerDeps, Config};
-use om_metadata::Store;
+use om_metadata::{bundle_id_for_topic, Store};
 use om_ol::MemoryOl;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,14 +17,10 @@ fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>) -> Arc<Brok
             advertise: advertise.into(),
             listen_addr: listen.into(),
             admin_addr: String::new(),
-            auth_token: String::new(),
-            lease_ttl: Duration::from_secs(15),
             renew_every: Duration::from_secs(3600),
-            roll_every: None,
-            quorum: Default::default(),
-            persist_idem: true,
-            min_brokers: 1,
-            min_bookies: 1,
+            // Single bundle so dual-broker tests stay on one ownership key.
+            num_bundles: 1,
+            ..Default::default()
         },
         BrokerDeps { meta, ol },
     )
@@ -76,15 +72,81 @@ async fn dual_broker_not_owner() {
         .produce("public/default/fo", "p", 2, false, b"y")
         .await
         .is_err());
+    let bid = bundle_id_for_topic("public", "default", "fo", 1);
     a.unload_bundle(
+        om_broker::keys::topic::DEFAULT_TENANT,
         om_broker::keys::topic::DEFAULT_NS,
-        om_broker::keys::topic::FULL_RANGE_BUNDLE,
+        &bid,
     )
     .await
     .unwrap();
+    // a still Serving → least-loaded tie still prefers "a"; drain so only b is eligible.
+    a.drain().await.unwrap();
     b.produce("public/default/fo", "p", 3, false, b"z")
         .await
         .unwrap();
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn least_loaded_spreads_unowned_bundles() {
+    let meta = Arc::new(Store::with_memory());
+    let a = Broker::new(
+        Config {
+            broker_id: "a".into(),
+            advertise: "a:1".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            admin_addr: String::new(),
+            renew_every: Duration::from_secs(3600),
+            num_bundles: 4,
+            ..Default::default()
+        },
+        BrokerDeps {
+            meta: Arc::clone(&meta),
+            ol: MemoryOl::qa1(),
+        },
+    );
+    let b = Broker::new(
+        Config {
+            broker_id: "b".into(),
+            advertise: "b:1".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            admin_addr: String::new(),
+            renew_every: Duration::from_secs(3600),
+            num_bundles: 4,
+            ..Default::default()
+        },
+        BrokerDeps {
+            meta: Arc::clone(&meta),
+            ol: MemoryOl::qa1(),
+        },
+    );
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+
+    // demo → bundle idx1, demo1 → idx2 (different ownership keys).
+    // Tie → lexicographically smaller "a" acquires first unowned bundle.
+    a.produce("public/default/demo", "p", 1, false, b"1")
+        .await
+        .unwrap();
+    // Now b is cooler (0 vs 1); produce on a different bundle via b.
+    b.produce("public/default/demo1", "p", 1, false, b"2")
+        .await
+        .unwrap();
+    let loads_a = a.broker_loads().await.unwrap();
+    let ca = loads_a
+        .iter()
+        .find(|l| l.broker_id == "a")
+        .map(|l| l.owned_bundles)
+        .unwrap_or(0);
+    let cb = loads_a
+        .iter()
+        .find(|l| l.broker_id == "b")
+        .map(|l| l.owned_bundles)
+        .unwrap_or(0);
+    assert!(ca >= 1 && cb >= 1, "expected both owners, got a={ca} b={cb}");
+
     a.stop().await.unwrap();
     b.stop().await.unwrap();
 }

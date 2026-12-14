@@ -18,12 +18,12 @@ Every record also has a common envelope field **`version` (Cas monotonic +1)**; 
 
 | Store | Key | Value highlights | Shard |
 |---|---|---|---|
-| **OwnershipStore** | `own/{ns}/{bundleId}` | `brokerId`; `brokerAddr`; `epoch`; `leaseExpireAt`; `isolationGroup?` | hash(bundleId) |
+| **OwnershipStore** | `own/{tenant}/{ns}/{bundleId}` | `brokerId`; `brokerAddr`; `epoch`; `leaseExpireAt`; `isolationGroup?` | hash(bundleId) |
 | **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`; `openLedgerId?`; `openStateHint?` (non-authoritative; authoritative state in open-ledger); `truncatedBefore?`; **`version`≡chainVersion** | hash(topic) |
 | **CursorStore** | `cur/{tenant}/{ns}/{topic}/{sub}` | `markDelete`: `{ledgerId, entryId}`; `individualAcks` | hash(**topic**) |
 | **NodeStore** | `node/broker/{id}` | Broker: `addr`; `status`; `lastHeartbeatAt`; `isolationGroups[]`; `labels?` (**no Bookie**; Bookie registry is in open-ledger) | **single shard / fixed small set** |
 | **TenantStore** | `tenant/{tenant}` | `adminRoles[]`; `allowedClusters[]`; `resourceQuotaBytes?` (design/07 M1) | hash(tenant) |
-| **NamespacePolicyStore** | `ns/policy/{ns}` | `retentionMs`; `backlogBytes`; `persistence{E,Qw,Qa}`; `publishRate*`; `dispatchRateMsg`; `ttlMs`; `minBrokers`/`minBookies`; `isolationGroup` | hash(ns) |
+| **NamespacePolicyStore** | `ns/policy/{tenant}/{ns}` | `retentionMs`; `backlogBytes`; `persistence{E,Qw,Qa}`; `publishRate*`; `dispatchRateMsg`; `ttlMs`; `minBrokers`/`minBookies`; `isolationGroup` | hash(tenant/ns) |
 | **SchemaStore** | `sch/{tenant}/{ns}/{topic}` | `versions[]`; `compatibility` | hash(topic) |
 | **RoutingTable** | `meta/routing` | `epoch`; `numShards`; `shards[]` | coordinator shard / fixed config shard |
 
@@ -48,7 +48,7 @@ Record<T> {
 ### OwnershipStore
 
 ```text
-Key:   "own/{namespace}/{bundleId}"
+Key:   "own/{tenant}/{namespace}/{bundleId}"
        // bundleId recommended as hexRange, e.g. "00000000-7fffffff"
 
 Value: OwnershipRecord {

@@ -12,14 +12,14 @@ use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
 use crate::quota::{allow_scale_in, Limiter, Policy};
 use crate::topic::TopicName;
-use crate::{BrokerDeps, Config};
+use crate::{derive_admin_http, BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::OlClient;
 use om_wire::{
     defaults, env as wire_env, err, fields, modes, read_frame, types, write_frame, Frame, Header,
 };
 use parking_lot::Mutex;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -30,10 +30,27 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Locally held ownership lease for one namespace bundle.
 struct OwnedBundle {
+    tenant: String,
     namespace: String,
     bundle_id: String,
     /// Ownership epoch required for renew / unload CAS.
     epoch: u64,
+}
+
+/// Shared snapshot for topic `/stats` and `/internalStats`.
+struct TopicIndexSnap {
+    key: String,
+    owner: Option<Value>,
+    ledger_ids: Vec<u64>,
+    open_ledger_id: Option<u64>,
+    /// OL last entry id (`-1` means open with no entries yet).
+    open_lac: Option<i64>,
+    loaded: bool,
+    ready: bool,
+}
+
+fn owned_key(tenant: &str, ns: &str, bundle_id: &str) -> String {
+    format!("{tenant}/{ns}/{bundle_id}")
 }
 
 /// Loaded topic: managed ledger + dispatcher bound to an ownership epoch.
@@ -87,6 +104,7 @@ impl Broker {
     /// 4. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
         let flush = CursorFlusher::new(Arc::clone(&deps.meta));
+        let rebalance_cooldown = cfg.rebalance_cooldown;
         Arc::new(Self {
             cfg,
             meta: deps.meta,
@@ -104,7 +122,7 @@ impl Broker {
             orphan_marked: AtomicU64::new(0),
             stop_tx: Mutex::new(None),
             quota: Limiter::new(),
-            load: LoadManager::new(100),
+            load: LoadManager::new(100, rebalance_cooldown),
             flush,
         })
     }
@@ -114,6 +132,26 @@ impl Broker {
     /// Steps: return the borrowed [`Config`] installed at construction.
     pub fn cfg(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Purpose: Build a NodeStore heartbeat value including peer Admin base.
+    ///
+    /// Steps:
+    /// 1. Set wire `addr` from `cfg.advertise` and `status` / clock.
+    /// 2. When `admin_addr` is non-empty, set `admin_http` via [`derive_admin_http`].
+    fn node_record(&self, status_s: &str) -> BrokerNode {
+        let admin_http = if self.cfg.admin_addr.is_empty() {
+            None
+        } else {
+            Some(derive_admin_http(&self.cfg.advertise, &self.cfg.admin_addr))
+        };
+        BrokerNode {
+            addr: self.cfg.advertise.clone(),
+            status: status_s.into(),
+            last_heartbeat_at: self.meta.clock.now_unix_milli(),
+            admin_http,
+            ..Default::default()
+        }
     }
 
     /// Purpose: Bring the broker online—register the node, accept wire clients, renew leases, and optionally start admin HTTP.
@@ -129,15 +167,7 @@ impl Broker {
     /// Failure: bind / `put_node` errors abort start; accept errors log and end the accept task.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         self.meta
-            .put_node(
-                &self.cfg.broker_id,
-                &BrokerNode {
-                    addr: self.cfg.advertise.clone(),
-                    status: status::SERVING.into(),
-                    last_heartbeat_at: self.meta.clock.now_unix_milli(),
-                    ..Default::default()
-                },
-            )
+            .put_node(&self.cfg.broker_id, &self.node_record(status::SERVING))
             .await?;
 
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
@@ -216,26 +246,26 @@ impl Broker {
             }
             let _ = self
                 .meta
-                .put_node(
-                    &self.cfg.broker_id,
-                    &BrokerNode {
-                        addr: self.cfg.advertise.clone(),
-                        status: status.clone(),
-                        last_heartbeat_at: self.meta.clock.now_unix_milli(),
-                        ..Default::default()
-                    },
-                )
+                .put_node(&self.cfg.broker_id, &self.node_record(&status))
                 .await;
             let owned: Vec<_> = self
                 .owned
                 .lock()
                 .values()
-                .map(|o| (o.namespace.clone(), o.bundle_id.clone(), o.epoch))
+                .map(|o| {
+                    (
+                        o.tenant.clone(),
+                        o.namespace.clone(),
+                        o.bundle_id.clone(),
+                        o.epoch,
+                    )
+                })
                 .collect();
-            for (ns, bid, epoch) in owned {
+            for (tenant, ns, bid, epoch) in owned {
                 if let Err(e) = self
                     .meta
                     .renew(
+                        &tenant,
                         &ns,
                         &bid,
                         &self.cfg.broker_id,
@@ -245,8 +275,11 @@ impl Broker {
                     .await
                 {
                     tracing::warn!(error=%e, bundle=%bid, "renew failed");
-                    let _ = self.unload_bundle(&ns, &bid).await;
+                    let _ = self.unload_bundle(&tenant, &ns, &bid).await;
                 }
+            }
+            if status == status::SERVING {
+                self.maybe_rebalance().await;
             }
         }
     }
@@ -271,15 +304,7 @@ impl Broker {
         self.accepting.store(false, Ordering::Relaxed);
         let _ = self
             .meta
-            .put_node(
-                &self.cfg.broker_id,
-                &BrokerNode {
-                    addr: self.cfg.advertise.clone(),
-                    status: status::DRAINING.into(),
-                    last_heartbeat_at: self.meta.clock.now_unix_milli(),
-                    ..Default::default()
-                },
-            )
+            .put_node(&self.cfg.broker_id, &self.node_record(status::DRAINING))
             .await;
         self.wait_inflight().await;
         self.flush.flush_now().await;
@@ -287,10 +312,10 @@ impl Broker {
             .owned
             .lock()
             .values()
-            .map(|o| (o.namespace.clone(), o.bundle_id.clone()))
+            .map(|o| (o.tenant.clone(), o.namespace.clone(), o.bundle_id.clone()))
             .collect();
-        for (ns, bid) in bundles {
-            if let Err(e) = self.unload_bundle(&ns, &bid).await {
+        for (tenant, ns, bid) in bundles {
+            if let Err(e) = self.unload_bundle(&tenant, &ns, &bid).await {
                 tracing::warn!(error=%e, "unload");
             }
         }
@@ -313,15 +338,7 @@ impl Broker {
         *self.status.lock() = status::STOPPED.into();
         let _ = self
             .meta
-            .put_node(
-                &self.cfg.broker_id,
-                &BrokerNode {
-                    addr: self.cfg.advertise.clone(),
-                    status: status::STOPPED.into(),
-                    last_heartbeat_at: self.meta.clock.now_unix_milli(),
-                    ..Default::default()
-                },
-            )
+            .put_node(&self.cfg.broker_id, &self.node_record(status::STOPPED))
             .await;
         Ok(())
     }
@@ -347,22 +364,66 @@ impl Broker {
     /// Steps:
     /// 1. Reject with `"draining"` unless status is Serving (produce/load must not start during drain).
     /// 2. If `owned` already has `{namespace}/{bundle_id}`, return its epoch.
-    /// 3. Otherwise `try_acquire` the lease in metadata with this broker id/advertise and configured TTL.
-    /// 4. On success, insert into `owned` and return the new epoch.
-    /// 5. On `CasRejected`, bump `not_owner` and bail `"not owner"`; other metadata errors propagate.
+    /// 3. If Meta already has a live owner that is not this broker → `"not owner"`.
+    /// 4. If unowned: least-loaded Serving broker must be self (else `"not preferred"`); then `try_acquire`.
+    /// 5. On success, insert into `owned` and return the new epoch.
+    /// 6. On `CasRejected`, bump `not_owner` and bail `"not owner"`; other metadata errors propagate.
     pub async fn ensure_owner(&self, tn: &TopicName) -> anyhow::Result<u64> {
         if self.status.lock().as_str() != status::SERVING {
             anyhow::bail!("{}", fail::DRAINING);
         }
-        let bk = format!("{}/{}", tn.namespace, tn.bundle_id());
+        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bk = owned_key(&tn.tenant, &tn.namespace, &bundle_id);
         if let Some(o) = self.owned.lock().get(&bk) {
             return Ok(o.epoch);
+        }
+        let now = self.meta.clock.now_unix_milli();
+        match self
+            .meta
+            .lookup(&tn.tenant, &tn.namespace, &bundle_id)
+            .await
+        {
+            Ok(rec)
+                if !rec.broker_id.is_empty()
+                    && now <= rec.lease_expire_at
+                    && rec.broker_id != self.cfg.broker_id =>
+            {
+                self.not_owner.fetch_add(1, Ordering::Relaxed);
+                // Surface live owner so Admin/Console can hop (same shape as placement redirect).
+                anyhow::bail!(
+                    "{}:{}:{}",
+                    fail::NOT_PREFERRED,
+                    rec.broker_id,
+                    rec.broker_addr
+                );
+            }
+            Ok(rec)
+                if !rec.broker_id.is_empty()
+                    && now <= rec.lease_expire_at
+                    && rec.broker_id == self.cfg.broker_id =>
+            {
+                // Lease ours but not in local map (restart race) — fall through to re-acquire.
+            }
+            _ => {
+                if let Some(pref) = self.preferred_acquire_broker().await? {
+                    if pref.broker_id != self.cfg.broker_id {
+                        self.not_owner.fetch_add(1, Ordering::Relaxed);
+                        anyhow::bail!(
+                            "{}:{}:{}",
+                            fail::NOT_PREFERRED,
+                            pref.broker_id,
+                            pref.broker_addr
+                        );
+                    }
+                }
+            }
         }
         match self
             .meta
             .try_acquire(
+                &tn.tenant,
                 &tn.namespace,
-                tn.bundle_id(),
+                &bundle_id,
                 &self.cfg.broker_id,
                 &self.cfg.advertise,
                 self.cfg.lease_ttl.as_millis() as i64,
@@ -373,8 +434,9 @@ impl Broker {
                 self.owned.lock().insert(
                     bk,
                     OwnedBundle {
+                        tenant: tn.tenant.clone(),
                         namespace: tn.namespace.clone(),
-                        bundle_id: tn.bundle_id().into(),
+                        bundle_id,
                         epoch: rec.epoch,
                     },
                 );
@@ -406,7 +468,7 @@ impl Broker {
                 return Ok(rt);
             }
         }
-        let quorum = self.policy(&tn.namespace).quorum_or(self.cfg.quorum);
+        let quorum = self.policy(&tn.tenant, &tn.namespace).quorum_or(self.cfg.quorum);
         let ml = Arc::new(ManagedLedger::new(
             &tn.tenant,
             &tn.namespace,
@@ -421,7 +483,7 @@ impl Broker {
             name: tn.clone(),
             ml,
             disp,
-            bundle: tn.bundle_id().into(),
+            bundle: tn.bundle_id(self.cfg.num_bundles),
             epoch,
         });
         self.topics.lock().insert(key, Arc::clone(&rt));
@@ -440,8 +502,13 @@ impl Broker {
     /// 5. If this broker held the lease, metadata `unload` with the recorded epoch.
     ///
     /// Invariant: fence-before-wait-before-close avoids dual-writer races during ownership handoff.
-    pub async fn unload_bundle(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
-        let bk = format!("{ns}/{bundle_id}");
+    pub async fn unload_bundle(
+        &self,
+        tenant: &str,
+        ns: &str,
+        bundle_id: &str,
+    ) -> anyhow::Result<()> {
+        let bk = owned_key(tenant, ns, bundle_id);
         let (owned, to_close) = {
             let mut owned_map = self.owned.lock();
             let o = owned_map.remove(&bk);
@@ -449,7 +516,11 @@ impl Broker {
             let mut to_close = Vec::new();
             let keys: Vec<_> = topics
                 .iter()
-                .filter(|(_, rt)| rt.bundle == bundle_id && rt.name.namespace == ns)
+                .filter(|(_, rt)| {
+                    rt.bundle == bundle_id
+                        && rt.name.tenant == tenant
+                        && rt.name.namespace == ns
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in keys {
@@ -469,7 +540,7 @@ impl Broker {
         }
         if let Some(o) = owned {
             self.meta
-                .unload(ns, bundle_id, &self.cfg.broker_id, o.epoch)
+                .unload(tenant, ns, bundle_id, &self.cfg.broker_id, o.epoch)
                 .await?;
         }
         Ok(())
@@ -480,9 +551,20 @@ impl Broker {
     /// Steps:
     /// 1. Call metadata `assign_standby` with broker id and advertise address.
     /// 2. Propagate conflict / store errors to the admin caller.
-    pub async fn assign_standby(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
+    pub async fn assign_standby(
+        &self,
+        tenant: &str,
+        ns: &str,
+        bundle_id: &str,
+    ) -> anyhow::Result<()> {
         self.meta
-            .assign_standby(ns, bundle_id, &self.cfg.broker_id, &self.cfg.advertise)
+            .assign_standby(
+                tenant,
+                ns,
+                bundle_id,
+                &self.cfg.broker_id,
+                &self.cfg.advertise,
+            )
             .await?;
         Ok(())
     }
@@ -494,10 +576,16 @@ impl Broker {
     /// 2. Insert/replace `{ns}/{bundle_id}` in `owned` with the returned epoch.
     ///
     /// Edge: topics are not auto-loaded; the next produce/subscribe path calls [`Self::get_or_load_topic`].
-    pub async fn promote_standby(&self, ns: &str, bundle_id: &str) -> anyhow::Result<()> {
+    pub async fn promote_standby(
+        &self,
+        tenant: &str,
+        ns: &str,
+        bundle_id: &str,
+    ) -> anyhow::Result<()> {
         let rec = self
             .meta
             .promote_standby(
+                tenant,
                 ns,
                 bundle_id,
                 &self.cfg.broker_id,
@@ -505,8 +593,9 @@ impl Broker {
             )
             .await?;
         self.owned.lock().insert(
-            format!("{ns}/{bundle_id}"),
+            owned_key(tenant, ns, bundle_id),
             OwnedBundle {
+                tenant: tenant.into(),
                 namespace: ns.into(),
                 bundle_id: bundle_id.into(),
                 epoch: rec.epoch,
@@ -573,8 +662,8 @@ impl Broker {
     /// Steps:
     /// 1. Load namespace policy; fill `min_brokers` from broker config when unset (0).
     /// 2. Delegate to [`allow_scale_in`].
-    pub fn can_scale_in(&self, ns: &str, brokers_after: i32) -> bool {
-        let mut p = self.quota.policy(ns);
+    pub fn can_scale_in(&self, tenant: &str, ns: &str, brokers_after: i32) -> bool {
+        let mut p = self.policy(tenant, ns);
         if p.min_brokers == 0 {
             p.min_brokers = self.cfg.min_brokers as i32;
         }
@@ -583,9 +672,9 @@ impl Broker {
 
     /// Install or replace the in-memory namespace quota/backlog policy.
     ///
-    /// Steps: forward to [`Limiter::set_policy`].
-    pub fn set_policy(&self, ns: &str, p: Policy) {
-        self.quota.set_policy(ns, p);
+    /// Steps: forward to [`Limiter::set_policy`] keyed by `tenant/ns`.
+    pub fn set_policy(&self, tenant: &str, ns: &str, p: Policy) {
+        self.quota.set_policy(&om_metadata::ns_id(tenant, ns), p);
     }
 
     /// Purpose: Persist namespace policy to Meta and mirror into the memory limiter.
@@ -593,9 +682,16 @@ impl Broker {
     /// Steps:
     /// 1. `meta.put_ns_policy` with [`Policy::to_meta`].
     /// 2. [`Self::set_policy`] so produce-path enforcement sees the update immediately.
-    pub async fn put_ns_policy_durable(&self, ns: &str, p: Policy) -> anyhow::Result<()> {
-        self.meta.put_ns_policy(ns, &p.to_meta()).await?;
-        self.set_policy(ns, p);
+    pub async fn put_ns_policy_durable(
+        &self,
+        tenant: &str,
+        ns: &str,
+        p: Policy,
+    ) -> anyhow::Result<()> {
+        p.validate_persistence()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.meta.put_ns_policy(tenant, ns, &p.to_meta()).await?;
+        self.set_policy(tenant, ns, p);
         Ok(())
     }
 
@@ -611,31 +707,174 @@ impl Broker {
         Ok(())
     }
 
-    /// Purpose: Local bundle load — acquire ownership on this broker (design/25 load).
+    /// Purpose: Delete a tenant (Pulsar `tenants delete` analogue; design/25).
+    ///
+    /// Without `force`: refuse when any namespace policy, topic index, or ownership
+    /// remains under the tenant (`tenant still has active namespaces`).
+    /// With `force`: force-delete topics, clear ownerships, delete ns policies, then tenant.
+    ///
+    /// Steps:
+    /// 1. List ns policies / indexes / ownerships filtered by `tenant`.
+    /// 2. If not force and any child exists → bail conflict tag.
+    /// 3. If force: `delete_topic(..., true)` each index; unload local ownership then
+    ///    `force_clear_ownership`; `delete_ns_policy` each ns.
+    /// 4. `meta.delete_tenant`.
+    pub async fn delete_tenant(&self, tenant: &str, force: bool) -> anyhow::Result<()> {
+        use crate::keys::admin;
+        let ns_list: Vec<String> = self
+            .meta
+            .list_ns_policies()
+            .await?
+            .into_iter()
+            .filter(|(t, _, _)| t == tenant)
+            .map(|(_, ns, _)| ns)
+            .collect();
+        let topics: Vec<String> = self
+            .meta
+            .list_indexes()
+            .await?
+            .into_iter()
+            .filter(|(t, _, _, _)| t == tenant)
+            .map(|(t, ns, name, _)| format!("{t}/{ns}/{name}"))
+            .collect();
+        let owns: Vec<(String, String, String)> = self
+            .meta
+            .list_ownerships()
+            .await?
+            .into_iter()
+            .filter(|(t, _, _, rec)| t == tenant && !rec.broker_id.is_empty())
+            .map(|(t, ns, bundle, _)| (t, ns, bundle))
+            .collect();
+
+        if !force && (!ns_list.is_empty() || !topics.is_empty() || !owns.is_empty()) {
+            anyhow::bail!("{}", admin::TENANT_HAS_NAMESPACES);
+        }
+
+        if force {
+            for topic in &topics {
+                self.delete_topic(topic, true).await?;
+            }
+            for (t, ns, bundle) in &owns {
+                if self.owned.lock().contains_key(&owned_key(t, ns, bundle)) {
+                    let _ = self.unload_bundle(t, ns, bundle).await;
+                }
+                self.meta.force_clear_ownership(t, ns, bundle).await?;
+            }
+            for ns in &ns_list {
+                self.meta.delete_ns_policy(tenant, ns).await?;
+            }
+        }
+
+        self.meta.delete_tenant(tenant).await?;
+        Ok(())
+    }
+
+    /// Purpose: Delete a namespace (Pulsar `namespaces delete` analogue; design/25).
+    ///
+    /// Without `force`: refuse when any topic index or live ownership remains
+    /// (`namespace is not empty`). With `force`: force-delete topics, clear
+    /// ownerships, then delete the ns policy.
+    ///
+    /// Steps:
+    /// 1. List indexes / ownerships for `(tenant, ns)`.
+    /// 2. If not force and children exist → bail conflict tag.
+    /// 3. If force: `delete_topic(..., true)` each; unload local + `force_clear_ownership`.
+    /// 4. `meta.delete_ns_policy` (idempotent if already missing).
+    pub async fn delete_namespace(
+        &self,
+        tenant: &str,
+        ns: &str,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        use crate::keys::admin;
+        let topics: Vec<String> = self
+            .meta
+            .list_indexes()
+            .await?
+            .into_iter()
+            .filter(|(t, n, _, _)| t == tenant && n == ns)
+            .map(|(t, n, name, _)| format!("{t}/{n}/{name}"))
+            .collect();
+        let owns: Vec<String> = self
+            .meta
+            .list_ownerships()
+            .await?
+            .into_iter()
+            .filter(|(t, n, _, rec)| t == tenant && n == ns && !rec.broker_id.is_empty())
+            .map(|(_, _, bundle, _)| bundle)
+            .collect();
+
+        if !force && (!topics.is_empty() || !owns.is_empty()) {
+            anyhow::bail!("{}", admin::NS_NOT_EMPTY);
+        }
+
+        if force {
+            for topic in &topics {
+                self.delete_topic(topic, true).await?;
+            }
+            for bundle in &owns {
+                if self
+                    .owned
+                    .lock()
+                    .contains_key(&owned_key(tenant, ns, bundle))
+                {
+                    let _ = self.unload_bundle(tenant, ns, bundle).await;
+                }
+                self.meta
+                    .force_clear_ownership(tenant, ns, bundle)
+                    .await?;
+            }
+        }
+
+        self.meta.delete_ns_policy(tenant, ns).await?;
+        Ok(())
+    }
+
+    /// Purpose: Load a namespace bundle — local acquire, or Admin-HTTP forward to `?broker=`.
     ///
     /// Steps:
     /// 1. Reject when not Serving (`draining`).
-    /// 2. If `target_broker` is set and not this broker id → bail `"remote load not supported"`.
-    /// 3. `try_acquire` / insert into `owned` (same as promote path without standby).
+    /// 2. If `target_broker` is set and not this id → [`Self::forward_remote_load`] (no nested hop).
+    /// 3. Otherwise `try_acquire` and insert into `owned` (same as promote without standby).
     ///
-    /// Edge: cross-broker directed load requires LoadManager RPC (M2); Admin returns conflict.
+    /// Edge: forward uses NodeStore `admin_http` (or derived from wire addr); loop-guarded by
+    /// `X-OM-Load-Forwarded`. Dedicated LoadManager gRPC remains a later hardening.
     pub async fn load_bundle(
         &self,
+        tenant: &str,
         ns: &str,
         bundle_id: &str,
         target_broker: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.load_bundle_inner(tenant, ns, bundle_id, target_broker, false)
+            .await
+    }
+
+    /// Same as [`Self::load_bundle`], with an explicit "already forwarded" flag for loop guard.
+    pub async fn load_bundle_inner(
+        &self,
+        tenant: &str,
+        ns: &str,
+        bundle_id: &str,
+        target_broker: Option<&str>,
+        already_forwarded: bool,
+    ) -> anyhow::Result<()> {
+        use crate::keys::admin;
         if self.status.lock().as_str() != status::SERVING {
             anyhow::bail!("{}", fail::DRAINING);
         }
         let remote = target_broker
             .filter(|t| !t.is_empty() && *t != self.cfg.broker_id.as_str());
         if let Some(t) = remote {
-            anyhow::bail!("remote load not supported (LoadManager M2); target={t}");
+            if already_forwarded {
+                anyhow::bail!("{}", admin::REMOTE_FORWARD_LOOP);
+            }
+            return self.forward_remote_load(t, tenant, ns, bundle_id).await;
         }
         let (rec, _) = self
             .meta
             .try_acquire(
+                tenant,
                 ns,
                 bundle_id,
                 &self.cfg.broker_id,
@@ -648,13 +887,79 @@ impl Broker {
                 other => other.into(),
             })?;
         self.owned.lock().insert(
-            format!("{ns}/{bundle_id}"),
+            owned_key(tenant, ns, bundle_id),
             OwnedBundle {
+                tenant: tenant.into(),
                 namespace: ns.into(),
                 bundle_id: bundle_id.into(),
                 epoch: rec.epoch,
             },
         );
+        Ok(())
+    }
+
+    /// Purpose: POST local-style `/load` to another broker's Admin HTTP (design/05 control plane).
+    ///
+    /// Steps:
+    /// 1. Load target [`BrokerNode`]; require Serving and a resolvable Admin base.
+    /// 2. POST `{admin_http}/admin/v1/namespaces/{t}/{ns}/bundles/{b}/load` **without** `?broker=`
+    ///    (target acquires locally); set `X-OM-Load-Forwarded: 1` and optional Bearer.
+    /// 3. Map non-2xx / transport errors to anyhow with response body text.
+    async fn forward_remote_load(
+        &self,
+        target_id: &str,
+        tenant: &str,
+        ns: &str,
+        bundle_id: &str,
+    ) -> anyhow::Result<()> {
+        use crate::keys::admin;
+        let rec = self.meta.get_node(target_id).await.map_err(|e| match e {
+            om_metadata::Error::NotFound => anyhow::anyhow!("{}: {target_id}", admin::REMOTE_UNAVAILABLE),
+            other => other.into(),
+        })?;
+        if rec.value.status != status::SERVING {
+            anyhow::bail!("{}: {target_id} status={}", admin::REMOTE_UNAVAILABLE, rec.value.status);
+        }
+        let base = rec
+            .value
+            .admin_http
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if rec.value.addr.is_empty() {
+                    None
+                } else {
+                    Some(derive_admin_http(&rec.value.addr, ":8080"))
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("{}: {target_id} missing admin_http", admin::REMOTE_UNAVAILABLE))?;
+        let url = format!(
+            "{}/admin/v1/namespaces/{}/{}/bundles/{}/load",
+            base.trim_end_matches('/'),
+            tenant,
+            ns,
+            bundle_id
+        );
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?;
+        let mut req = client
+            .post(&url)
+            .header(admin::FORWARD_HEADER, admin::FORWARD_VALUE);
+        if !self.cfg.auth_token.is_empty() {
+            req = req.header(
+                admin::AUTHORIZATION,
+                format!("{}{}", admin::BEARER_PREFIX, self.cfg.auth_token),
+            );
+        }
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!("{}: forward to {target_id}: {e}", admin::REMOTE_UNAVAILABLE)
+        })?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("remote load {target_id} HTTP {status}: {body}");
+        }
         Ok(())
     }
 
@@ -734,20 +1039,96 @@ impl Broker {
         Ok(())
     }
 
-    /// Purpose: Topic stats for Admin — owner, index, local load (design/25 M2 partial).
+    /// Purpose: Topic operational stats (Pulsar `topics stats` analogue; design/25).
+    ///
+    /// Returns owner / load / open LAC / chain length — not the full ledger id list.
+    /// Full chains use [`Self::topic_internal_stats_json`].
     ///
     /// Steps:
-    /// 1. Parse topic; metadata lookup for owner; load index (empty if missing).
-    /// 2. Inspect local `topics` map for ready/loaded.
-    /// 3. Optionally read OL `last_entry_id` for open ledger.
+    /// 1. Build [`TopicIndexSnap`] (parse, owner, index, local load, open LAC).
+    /// 2. Serialize summary fields only (`ledgerCount`, not `ledgerIds[]`).
     pub async fn topic_stats_json(&self, topic: &str) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let snap = self.topic_index_snapshot(topic).await?;
+        Ok(json!({
+            (ts::TOPIC): snap.key,
+            (ts::OWNER): snap.owner,
+            (ts::LEDGER_COUNT): snap.ledger_ids.len(),
+            (ts::OPEN_LEDGER_ID): snap.open_ledger_id,
+            (ts::OPEN_LAC): snap.open_lac,
+            (ts::LOADED_LOCALLY): snap.loaded,
+            (ts::READY): snap.ready,
+        })
+        .to_string())
+    }
+
+    /// Purpose: Topic managed-ledger internal stats (Pulsar `stats-internal` analogue).
+    ///
+    /// Returns the ordered `ledgers[]` for one topic on demand (not catalog/list).
+    /// Per-ledger `entries`/`size` stay null until OL exposes them; `offloaded` is false.
+    ///
+    /// Steps:
+    /// 1. Build [`TopicIndexSnap`].
+    /// 2. Map each ledger id into `{ledgerId, entries, size, offloaded}`.
+    /// 3. Stamp `state` and `lastConfirmedEntry` from open ledger + LAC.
+    pub async fn topic_internal_stats_json(&self, topic: &str) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let snap = self.topic_index_snapshot(topic).await?;
+        let ledgers: Vec<_> = snap
+            .ledger_ids
+            .iter()
+            .map(|id| {
+                json!({
+                    (ts::LEDGER_ID): id,
+                    (ts::ENTRIES): Value::Null,
+                    (ts::SIZE): Value::Null,
+                    (ts::OFFLOADED): false,
+                })
+            })
+            .collect();
+        let state = if snap.open_ledger_id.is_some() {
+            ts::STATE_LEDGER_OPENED
+        } else {
+            ts::STATE_NO_OPEN
+        };
+        let last_confirmed = match (snap.open_ledger_id, snap.open_lac) {
+            (Some(lid), Some(eid)) => Some(format!("{lid}:{eid}")),
+            (Some(lid), None) => Some(format!("{lid}:-1")),
+            _ => None,
+        };
+        Ok(json!({
+            (ts::TOPIC): snap.key,
+            (ts::OWNER): snap.owner,
+            (ts::STATE): state,
+            (ts::LAST_CONFIRMED_ENTRY): last_confirmed,
+            (ts::OPEN_LEDGER_ID): snap.open_ledger_id,
+            (ts::OPEN_LAC): snap.open_lac,
+            (ts::LOADED_LOCALLY): snap.loaded,
+            (ts::READY): snap.ready,
+            (ts::LEDGER_COUNT): snap.ledger_ids.len(),
+            (ts::LEDGERS): ledgers,
+            (ts::CURSORS): json!({}),
+        })
+        .to_string())
+    }
+
+    /// Shared topic index + owner + local load snapshot for stats / internalStats.
+    ///
+    /// Steps:
+    /// 1. Parse topic; Meta lookup for live owner.
+    /// 2. Load index (empty if missing).
+    /// 3. Inspect local `topics` map for ready/loaded.
+    /// 4. Optionally read OL `last_entry_id` for the open ledger.
+    async fn topic_index_snapshot(&self, topic: &str) -> anyhow::Result<TopicIndexSnap> {
+        use crate::keys::topic_stats as ts;
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         let now = self.meta.clock.now_unix_milli();
-        let owner = match self.meta.lookup(&tn.namespace, tn.bundle_id()).await {
+        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let owner = match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
             Ok(rec) if !rec.broker_id.is_empty() && now <= rec.lease_expire_at => Some(json!({
-                "brokerId": rec.broker_id,
-                "brokerAddr": rec.broker_addr,
-                "epoch": rec.epoch,
+                (ts::BROKER_ID): rec.broker_id,
+                (ts::BROKER_ADDR): rec.broker_addr,
+                (ts::EPOCH): rec.epoch,
             })),
             _ => None,
         };
@@ -764,16 +1145,15 @@ impl Broker {
             Some(oid) => self.ol.last_entry_id(oid).await.ok(),
             None => None,
         };
-        Ok(json!({
-            "topic": key,
-            "owner": owner,
-            "ledgerIds": ledger_ids,
-            "openLedgerId": open_ledger_id,
-            "openLac": open_lac,
-            "loadedLocally": loaded,
-            "ready": ready,
+        Ok(TopicIndexSnap {
+            key,
+            owner,
+            ledger_ids,
+            open_ledger_id,
+            open_lac,
+            loaded,
+            ready,
         })
-        .to_string())
     }
 
     /// Purpose: List BrokerNode records from Meta NodeStore (Admin GET /brokers).
@@ -817,8 +1197,8 @@ impl Broker {
     /// Steps:
     /// 1. Read policy from the quota limiter (default if missing).
     /// 2. If `min_brokers == 0`, substitute `cfg.min_brokers`.
-    pub fn policy(&self, ns: &str) -> Policy {
-        let mut p = self.quota.policy(ns);
+    pub fn policy(&self, tenant: &str, ns: &str) -> Policy {
+        let mut p = self.quota.policy(&om_metadata::ns_id(tenant, ns));
         if p.min_brokers == 0 {
             p.min_brokers = self.cfg.min_brokers as i32;
         }
@@ -838,10 +1218,12 @@ impl Broker {
     /// 1. Parse the topic name and metadata-lookup the bundle lease.
     /// 2. If a non-empty owner exists and the lease has not expired, return `broker_addr` (or local advertise if addr empty).
     /// 3. Otherwise attempt [`Self::ensure_owner`]; on success return this broker's advertise address.
-    /// 4. If acquire fails, bail `"unavailable"`.
+    /// 4. If acquire fails with `"not preferred:id:addr"`, return that preferred advertise address (lazy placement).
+    /// 5. Other acquire failures → `"unavailable"`.
     pub async fn lookup(&self, topic: &str) -> anyhow::Result<String> {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
-        match self.meta.lookup(&tn.namespace, tn.bundle_id()).await {
+        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
             Ok(rec)
                 if !rec.broker_id.is_empty()
                     && self.meta.clock.now_unix_milli() <= rec.lease_expire_at =>
@@ -852,13 +1234,113 @@ impl Broker {
                     Ok(rec.broker_addr)
                 }
             }
-            _ => {
-                if self.ensure_owner(&tn).await.is_ok() {
-                    Ok(self.cfg.advertise.clone())
-                } else {
+            _ => match self.ensure_owner(&tn).await {
+                Ok(_) => Ok(self.cfg.advertise.clone()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Some(rest) = msg.strip_prefix(&format!("{}:", fail::NOT_PREFERRED)) {
+                        let mut parts = rest.splitn(2, ':');
+                        let _id = parts.next();
+                        if let Some(addr) = parts.next().filter(|s| !s.is_empty()) {
+                            return Ok(addr.to_string());
+                        }
+                    }
                     anyhow::bail!("{}", fail::UNAVAILABLE)
                 }
+            },
+        }
+    }
+
+    /// Purpose: Serving brokers with live ownership counts for least-loaded placement.
+    ///
+    /// Steps:
+    /// 1. List NodeStore brokers; keep those with status Serving.
+    /// 2. Count live (non-expired, non-empty) ownerships per broker id.
+    /// 3. Return [`crate::loadmgr::BrokerLoad`] rows (missing owners count as 0).
+    pub async fn broker_loads(&self) -> anyhow::Result<Vec<crate::loadmgr::BrokerLoad>> {
+        use crate::loadmgr::BrokerLoad;
+        let ids = self.meta.list_brokers().await?;
+        let now = self.meta.clock.now_unix_milli();
+        let mut loads: Vec<BrokerLoad> = Vec::new();
+        for id in ids {
+            let rec = match self.meta.get_node(&id).await {
+                Ok(r) => r,
+                Err(om_metadata::Error::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if rec.value.status != status::SERVING {
+                continue;
             }
+            loads.push(BrokerLoad {
+                broker_id: id,
+                broker_addr: rec.value.addr,
+                owned_bundles: 0,
+            });
+        }
+        let owns = self.meta.list_ownerships().await.unwrap_or_default();
+        for (_, _, _, rec) in owns {
+            let alive = !rec.broker_id.is_empty() && now <= rec.lease_expire_at;
+            if !alive {
+                continue;
+            }
+            if let Some(row) = loads.iter_mut().find(|l| l.broker_id == rec.broker_id) {
+                row.owned_bundles += 1;
+            }
+        }
+        Ok(loads)
+    }
+
+    /// Purpose: Least-loaded Serving broker for acquiring an unowned bundle.
+    ///
+    /// Steps: [`Self::broker_loads`] → [`LoadManager::pick_least_loaded`].
+    async fn preferred_acquire_broker(&self) -> anyhow::Result<Option<crate::loadmgr::BrokerLoad>> {
+        let loads = self.broker_loads().await?;
+        Ok(LoadManager::pick_least_loaded(&loads).cloned())
+    }
+
+    /// Purpose: Semi-auto unload when over density cap or clearly imbalanced (design/05).
+    ///
+    /// Steps:
+    /// 1. Snapshot local owned count and cluster min via [`Self::broker_loads`].
+    /// 2. If [`LoadManager::should_unload`], pick any local bundle and [`Self::unload_bundle`].
+    /// 3. Record a rebalance alert (cool-down stamped inside LoadManager).
+    async fn maybe_rebalance(&self) {
+        let local_owned = self.owned.lock().len();
+        let loads = match self.broker_loads().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error=%e, "rebalance loads");
+                return;
+            }
+        };
+        let cluster_min = loads
+            .iter()
+            .map(|l| l.owned_bundles)
+            .min()
+            .unwrap_or(0);
+        if !self.load.should_unload(
+            local_owned,
+            self.cfg.max_bundles_per_broker as usize,
+            cluster_min,
+        ) {
+            return;
+        }
+        let victim = self
+            .owned
+            .lock()
+            .values()
+            .next()
+            .map(|o| (o.tenant.clone(), o.namespace.clone(), o.bundle_id.clone()));
+        let Some((tenant, ns, bid)) = victim else {
+            return;
+        };
+        tracing::info!(bundle=%bid, "semi-auto rebalance unload");
+        if self.unload_bundle(&tenant, &ns, &bid).await.is_ok() {
+            self.load.observe_rebalance(
+                &self.cfg.broker_id,
+                &format!("{tenant}/{ns}/{bid}"),
+                local_owned.saturating_sub(1),
+            );
         }
     }
 
@@ -907,7 +1389,7 @@ impl Broker {
                 return Ok((d.ledger_id, d.entry_id));
             }
         }
-        if !self.quota.backlog_ok(&tn.namespace) || !self.quota.allow_publish(&tn.namespace, payload.len())
+        if !self.quota.backlog_ok(&tn.ns_id()) || !self.quota.allow_publish(&tn.ns_id(), payload.len())
         {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::QUOTA);
@@ -925,7 +1407,7 @@ impl Broker {
             e
         })?;
 
-        self.quota.add_backlog(&tn.namespace, payload.len() as i64);
+        self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
             let key = format!("{producer_name}/{sequence_id}");
