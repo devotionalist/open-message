@@ -117,7 +117,7 @@
 | `crates/om-ol` | **仅** OL Client 适配 + 错误映射 | 自实现 quorum/AR |
 | `crates/om-broker`（managed） | ManagedLedger 编排（滚本、Index Cas） | 直连拼装 ensemble |
 | `crates/om-broker` | Ownership、Lookup、Dispatcher | 持久消息 WAL |
-| 官方 SDK（兄弟仓） | 重试、pending、permits、协议编解码 | 集群内部 Admin 键 |
+| 官方 SDK（Go / Rust 兄弟仓） | 重试、pending、permits、协议编解码 | 集群内部 Admin 键 |
 | `bins/*` | 组装与配置 | 业务逻辑 |
 
 接口优先：`LedgerStore`、`MetaStore`、`Clock`（可注入）、`IdGenerator`（测双主）。  

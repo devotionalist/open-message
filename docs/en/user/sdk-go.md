@@ -3,7 +3,7 @@
 > Language: [中文](../../user/sdk-go.md) | **English**
 
 Spec: [../design/33-customer-usage.md](../design/33-customer-usage.md).  
-Official library: [open-message-client-go](../../../../open-message-client-go) (also Java / Rust / TypeScript sibling libraries).  
+Official library: [open-message-client-go](https://github.com/devotionalist/open-message-client-go) (also [Rust](https://github.com/devotionalist/open-message-client-rust)).  
 Example: `examples/produce-consume`.
 
 ## Install
@@ -12,10 +12,10 @@ Example: `examples/produce-consume`.
 go get github.com/devotionalist/open-message-client-go@latest
 ```
 
-For local development you may:
+For local development you may (`replace` right-hand side = **absolute** filesystem path):
 
 ```text
-replace github.com/devotionalist/open-message-client-go => ../open-message-client-go
+replace github.com/devotionalist/open-message-client-go => /absolute/path/to/open-message-client-go
 ```
 
 ## Connect
@@ -24,14 +24,14 @@ replace github.com/devotionalist/open-message-client-go => ../open-message-clien
 import om "github.com/devotionalist/open-message-client-go"
 
 c, err := om.Connect(ctx, om.Config{
-  ServiceURL: "proxy.example:6650", // production default Proxy; do not enumerate Brokers
+  ServiceURL: "om://proxy.example:6650", // absolute Proxy URL; do not enumerate Brokers
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   MaxPending: 1000,
   MaxRetries: 8,
 })
 ```
 
-`ServiceURL` is `host:port` (scheme `om://` is described in ops docs; SDK currently dials TCP).
+`ServiceURL` is the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). Do not hard-code Broker addresses.
 
 ## Produce
 
@@ -52,16 +52,14 @@ msg, err := co.Receive(ctx)
 _ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
 ```
 
-## Other languages
+## Official clients
 
-| Language | Library | Example |
+| Language | Repository | Example |
 |---|---|---|
-| Go | `open-message-client-go` | `examples/produce-consume` |
-| Java | `open-message-client-java` | `…/examples/ProduceConsume` |
-| Rust | `open-message-client-rust` | `examples/produce_consume` |
-| TypeScript | `open-message-client-typescript` | `examples/produce-consume.mts` |
+| Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) | `examples/produce-consume` |
+| Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) | `examples/produce_consume` |
 
-Four-language one-shot acceptance against local Broker (host port-forward `broker-0`; cannot resolve in-cluster Owner DNS):
+Go / Rust one-shot acceptance against local Broker (host port-forward `broker-0`; cannot resolve in-cluster Owner DNS):
 
 ```bash
 ./scripts/sdk-accept-all.sh
@@ -72,7 +70,7 @@ Four-language one-shot acceptance against local Broker (host port-forward `broke
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh   # in-cluster Go image → Proxy
-./scripts/sdk-accept-all.sh        # host-side four SDKs → broker-0
+./scripts/sdk-accept-all.sh        # host-side Go/Rust SDKs → broker-0
 ```
 
 Expected output includes `customer-acceptance: PASS` / `sdk-accept-all: PASS`.

@@ -76,14 +76,13 @@ cargo test
 
 ## 官方客户端
 
-| 语言 | 路径 |
+| 语言 | 仓库 |
 |---|---|
-| Go | [`../open-message-client-go`](../open-message-client-go) |
-| Java | [`../open-message-client-java`](../open-message-client-java) |
-| Rust | [`../open-message-client-rust`](../open-message-client-rust) |
-| TypeScript | [`../open-message-client-typescript`](../open-message-client-typescript) |
+| Go | [github.com/devotionalist/open-message-client-go](https://github.com/devotionalist/open-message-client-go) |
+| Rust | [github.com/devotionalist/open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
-四国 SDK 一键验收：`./scripts/sdk-accept-all.sh`（见 [docs/user/sdk-go.md](./docs/user/sdk-go.md)）。
+连接入口（`ServiceURL` / `service_url`）：生产用 **Proxy** 绝对地址，形如 `om://proxy.example:6650`（SDK 拨号时剥掉 scheme，等价 TCP `proxy.example:6650`）。  
+Go / Rust 一键验收：`./scripts/sdk-accept-all.sh`（见 [docs/user/sdk-go.md](./docs/user/sdk-go.md)）。
 
 ---
 

@@ -8,7 +8,7 @@ Spec: [../design/33-customer-usage.md](../design/33-customer-usage.md).
 
 | Item | Notes |
 |---|---|
-| Service entry | **Proxy** address (recommended), e.g. `proxy.example:6650` (Go SDK `ServiceURL`; docs also use `om://` as the semantic entry) |
+| Service entry | **Proxy** absolute address (recommended), e.g. `om://proxy.example:6650` (Go/Rust SDK `ServiceURL` / `service_url`) |
 | Auth | Ops-issued token (Connect / `OM_AUTH_TOKEN`), or mTLS if the cluster enables it |
 | Topic | `tenant/namespace/topic` (e.g. `public/default/demo`) |
 | SDK | Go: [sdk-go.md](./sdk-go.md); example `examples/produce-consume` |

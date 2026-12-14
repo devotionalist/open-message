@@ -8,7 +8,7 @@
 
 | 项 | 说明 |
 |---|---|
-| 服务入口 | **Proxy** 地址（推荐），形如 `proxy.example:6650`（Go SDK `ServiceURL`；文档亦写 `om://` 语义入口） |
+| 服务入口 | **Proxy** 绝对地址（推荐），形如 `om://proxy.example:6650`（Go/Rust SDK `ServiceURL` / `service_url`） |
 | 鉴权 | 运维发放的 token（Connect / `OM_AUTH_TOKEN`），或 mTLS（若集群开启） |
 | Topic | `tenant/namespace/topic`（如 `public/default/demo`） |
 | SDK | Go：[sdk-go.md](./sdk-go.md)；示例 `examples/produce-consume` |

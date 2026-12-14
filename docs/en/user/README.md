@@ -14,7 +14,7 @@ Production grade: before external capability exit, these docs must meet integrab
 | Order | Doc | Content |
 |---|---|---|
 | 1 | [getting-started.md](./getting-started.md) | Connect, auth, send one receive one |
-| 1b | [sdk-go.md](./sdk-go.md) | Go SDK (and Java/Rust/TS sibling libs) with local K8s acceptance |
+| 1b | [sdk-go.md](./sdk-go.md) | Official Go / Rust SDKs with local K8s acceptance |
 | 2 | [produce.md](./produce.md) | Produce, Receipt, backpressure, idempotency switch |
 | 3 | [consume.md](./consume.md) | Four-mode selection, Flow, Ack |
 | 4 | [errors-and-retries.md](./errors-and-retries.md) | Error classification and failover behavior |

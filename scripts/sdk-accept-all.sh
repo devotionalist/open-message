@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run Go/Java/Rust/TypeScript SDK produce→consume→ack against broker-0.
+# Run official Go/Rust SDK produce→consume→ack against broker-0.
 #
 # Hosts cannot follow Proxy→Owner redirects to in-cluster DNS (broker-*.svc),
 # so this script port-forwards broker-0 and dials it directly. Cluster-side
@@ -59,22 +59,9 @@ run_one go bash -c "
   GOTOOLCHAIN=auto go run ./examples/produce-consume
 "
 
-run_one java bash -c "
-  cd '$WS/open-message-client-java'
-  mkdir -p target/classes
-  javac -d target/classes src/main/java/io/openmessage/client/*.java \
-    src/main/java/io/openmessage/client/examples/*.java
-  java -cp target/classes io.openmessage.client.examples.ProduceConsume
-"
-
 run_one rust bash -c "
   cd '$WS/open-message-client-rust'
   cargo run --example produce_consume --quiet
-"
-
-run_one typescript bash -c "
-  cd '$WS/open-message-client-typescript'
-  npx --yes tsx examples/produce-consume.mts
 "
 
 echo "sdk-accept-all: PASS"

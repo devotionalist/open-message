@@ -40,6 +40,7 @@ OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
 | 路径 | 说明 |
 |---|---|
 | [`bins/omexample`](../bins/omexample) | Connect → Producer/Send → Subscribe/Flow → Message → Ack |
-| 官方 SDK 示例 | 见兄弟仓 `open-message-client-{go,java,rust,typescript}` 的 `examples/produce-consume*` |
+| 官方 SDK 示例 | [Go](https://github.com/devotionalist/open-message-client-go) / [Rust](https://github.com/devotionalist/open-message-client-rust) 的 `examples/produce-consume*` |
+
 
 本地 K8s：`./scripts/k8s-up.sh` 后 `./scripts/k8s-customer-accept.sh`。

@@ -56,7 +56,8 @@ sequenceDiagram
   participant Own as OwnerBroker
   participant BK as Bookies
 
-  C->>P: Connect(pulsar://proxy:6650)
+  C->>P: Connect(om://proxy:6650)
+
   C->>P: Producer(topic) / Send
   P->>Meta: GetOwner(bundle)  Note: cached
   P->>Own: forward Send

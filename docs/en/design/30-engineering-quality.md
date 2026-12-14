@@ -117,7 +117,7 @@ This file defines: **how implementation must guarantee the four qualities**; vio
 | `crates/om-ol` | **Only** OL Client adapt + error map | Home-grown quorum/AR |
 | `crates/om-broker` (managed) | ManagedLedger orchestration (rollover, Index Cas) | Directly assemble ensemble |
 | `crates/om-broker` | Ownership, Lookup, Dispatcher | Persistent message WAL |
-| Official SDK (sibling repos) | Retry, pending, permits, codec | Cluster-internal Admin keys |
+| Official SDK (Go / Rust sibling repos) | Retry, pending, permits, codec | Cluster-internal Admin keys |
 | `bins/*` | Wiring and config | Business logic |
 
 Interface-first: `LedgerStore`, `MetaStore`, `Clock` (injectable), `IdGenerator` (test dual-primary).  

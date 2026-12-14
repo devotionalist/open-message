@@ -14,7 +14,7 @@
 | 顺序 | 文档 | 内容 |
 |---|---|---|
 | 1 | [getting-started.md](./getting-started.md) | 连接、鉴权、发一条收一条 |
-| 1b | [sdk-go.md](./sdk-go.md) | Go SDK（及 Java/Rust/TS 兄弟库）与本地 K8s 验收 |
+| 1b | [sdk-go.md](./sdk-go.md) | Go / Rust 官方 SDK 与本地 K8s 验收 |
 | 2 | [produce.md](./produce.md) | 生产、Receipt、背压、幂等开关 |
 | 3 | [consume.md](./consume.md) | 四模式选用、Flow、Ack |
 | 4 | [errors-and-retries.md](./errors-and-retries.md) | 错误分类与切主表现 |
