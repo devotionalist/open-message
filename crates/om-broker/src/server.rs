@@ -291,7 +291,7 @@ impl Broker {
     /// 2. Flip status to `"Draining"` and clear `accepting` so new TCP accepts are dropped.
     /// 3. Publish Draining heartbeat via `put_node`.
     /// 4. [`Self::wait_inflight`] until produce counters hit zero (or timeout).
-    /// 5. Force [`CursorFlusher::flush_now`] so cumulative acks are persisted before unload.
+    /// 5. Force [`CursorFlusher::flush_now`] so coalesced cumulative/individual acks persist before unload.
     /// 6. Snapshot owned bundles and [`Self::unload_bundle`] each (errors logged, drain still returns Ok).
     pub async fn drain(&self) -> anyhow::Result<()> {
         {
@@ -478,7 +478,7 @@ impl Broker {
             quorum,
         ));
         ml.load().await?;
-        let disp = Dispatcher::new(Arc::clone(&ml), Arc::clone(&self.meta), tn.clone(), modes::EXCLUSIVE);
+        let disp = Dispatcher::new(Arc::clone(&ml), modes::EXCLUSIVE);
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
             name: tn.clone(),
             ml,
@@ -1487,7 +1487,7 @@ impl Broker {
     ///    - **Send**: look up producer state, acquire send permit, spawn [`Self::produce`]; write SendReceipt or SendError (NotOwner / Unavailable / QuotaExceeded).
     ///    - **Subscribe**: client-generated `consumerId` (connection-scoped; `0` → server assigns); duplicate → ConsumerBusy; attach Arc to dispatcher; reply SubscribeSuccess / NotOwner.
     ///    - **Flow**: resolve connection map → dispatcher.flow(Arc).
-    ///    - **Ack**: enqueue cumulative cursor via flusher + dispatcher ack on Arc; reply AckResponse.
+    ///    - **Ack**: enqueue cumulative/individual into [`CursorFlusher`] (batched Meta); clear Shared pending in memory; reply AckResponse.
     ///    - **other**: UnsupportedVersion error echo.
     /// 3. On connection end, detach all consumer Arcs from topic dispatchers (peer close / IO error).
     async fn serve_conn(self: Arc<Self>, stream: TcpStream) -> anyhow::Result<()> {
@@ -1868,7 +1868,7 @@ impl Broker {
                         .get(fields::CONSUMER_ID)
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    if let Some((topic, sub, cs)) = consumers.get(&cid) {
+                    if let Some((topic, sub, _cs)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
                                 if let Some(cum) = body.get(fields::CUMULATIVE) {
@@ -1882,14 +1882,14 @@ impl Broker {
                                             .and_then(|v| v.as_i64())
                                             .unwrap_or(0),
                                     };
+                                    // Memory enqueue only; Meta CAS is coalesced (~50ms).
                                     self.flush.enqueue(
                                         &tn.tenant,
                                         &tn.namespace,
                                         &tn.topic,
                                         sub,
-                                        pos.clone(),
+                                        pos,
                                     );
-                                    let _ = rt.disp.ack_cumulative(cs, pos).await;
                                 }
                                 if let Some(inds) =
                                     body.get(fields::INDIVIDUAL).and_then(|v| v.as_array())
@@ -1905,7 +1905,14 @@ impl Broker {
                                                 .and_then(|v| v.as_i64())
                                                 .unwrap_or(0),
                                         };
-                                        let _ = rt.disp.ack_individual(cs, pos).await;
+                                        rt.disp.ack_individual_pending(pos.clone());
+                                        self.flush.enqueue_individual(
+                                            &tn.tenant,
+                                            &tn.namespace,
+                                            &tn.topic,
+                                            sub,
+                                            pos,
+                                        );
                                     }
                                 }
                             }

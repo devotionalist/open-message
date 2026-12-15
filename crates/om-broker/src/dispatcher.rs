@@ -8,8 +8,7 @@
 
 use crate::keys::fail;
 use crate::managed::ManagedLedger;
-use crate::topic::TopicName;
-use om_metadata::{Position, Store};
+use om_metadata::Position;
 use om_wire::modes;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -99,10 +98,10 @@ impl DispState {
 }
 
 /// Background reader that fans managed-ledger entries out to subscribed consumers.
+///
+/// Durable cursor writes go through [`crate::cursor_flush::CursorFlusher`], not this type.
 pub struct Dispatcher {
     ml: Arc<ManagedLedger>,
-    meta: Arc<Store>,
-    tn: TopicName,
     state: Mutex<DispState>,
     notify: tokio::sync::Notify,
     stopped: std::sync::atomic::AtomicBool,
@@ -115,11 +114,9 @@ impl Dispatcher {
     /// 1. Default empty `mode` to `"Exclusive"`.
     /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending set.
     /// 3. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
-    pub fn new(ml: Arc<ManagedLedger>, meta: Arc<Store>, tn: TopicName, mode: &str) -> Arc<Self> {
+    pub fn new(ml: Arc<ManagedLedger>, mode: &str) -> Arc<Self> {
         let d = Arc::new(Self {
             ml,
-            meta,
-            tn,
             state: Mutex::new(DispState {
                 mode: if mode.is_empty() {
                     modes::EXCLUSIVE.into()
@@ -221,57 +218,18 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Persist a cumulative cursor advance for the consumer's subscription.
-    ///
-    /// Steps:
-    /// 1. Read `sub` from the consumer Arc; no-op if empty.
-    /// 2. Metadata `cas_advance` to the given position (monotonic CAS).
-    pub async fn ack_cumulative(
-        &self,
-        c: &Arc<Mutex<ConsumerState>>,
-        pos: Position,
-    ) -> anyhow::Result<()> {
-        let sub = c.lock().sub.clone();
-        if sub.is_empty() {
-            return Ok(());
-        }
-        self.meta
-            .cas_advance(&self.tn.tenant, &self.tn.namespace, &self.tn.topic, &sub, pos)
-            .await?;
-        Ok(())
-    }
-
-    /// Purpose: Clear a pending individual entry and CAS-advance the individual ack set.
+    /// Purpose: Clear a pending individual entry in memory after the client acks it.
     ///
     /// Steps:
     /// 1. Under the state lock, remove `(ledger_id, entry_id)` from `pending`.
-    /// 2. Read subscription name from the consumer Arc.
-    /// 3. Metadata `cas_advance_individual` for durable individual-ack tracking.
-    pub async fn ack_individual(
-        &self,
-        c: &Arc<Mutex<ConsumerState>>,
-        pos: Position,
-    ) -> anyhow::Result<()> {
-        let sub = {
-            let mut st = self.state.lock();
-            if let Some(set) = st.pending.get_mut(&pos.ledger_id) {
-                set.remove(&(pos.entry_id as u64));
-            }
-            c.lock().sub.clone()
-        };
-        if sub.is_empty() {
-            return Ok(());
+    /// 2. Durable Meta write is **not** done here — caller enqueues [`CursorFlusher`].
+    ///
+    /// Hot path: memory only so Shared ack QPS does not become Meta QPS.
+    pub fn ack_individual_pending(&self, pos: Position) {
+        let mut st = self.state.lock();
+        if let Some(set) = st.pending.get_mut(&pos.ledger_id) {
+            set.remove(&(pos.entry_id as u64));
         }
-        self.meta
-            .cas_advance_individual(
-                &self.tn.tenant,
-                &self.tn.namespace,
-                &self.tn.topic,
-                &sub,
-                pos,
-            )
-            .await?;
-        Ok(())
     }
 
     /// Purpose: Background loop that drains available entries until stopped.
@@ -493,22 +451,17 @@ mod tests {
     use om_ol::{MemoryOl, QuorumPolicy};
 
     fn test_dispatcher(mode: &str) -> Arc<Dispatcher> {
-        let meta = Arc::new(Store::with_memory());
+        let meta = Arc::new(om_metadata::Store::with_memory());
         let ol: Arc<dyn om_ol::OlClient> = MemoryOl::qa1();
         let ml = Arc::new(ManagedLedger::new(
             "t",
             "ns",
             "topic",
-            Arc::clone(&meta),
+            meta,
             ol,
             QuorumPolicy::default(),
         ));
-        let tn = TopicName {
-            tenant: "t".into(),
-            namespace: "ns".into(),
-            topic: "topic".into(),
-        };
-        Dispatcher::new(ml, meta, tn, mode)
+        Dispatcher::new(ml, mode)
     }
 
     fn dummy_consumer(id: u64, mode: &str) -> Arc<Mutex<ConsumerState>> {
