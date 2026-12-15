@@ -112,10 +112,10 @@ impl DispState {
 ///
 /// Durable cursor writes go through [`crate::cursor_flush::CursorFlusher`], not this type.
 pub struct Dispatcher {
-    ml: Arc<ManagedLedger>,// 管理账本
-    state: Mutex<DispState>,// 状态
-    notify: tokio::sync::Notify,// 通知
-    stopped: std::sync::atomic::AtomicBool,// 停止
+    ml: Arc<ManagedLedger>,
+    state: Mutex<DispState>,
+    notify: tokio::sync::Notify,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl Dispatcher {
@@ -314,7 +314,7 @@ impl Dispatcher {
     /// 3. Else snapshot subscription `read_head`, load ledger chain, compute next position, read entry.
     /// 4. Re-lock and pick the target consumer; decrement permit; advance `read_head` (ledger path only).
     /// 5. Exclusive/Failover sync consumer `read`; Shared tracks `pending`.
-    /// 6. `try_send` [`Delivered`]; on full channel, spawn a blocking send.
+    /// 6. `send().await` [`Delivered`] so a slow consumer applies backpressure (no spawn).
     async fn dispatch_one(&self) -> bool {
         {
             let st = self.state.lock();
@@ -452,12 +452,7 @@ impl Dispatcher {
             payload,
             redelivery,
         };
-        if tx.try_send(d.clone()).is_err() {
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                let _ = tx2.send(d).await;
-            });
-        }
+        let _ = tx.send(d).await;
         true
     }
 }

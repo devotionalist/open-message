@@ -5,6 +5,7 @@
 //! protocol, and exposes HTTP admin for drain / unload / standby promote.
 
 mod admin;
+mod async_pool;
 mod cursor_flush;
 mod dispatcher;
 pub mod keys;

@@ -5,9 +5,10 @@
 //! inflight produce, flushes cursors, then unloads owned bundles.
 
 use crate::admin::serve_admin;
+use crate::async_pool::AsyncPool;
 use crate::cursor_flush::CursorFlusher;
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
-use crate::keys::{fail, stats as stats_keys, status};
+use crate::keys::{env as broker_env, fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
 use crate::quota::{allow_scale_in, Limiter, Policy};
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 
 /// Locally held ownership lease for one namespace bundle.
 struct OwnedBundle {
@@ -98,6 +99,78 @@ struct Dedup {
     entry_id: u64,
 }
 
+/// Default fixed worker count when `OM_PRODUCE_WORKERS` is unset.
+const DEFAULT_PRODUCE_WORKERS: usize = 256;
+
+/// One Send handed to the bounded produce worker pool.
+struct ProduceJob {
+    broker: Arc<Broker>,
+    write: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    topic: String,
+    name: String,
+    seq: u64,
+    idem: bool,
+    payload: Vec<u8>,
+    pid: u64,
+    req_id: u64,
+    /// Holds a per-connection pipeline slot until the job finishes.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ProduceJob {
+    /// Purpose: Run produce and write SendReceipt / SendError on the connection write half.
+    ///
+    /// Steps:
+    /// 1. Call [`Broker::produce`] with topic / producer name / sequence / payload.
+    /// 2. On success build `SendReceipt`; on failure map to wire code and `SendError`.
+    /// 3. Lock the shared write half and send the header-only reply frame.
+    /// 4. Drop `_permit` when the future completes so the connection can accept more Sends.
+    async fn run(self) {
+        let header = match self
+            .broker
+            .produce(&self.topic, &self.name, self.seq, self.idem, &self.payload)
+            .await
+        {
+            Ok((lid, eid)) => wire_reply(
+                types::SEND_RECEIPT,
+                self.req_id,
+                None,
+                Some(json!({
+                    (fields::PRODUCER_ID): self.pid,
+                    (fields::SEQUENCE_ID): self.seq,
+                    (fields::LEDGER_ID): lid,
+                    (fields::ENTRY_ID): eid,
+                })),
+            ),
+            Err(e) => {
+                let code = send_fail_code(&e);
+                wire_reply(
+                    types::SEND_ERROR,
+                    self.req_id,
+                    Some(code),
+                    Some(json!({
+                        (fields::PRODUCER_ID): self.pid,
+                        (fields::SEQUENCE_ID): self.seq,
+                        (fields::CODE): code,
+                        (fields::MESSAGE): e.to_string(),
+                    })),
+                )
+            }
+        };
+        let mut w = self.write.lock().await;
+        let _ = write_frame(&mut *w, &header, &[]).await;
+    }
+}
+
+/// Parse a positive usize env var, or `default` when missing/invalid (at least 1).
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+        .max(1)
+}
+
 /// Broker process handle: lease renew, wire serve, produce path, drain/stop.
 pub struct Broker {
     cfg: Config,
@@ -118,9 +191,11 @@ pub struct Broker {
     idempotent_hit: AtomicU64,
     orphan_marked: AtomicU64,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
-    quota: Limiter,// 配额
-    load: LoadManager,// 负载
+    quota: Limiter,
+    load: LoadManager,
     flush: Arc<CursorFlusher>,
+    /// Fixed workers + bounded queue for Send → produce (no per-Send spawn).
+    produce_pool: AsyncPool<ProduceJob>,
 }
 
 impl Broker {
@@ -128,12 +203,16 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Create a [`CursorFlusher`] bound to the injected metadata store.
-    /// 2. Initialize status to `"Serving"`, `accepting=true`, and zero counters.
-    /// 3. Install default quota limiter and load manager (density cap 100).
-    /// 4. Return an `Arc` so accept/renew/admin tasks can share the same instance.
+    /// 2. Start the bounded produce worker pool (`OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE`).
+    /// 3. Initialize status to `"Serving"`, `accepting=true`, and zero counters.
+    /// 4. Install default quota limiter and load manager (density cap 100).
+    /// 5. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
         let flush = CursorFlusher::new(Arc::clone(&deps.meta));
         let rebalance_cooldown = cfg.rebalance_cooldown;
+        let workers = env_usize(broker_env::PRODUCE_WORKERS, DEFAULT_PRODUCE_WORKERS);
+        let queue = env_usize(broker_env::PRODUCE_QUEUE, workers.saturating_mul(4));
+        let produce_pool = AsyncPool::spawn(workers, queue, ProduceJob::run);
         Arc::new(Self {
             cfg,
             meta: deps.meta,
@@ -153,6 +232,7 @@ impl Broker {
             quota: Limiter::new(),
             load: LoadManager::new(100, rebalance_cooldown),
             flush,
+            produce_pool,
         })
     }
 
@@ -1821,12 +1901,13 @@ impl Broker {
         .await
     }
 
-    /// Spawn an async produce for one Send; reply receipt/error on the shared write half.
+    /// Submit one Send to the bounded produce pool; reply on the shared write half.
     ///
     /// Steps:
     /// 1. Resolve producer from the connection map (missing id → empty topic/name).
-    /// 2. Acquire a Send pipeline permit; spawn produce so the read loop stays unblocked.
-    /// 3. On success write SendReceipt; on failure map to wire code and write SendError.
+    /// 2. Acquire a per-connection Send pipeline permit.
+    /// 3. Enqueue a [`ProduceJob`] on [`Self::produce_pool`] (waits if the queue is full).
+    /// 4. Return immediately so the read loop stays unblocked; workers write receipt/error.
     async fn on_send(self: &Arc<Self>, sess: &mut ConnSession, fr: Frame) -> anyhow::Result<()> {
         let body = frame_body(&fr);
         let pid = body_u64(&body, fields::PRODUCER_ID);
@@ -1834,42 +1915,23 @@ impl Broker {
         let req_id = fr.header.request_id;
         let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
         let payload = fr.payload;
-        let broker = Arc::clone(self);
-        let write = Arc::clone(&sess.write);
         let permit = sess.send_limit.clone().acquire_owned().await?;
-        tokio::spawn(async move {
-            let _permit = permit;
-            // 生产
-            let header = match broker.produce(&topic, &name, seq, idem, &payload).await {
-                Ok((lid, eid)) => wire_reply(
-                    types::SEND_RECEIPT,
-                    req_id,
-                    None,
-                    Some(json!({
-                        (fields::PRODUCER_ID): pid,
-                        (fields::SEQUENCE_ID): seq,
-                        (fields::LEDGER_ID): lid,
-                        (fields::ENTRY_ID): eid,
-                    })),
-                ),
-                Err(e) => {
-                    let code = send_fail_code(&e);
-                    wire_reply(
-                        types::SEND_ERROR,
-                        req_id,
-                        Some(code),
-                        Some(json!({
-                            (fields::PRODUCER_ID): pid,
-                            (fields::SEQUENCE_ID): seq,
-                            (fields::CODE): code,
-                            (fields::MESSAGE): e.to_string(),
-                        })),
-                    )
-                }
-            };
-            let mut w = write.lock().await;
-            let _ = write_frame(&mut *w, &header, &[]).await;
-        });
+        let job = ProduceJob {
+            broker: Arc::clone(self),
+            write: Arc::clone(&sess.write),
+            topic,
+            name,
+            seq,
+            idem,
+            payload,
+            pid,
+            req_id,
+            _permit: permit,
+        };
+        self.produce_pool
+            .submit(job)
+            .await
+            .map_err(|_| anyhow::anyhow!("produce pool shut down"))?;
         Ok(())
     }
 
