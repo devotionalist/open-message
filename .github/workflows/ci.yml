@@ -6,7 +6,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pin LTS: ubuntu-latest can land on resolute (26.04) where the preinstalled
+    # Microsoft packages.microsoft.com apt source returns 403 and breaks apt-get.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: open-message
@@ -19,14 +21,18 @@ jobs:
           repository: devotionalist/open-ledger-client-rust
           path: open-ledger-client-rust
       - uses: dtolnay/rust-toolchain@stable
-      # open-ledger-client build.rs needs `protoc` (prost); missing on bare ubuntu-latest.
+      # open-ledger-client build.rs needs `protoc` (prost); missing on bare runners.
       - name: Install protoc
         working-directory: ${{ github.workspace }}
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/azure-cli.list || true
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
       - name: Test
         run: cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-console -p om-tests -- --test-threads=4
       - name: Build bins
-        run: cargo build -p broker -p proxy -p faultdrill -p omexample -p omstress -p om-console
+        run: cargo build -p broker -p proxy -p faultdrill -p omexample -p omstress -p omscenario -p om-console
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
