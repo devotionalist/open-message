@@ -99,8 +99,10 @@ struct Dedup {
     entry_id: u64,
 }
 
-/// Default fixed worker count when `OM_PRODUCE_WORKERS` is unset.
-const DEFAULT_PRODUCE_WORKERS: usize = 256;
+/// Default per-connection Send pipeline when `OM_SEND_PIPELINE` is unset (matches [`ConnSession`]).
+const DEFAULT_SEND_PIPELINE: usize = 64;
+/// Assumed max concurrent producer connections for pool sizing when unset.
+const DEFAULT_PRODUCE_CONN_BUDGET: usize = 16;
 
 /// One Send handed to the bounded produce worker pool.
 struct ProduceJob {
@@ -171,6 +173,25 @@ fn env_usize(key: &str, default: usize) -> usize {
         .max(1)
 }
 
+/// Purpose: Size the produce pool so workers ≥ expected in-flight (`pipeline × connections`).
+///
+/// Steps:
+/// 1. Read `OM_SEND_PIPELINE` (default 64) and `OM_PRODUCE_CONN_BUDGET` (default 16).
+/// 2. Default workers = `pipeline * conn_budget` (1024) unless `OM_PRODUCE_WORKERS` overrides.
+/// 3. Default queue = `workers * 2` unless `OM_PRODUCE_QUEUE` overrides.
+///
+/// Stress `conc=8 × pipe=64` needs ≥512 workers; the default 1024 covers that with headroom.
+fn produce_pool_sizing() -> (usize, usize) {
+    let pipeline = env_usize(wire_env::SEND_PIPELINE, DEFAULT_SEND_PIPELINE);
+    let conn_budget = env_usize(broker_env::PRODUCE_CONN_BUDGET, DEFAULT_PRODUCE_CONN_BUDGET);
+    let workers = env_usize(
+        broker_env::PRODUCE_WORKERS,
+        pipeline.saturating_mul(conn_budget),
+    );
+    let queue = env_usize(broker_env::PRODUCE_QUEUE, workers.saturating_mul(2));
+    (workers, queue)
+}
+
 /// Broker process handle: lease renew, wire serve, produce path, drain/stop.
 pub struct Broker {
     cfg: Config,
@@ -194,7 +215,7 @@ pub struct Broker {
     quota: Limiter,
     load: LoadManager,
     flush: Arc<CursorFlusher>,
-    /// Fixed workers + bounded queue for Send → produce (no per-Send spawn).
+    /// Fixed worker tasks + bounded multi-consumer queue for Send → produce.
     produce_pool: AsyncPool<ProduceJob>,
 }
 
@@ -203,15 +224,15 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Create a [`CursorFlusher`] bound to the injected metadata store.
-    /// 2. Start the bounded produce worker pool (`OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE`).
+    /// 2. Start the bounded produce worker pool sized to ≥ `pipeline × conn_budget`
+    ///    (`OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` / `OM_SEND_PIPELINE`).
     /// 3. Initialize status to `"Serving"`, `accepting=true`, and zero counters.
     /// 4. Install default quota limiter and load manager (density cap 100).
     /// 5. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
         let flush = CursorFlusher::new(Arc::clone(&deps.meta));
         let rebalance_cooldown = cfg.rebalance_cooldown;
-        let workers = env_usize(broker_env::PRODUCE_WORKERS, DEFAULT_PRODUCE_WORKERS);
-        let queue = env_usize(broker_env::PRODUCE_QUEUE, workers.saturating_mul(4));
+        let (workers, queue) = produce_pool_sizing();
         let produce_pool = AsyncPool::spawn(workers, queue, ProduceJob::run);
         Arc::new(Self {
             cfg,
@@ -2232,10 +2253,7 @@ struct ConnSession {
 impl ConnSession {
     /// Build a fresh session: empty id maps and `OM_SEND_PIPELINE` (default 64) semaphore.
     fn new(w: tokio::net::tcp::OwnedWriteHalf) -> Self {
-        let pipeline = std::env::var(wire_env::SEND_PIPELINE)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(64);
+        let pipeline = env_usize(wire_env::SEND_PIPELINE, DEFAULT_SEND_PIPELINE);
         Self {
             write: Arc::new(tokio::sync::Mutex::new(w)),
             producers: HashMap::new(),

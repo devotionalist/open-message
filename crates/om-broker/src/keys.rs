@@ -63,10 +63,12 @@ pub mod env {
     pub const CURSOR_FLUSH_MAX: &str = "OM_CURSOR_FLUSH_MAX";
     /// Max concurrent `cas_flush_acks` across subscriptions (default 16).
     pub const CURSOR_FLUSH_CONCURRENCY: &str = "OM_CURSOR_FLUSH_CONCURRENCY";
-    /// Fixed Tokio workers for produce jobs (default 256).
+    /// Fixed Tokio workers for produce jobs (default `OM_SEND_PIPELINE * OM_PRODUCE_CONN_BUDGET`).
     pub const PRODUCE_WORKERS: &str = "OM_PRODUCE_WORKERS";
-    /// Bounded produce job queue capacity (default `workers * 4`).
+    /// Bounded produce job queue capacity (default `workers * 2`).
     pub const PRODUCE_QUEUE: &str = "OM_PRODUCE_QUEUE";
+    /// Assumed max concurrent producer connections when sizing the produce pool (default 16).
+    pub const PRODUCE_CONN_BUDGET: &str = "OM_PRODUCE_CONN_BUDGET";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";
