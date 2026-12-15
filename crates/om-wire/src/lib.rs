@@ -50,6 +50,7 @@ pub mod err {
     pub const QUOTA_EXCEEDED: &str = "QuotaExceeded";
     pub const AUTH_FAILED: &str = "AuthFailed";
     pub const CONSUMER_BUSY: &str = "ConsumerBusy";
+    pub const PRODUCER_BUSY: &str = "ProducerBusy";
     pub const INVALID_FRAME: &str = "InvalidFrame";
     pub const UNSUPPORTED_VERSION: &str = "UnsupportedVersion";
 }

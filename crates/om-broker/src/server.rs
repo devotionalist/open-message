@@ -1483,19 +1483,20 @@ impl Broker {
     ///    - **Connect**: optional Bearer auth vs `auth_token`; reply Connected or AuthFailed.
     ///    - **Ping**: reply Pong.
     ///    - **Lookup**: [`Self::lookup`] → LookupResponse (`brokerUrl` or Unavailable).
-    ///    - **Producer**: parse topic, [`Self::get_or_load_topic`], assign `producerId`, remember idempotency flag; reply ProducerSuccess / NotOwner / Unavailable.
+    ///    - **Producer**: client-generated `producerId` (unique within this connection; `0` → server assigns); duplicate → ProducerBusy; reply ProducerSuccess / NotOwner / Unavailable.
     ///    - **Send**: look up producer state, acquire send permit, spawn [`Self::produce`]; write SendReceipt or SendError (NotOwner / Unavailable / QuotaExceeded).
-    ///    - **Subscribe**: load topic, build [`ConsumerState`] (mode/priority/keyRanges), attach to dispatcher; spawn Message writer task; reply SubscribeSuccess or ConsumerBusy / NotOwner.
-    ///    - **Flow**: add permits on the topic dispatcher for `consumerId`.
-    ///    - **Ack**: enqueue cumulative cursor via flusher + dispatcher ack; individual acks clear pending; reply AckResponse.
+    ///    - **Subscribe**: client-generated `consumerId` (connection-scoped; `0` → server assigns); duplicate → ConsumerBusy; attach Arc to dispatcher; reply SubscribeSuccess / NotOwner.
+    ///    - **Flow**: resolve connection map → dispatcher.flow(Arc).
+    ///    - **Ack**: enqueue cumulative cursor via flusher + dispatcher ack on Arc; reply AckResponse.
     ///    - **other**: UnsupportedVersion error echo.
-    /// 3. Connection ends when `read_frame` fails (peer close / IO error).
+    /// 3. On connection end, detach all consumer Arcs from topic dispatchers (peer close / IO error).
     async fn serve_conn(self: Arc<Self>, stream: TcpStream) -> anyhow::Result<()> {
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
         let write = Arc::new(tokio::sync::Mutex::new(w));
+        // Pulsar ServerCnx style: ids unique within this TCP connection only.
         let mut producers: HashMap<u64, (String, String, bool)> = HashMap::new();
-        let mut consumers: HashMap<u64, (String, String, mpsc::Sender<Delivered>)> = HashMap::new();
+        let mut consumers: HashMap<u64, (String, String, Arc<Mutex<ConsumerState>>)> = HashMap::new();
         let mut next_prod = 1u64;
         let mut next_cons = 1u64;
         // Bound in-flight Sends so one connection cannot unbounded-queue OL work.
@@ -1506,6 +1507,7 @@ impl Broker {
                 .unwrap_or(64),
         ));
 
+        let result = async {
         loop {
             let fr = read_frame(&mut r).await?;
             match fr.header.type_.as_str() {
@@ -1600,12 +1602,21 @@ impl Broker {
                         },
                         Err(_) => Some(err::INVALID_FRAME),
                     };
+                    let mut broker_err = broker_err;
                     if broker_err.is_none() {
                         if pid == 0 {
                             pid = next_prod;
                             next_prod += 1;
                         }
-                        producers.insert(pid, (topic.into(), name.into(), idem));
+                        // putIfAbsent: same connection must not reuse producerId.
+                        if producers.contains_key(&pid) {
+                            broker_err = Some(err::PRODUCER_BUSY);
+                        } else {
+                            producers.insert(pid, (topic.into(), name.into(), idem));
+                            if pid >= next_prod {
+                                next_prod = pid + 1;
+                            }
+                        }
                     }
                     let mut w = write.lock().await;
                     write_frame(
@@ -1720,71 +1731,83 @@ impl Broker {
                                 cid = next_cons;
                                 next_cons += 1;
                             }
-                            let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
-                            let priority = body
-                                .get(fields::PRIORITY)
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0) as i32;
-                            let key_ranges = body
-                                .get(fields::KEY_RANGES)
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|r| {
-                                            let from =
-                                                r.get(fields::FROM).and_then(|v| v.as_u64())? as u32;
-                                            let to =
-                                                r.get(fields::TO).and_then(|v| v.as_u64())? as u32;
-                                            Some((from, to))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let cs = Arc::new(Mutex::new(ConsumerState {
-                                id: cid,
-                                sub: sub.into(),
-                                permits: 0,
-                                tx: tx.clone(),
-                                read: Position {
-                                    ledger_id: 0,
-                                    entry_id: -1,
-                                },
-                                mode: mode.into(),
-                                started: false,
-                                priority,
-                                key_ranges,
-                            }));
-                            let broker_err = if rt.disp.subscribe(Arc::clone(&cs)).is_err() {
+                            let broker_err = if consumers.contains_key(&cid) {
                                 Some(err::CONSUMER_BUSY)
                             } else {
-                                None
-                            };
-                            if broker_err.is_none() {
-                                consumers.insert(cid, (topic.into(), sub.into(), tx));
-                                let w2 = Arc::clone(&write);
-                                tokio::spawn(async move {
-                                    while let Some(d) = rx.recv().await {
-                                        let mut w = w2.lock().await;
-                                        let _ = write_frame(
-                                            &mut *w,
-                                            &Header {
-                                                type_: types::MESSAGE.into(),
-                                                request_id: 0,
-                                                correlation: None,
-                                                broker_err: None,
-                                                body: Some(json!({
-                                                    (fields::CONSUMER_ID): cid,
-                                                    (fields::LEDGER_ID): d.ledger_id,
-                                                    (fields::ENTRY_ID): d.entry_id,
-                                                    (fields::REDELIVERY): 0,
-                                                })),
-                                            },
-                                            &d.payload,
-                                        )
-                                        .await;
+                                let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
+                                let priority = body
+                                    .get(fields::PRIORITY)
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0) as i32;
+                                let key_ranges = body
+                                    .get(fields::KEY_RANGES)
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|r| {
+                                                let from = r
+                                                    .get(fields::FROM)
+                                                    .and_then(|v| v.as_u64())?
+                                                    as u32;
+                                                let to = r
+                                                    .get(fields::TO)
+                                                    .and_then(|v| v.as_u64())?
+                                                    as u32;
+                                                Some((from, to))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let cs = Arc::new(Mutex::new(ConsumerState {
+                                    id: cid,
+                                    sub: sub.into(),
+                                    permits: 0,
+                                    tx,
+                                    read: Position {
+                                        ledger_id: 0,
+                                        entry_id: -1,
+                                    },
+                                    mode: mode.into(),
+                                    started: false,
+                                    priority,
+                                    key_ranges,
+                                }));
+                                if rt.disp.subscribe(Arc::clone(&cs)).is_err() {
+                                    Some(err::CONSUMER_BUSY)
+                                } else {
+                                    consumers.insert(
+                                        cid,
+                                        (topic.into(), sub.to_string(), Arc::clone(&cs)),
+                                    );
+                                    if cid >= next_cons {
+                                        next_cons = cid + 1;
                                     }
-                                });
-                            }
+                                    let w2 = Arc::clone(&write);
+                                    tokio::spawn(async move {
+                                        while let Some(d) = rx.recv().await {
+                                            let mut w = w2.lock().await;
+                                            let _ = write_frame(
+                                                &mut *w,
+                                                &Header {
+                                                    type_: types::MESSAGE.into(),
+                                                    request_id: 0,
+                                                    correlation: None,
+                                                    broker_err: None,
+                                                    body: Some(json!({
+                                                        (fields::CONSUMER_ID): cid,
+                                                        (fields::LEDGER_ID): d.ledger_id,
+                                                        (fields::ENTRY_ID): d.entry_id,
+                                                        (fields::REDELIVERY): 0,
+                                                    })),
+                                                },
+                                                &d.payload,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                    None
+                                }
+                            };
                             let mut w = write.lock().await;
                             write_frame(
                                 &mut *w,
@@ -1831,10 +1854,10 @@ impl Broker {
                         .get(fields::PERMITS)
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0) as i32;
-                    if let Some((topic, _, _)) = consumers.get(&cid) {
+                    if let Some((topic, _, cs)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                rt.disp.flow(cid, permits);
+                                rt.disp.flow(cs, permits);
                             }
                         }
                     }
@@ -1845,7 +1868,7 @@ impl Broker {
                         .get(fields::CONSUMER_ID)
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    if let Some((topic, sub, _)) = consumers.get(&cid) {
+                    if let Some((topic, sub, cs)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
                                 if let Some(cum) = body.get(fields::CUMULATIVE) {
@@ -1866,7 +1889,7 @@ impl Broker {
                                         sub,
                                         pos.clone(),
                                     );
-                                    let _ = rt.disp.ack_cumulative(cid, pos).await;
+                                    let _ = rt.disp.ack_cumulative(cs, pos).await;
                                 }
                                 if let Some(inds) =
                                     body.get(fields::INDIVIDUAL).and_then(|v| v.as_array())
@@ -1882,7 +1905,7 @@ impl Broker {
                                                 .and_then(|v| v.as_i64())
                                                 .unwrap_or(0),
                                         };
-                                        let _ = rt.disp.ack_individual(cid, pos).await;
+                                        let _ = rt.disp.ack_individual(cs, pos).await;
                                     }
                                 }
                             }
@@ -1919,6 +1942,18 @@ impl Broker {
                 }
             }
         }
+        }.await;
+
+        // Detach consumers from topic dispatchers (wire ids are connection-local).
+        for (_, (topic, _, cs)) in consumers.drain() {
+            if let Ok(tn) = TopicName::parse(&topic) {
+                let key = tn.as_str();
+                if let Some(rt) = self.topics.lock().get(&key).cloned() {
+                    rt.disp.unsubscribe(&cs);
+                }
+            }
+        }
+        result
     }
 }
 

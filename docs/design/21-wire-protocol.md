@@ -94,7 +94,7 @@ Connected {
 ```text
 Producer {
   topic, producer_name
-  producer_id:     uint64      // 连接内分配，Success 回显或 Client 自带
+  producer_id:     uint64      // **Client 生成，连接内唯一**（对齐 Pulsar）；`0` 时 Broker 代分配；同连接重复 → ProducerBusy；Success 回显
   enable_idempotency: bool     // true 则要求 producer_name 非空
   initial_sequence_id?: uint64
 }
@@ -117,7 +117,8 @@ Subscribe {
   topic, subscription
   mode: Exclusive | Failover | Shared | Key_Shared
   initial_position: Earliest | Latest
-  consumer_id, consumer_name?
+  consumer_id              // **Client 生成，连接内唯一**（对齐 Pulsar）；`0` 时 Broker 代分配；同连接重复 → ConsumerBusy
+  consumer_name?
   key_shared_policy?: { sticky | auto_split, hash_ranges? }
 }
 Flow { consumer_id, permits }          // 增量许可；见 08
@@ -143,7 +144,7 @@ Position { ledger_id, entry_id, batch_index? }
 | AuthFailed | 否 | |
 | TopicNotFound | 否 | |
 | InvalidFrame / UnsupportedVersion | 否 | 升级或断开 |
-| ProducerBusy / ConsumerBusy | 视模式 | Exclusive 冲突等 |
+| ProducerBusy / ConsumerBusy | 是（同连接重复 id）；Exclusive 另有订阅冲突 | 换 id 或模式；Dispatcher 按连接内 Consumer 对象区分，**不**要求 consumerId 集群唯一 |
 | ProducerFenced | 否/重连 | 同名幂等 Producer 被顶替（若启用） |
 | ChecksumError | 否 | payload 校验失败 |
 

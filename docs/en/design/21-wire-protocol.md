@@ -94,7 +94,7 @@ Connected {
 ```text
 Producer {
   topic, producer_name
-  producer_id:     uint64      // allocated within connection; Success echoes or Client brings
+  producer_id:     uint64      // **Client-generated, unique within the connection** (Pulsar-aligned); `0` → Broker assigns; duplicate on same conn → ProducerBusy; Success echoes
   enable_idempotency: bool     // true requires non-empty producer_name
   initial_sequence_id?: uint64
 }
@@ -117,7 +117,8 @@ Subscribe {
   topic, subscription
   mode: Exclusive | Failover | Shared | Key_Shared
   initial_position: Earliest | Latest
-  consumer_id, consumer_name?
+  consumer_id              // **Client-generated, unique within the connection** (Pulsar-aligned); `0` → Broker assigns; duplicate → ConsumerBusy
+  consumer_name?
   key_shared_policy?: { sticky | auto_split, hash_ranges? }
 }
 Flow { consumer_id, permits }          // incremental permits; see 08
@@ -143,7 +144,7 @@ Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 | AuthFailed | No | |
 | TopicNotFound | No | |
 | InvalidFrame / UnsupportedVersion | No | Upgrade or disconnect |
-| ProducerBusy / ConsumerBusy | Mode-dependent | Exclusive conflict etc. |
+| ProducerBusy / ConsumerBusy | Yes (duplicate id on same connection); Exclusive also has subscription conflict | Pick another id or mode; Dispatcher keys by per-connection Consumer object — **not** cluster-unique consumerId |
 | ProducerFenced | No / reconnect | Same-name idempotent Producer replaced (if enabled) |
 | ChecksumError | No | payload checksum failed |
 

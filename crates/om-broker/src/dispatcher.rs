@@ -3,8 +3,8 @@
 //! One dispatcher per loaded topic reads the managed-ledger chain, applies flow
 //! permits, and pushes [`Delivered`] entries to the chosen consumer channel.
 //!
-//! Consumers are indexed by id for O(1) Flow/Ack lookup, and kept in subscribe
-//! order for Failover active selection and Shared round-robin.
+//! Wire `consumerId` is connection-scoped (Pulsar-style). The dispatcher indexes
+//! consumers by [`Arc`] identity so two connections may reuse the same wire id.
 
 use crate::keys::fail;
 use crate::managed::ManagedLedger;
@@ -26,6 +26,7 @@ pub struct Delivered {
 
 /// Per-consumer flow/cursor state held under a mutex inside the dispatcher.
 pub struct ConsumerState {
+    /// Wire id (unique within the owning TCP connection only).
     pub id: u64,
     pub sub: String,
     /// Remaining flow permits; dispatch stops when all consumers are at zero.
@@ -42,16 +43,14 @@ pub struct ConsumerState {
     pub key_ranges: Vec<(u32, u32)>,
 }
 
-/// Dispatcher runtime: id map for lookups + ordered ids for selection.
+/// Dispatcher runtime: ordered consumer Arcs for selection (not keyed by wire id).
 struct DispState {
     mode: String,
-    /// O(1) lookup by consumer id (Flow / Ack / sub name).
-    by_id: HashMap<u64, Arc<Mutex<ConsumerState>>>,
     /// Subscribe order; `active` / `rr` index into this list.
-    order: Vec<u64>,
-    /// Index of the active Failover/Exclusive consumer in `order`; `-1` when none.
+    cons: Vec<Arc<Mutex<ConsumerState>>>,
+    /// Index of the active Failover/Exclusive consumer; `-1` when none.
     active: i32,
-    /// Round-robin cursor for Shared mode (index into `order`).
+    /// Round-robin cursor for Shared mode.
     rr: usize,
     /// Unacked individual entries for Shared / Key_Shared.
     pending: HashMap<u64, HashSet<u64>>,
@@ -59,25 +58,17 @@ struct DispState {
 
 impl DispState {
     fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.cons.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.order.len()
+        self.cons.len()
     }
 
-    /// O(1) consumer lookup by id.
-    fn get(&self, id: u64) -> Option<Arc<Mutex<ConsumerState>>> {
-        self.by_id.get(&id).cloned()
-    }
-
-    /// Consumer at `order[idx]`, if both the index and id map entry exist.
     fn get_at(&self, idx: usize) -> Option<Arc<Mutex<ConsumerState>>> {
-        let id = *self.order.get(idx)?;
-        self.get(id)
+        self.cons.get(idx).cloned()
     }
 
-    /// Active Exclusive/Failover consumer when `active` is a valid `order` index.
     fn active_consumer(&self) -> Option<Arc<Mutex<ConsumerState>>> {
         if self.active < 0 {
             return None;
@@ -85,43 +76,25 @@ impl DispState {
         self.get_at(self.active as usize)
     }
 
-    /// Insert or replace by id; new ids append to `order` (replacements keep index).
-    ///
-    /// Steps:
-    /// 1. Read `id` from the consumer.
-    /// 2. Insert into `by_id`; if the id was absent, append it to `order`.
     fn insert(&mut self, c: Arc<Mutex<ConsumerState>>) {
-        let id = c.lock().id;
-        if self.by_id.insert(id, c).is_none() {
-            self.order.push(id);
-        }
+        self.cons.push(c);
     }
 
-    /// Replace the consumer set with a single consumer (unknown-mode fallback).
-    ///
-    /// Steps: clear `by_id`/`order`, then [`Self::insert`] the consumer.
     fn set_only(&mut self, c: Arc<Mutex<ConsumerState>>) {
-        self.by_id.clear();
-        self.order.clear();
-        self.insert(c);
+        self.cons.clear();
+        self.cons.push(c);
     }
 
-    /// Remove a consumer from both structures and keep `rr` in range.
-    ///
-    /// Steps:
-    /// 1. Drop from `by_id` and retain-filter `order`.
-    /// 2. If consumers remain, wrap `rr` with `% len` so Shared RR stays valid.
-    fn remove(&mut self, id: u64) {
-        self.by_id.remove(&id);
-        self.order.retain(|x| *x != id);
-        if !self.order.is_empty() {
-            self.rr %= self.order.len();
+    /// Remove by Arc pointer equality (connection-scoped detach).
+    fn remove_arc(&mut self, c: &Arc<Mutex<ConsumerState>>) {
+        self.cons.retain(|x| !Arc::ptr_eq(x, c));
+        if !self.cons.is_empty() {
+            self.rr %= self.cons.len();
         }
     }
 
-    /// Iterate consumers in subscribe/`order` sequence.
     fn values(&self) -> impl Iterator<Item = &Arc<Mutex<ConsumerState>>> {
-        self.order.iter().filter_map(|id| self.by_id.get(id))
+        self.cons.iter()
     }
 }
 
@@ -140,7 +113,7 @@ impl Dispatcher {
     ///
     /// Steps:
     /// 1. Default empty `mode` to `"Exclusive"`.
-    /// 2. Initialize empty consumer map/order, `active=0`, Shared round-robin at 0, empty pending set.
+    /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending set.
     /// 3. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
     pub fn new(ml: Arc<ManagedLedger>, meta: Arc<Store>, tn: TopicName, mode: &str) -> Arc<Self> {
         let d = Arc::new(Self {
@@ -153,8 +126,7 @@ impl Dispatcher {
                 } else {
                     mode.into()
                 },
-                by_id: HashMap::new(),
-                order: vec![],
+                cons: vec![],
                 active: 0,
                 rr: 0,
                 pending: HashMap::new(),
@@ -179,8 +151,6 @@ impl Dispatcher {
     }
 
     /// Wake the loop after produce / flow so pending work is not delayed by the tick.
-    ///
-    /// Steps: notify all waiters on the shared `Notify` (no state change).
     pub fn poke(&self) {
         self.notify.notify_one();
     }
@@ -190,10 +160,12 @@ impl Dispatcher {
     /// Steps:
     /// 1. If this is the first consumer and it carries a mode string, adopt that mode.
     /// 2. Exclusive: reject with `"busy"` when a consumer already exists; else set as sole active.
-    /// 3. Failover: insert and recompute active via [`pick_active`] (lowest priority wins).
-    /// 4. Shared / Key_Shared: insert without changing active selection.
+    /// 3. Failover: append and recompute active via [`pick_active`] (lowest priority wins).
+    /// 4. Shared / Key_Shared: append without changing active selection.
     /// 5. Unknown mode: replace the consumer set with this single consumer.
     /// 6. Unlock, then wake the dispatch loop.
+    ///
+    /// Note: identity is the `Arc`, not wire `consumerId` (Pulsar ServerCnx style).
     pub fn subscribe(&self, c: Arc<Mutex<ConsumerState>>) -> Result<(), &'static str> {
         let mut st = self.state.lock();
         let mode_in = c.lock().mode.clone();
@@ -223,15 +195,15 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Purpose: Detach a consumer by id and refresh Failover active selection.
+    /// Purpose: Detach a consumer by Arc identity and refresh Failover active selection.
     ///
     /// Steps:
-    /// 1. Remove id from `by_id` and `order`.
+    /// 1. Remove matching Arc from `cons` (`ptr_eq`).
     /// 2. If mode is Failover, recompute `active` with [`pick_active`].
     /// 3. Unlock, then wake the dispatch loop.
-    pub fn unsubscribe(&self, id: u64) {
+    pub fn unsubscribe(&self, c: &Arc<Mutex<ConsumerState>>) {
         let mut st = self.state.lock();
-        st.remove(id);
+        st.remove_arc(c);
         if st.mode == modes::FAILOVER {
             pick_active(&mut st);
         }
@@ -239,31 +211,27 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Add flow permits for `consumer_id` and wake dispatch.
+    /// Purpose: Add flow permits on a concrete consumer Arc and wake dispatch.
     ///
     /// Steps:
-    /// 1. O(1) lookup in `by_id` under the state lock.
-    /// 2. Increment its `permits` by `n`.
-    /// 3. Unlock, then notify the loop so delivery resumes without waiting for the 500ms tick.
-    ///
-    /// Edge: unknown `consumer_id` is a no-op.
-    pub fn flow(&self, consumer_id: u64, n: i32) {
-        let st = self.state.lock();
-        let Some(c) = st.get(consumer_id) else {
-            return;
-        };
+    /// 1. Increment `permits` on the given consumer (connection already resolved wire id → Arc).
+    /// 2. Notify the loop so delivery resumes without waiting for the 500ms tick.
+    pub fn flow(&self, c: &Arc<Mutex<ConsumerState>>, n: i32) {
         c.lock().permits += n;
-        drop(st);
         self.notify.notify_one();
     }
 
     /// Purpose: Persist a cumulative cursor advance for the consumer's subscription.
     ///
     /// Steps:
-    /// 1. Resolve the subscription name via [`Self::sub_of`]; no-op if the consumer is gone.
+    /// 1. Read `sub` from the consumer Arc; no-op if empty.
     /// 2. Metadata `cas_advance` to the given position (monotonic CAS).
-    pub async fn ack_cumulative(&self, consumer_id: u64, pos: Position) -> anyhow::Result<()> {
-        let sub = self.sub_of(consumer_id);
+    pub async fn ack_cumulative(
+        &self,
+        c: &Arc<Mutex<ConsumerState>>,
+        pos: Position,
+    ) -> anyhow::Result<()> {
+        let sub = c.lock().sub.clone();
         if sub.is_empty() {
             return Ok(());
         }
@@ -276,18 +244,20 @@ impl Dispatcher {
     /// Purpose: Clear a pending individual entry and CAS-advance the individual ack set.
     ///
     /// Steps:
-    /// 1. Under the state lock, remove `(ledger_id, entry_id)` from `pending` and resolve the subscription name.
-    /// 2. No-op if the consumer/subscription is unknown.
+    /// 1. Under the state lock, remove `(ledger_id, entry_id)` from `pending`.
+    /// 2. Read subscription name from the consumer Arc.
     /// 3. Metadata `cas_advance_individual` for durable individual-ack tracking.
-    pub async fn ack_individual(&self, consumer_id: u64, pos: Position) -> anyhow::Result<()> {
+    pub async fn ack_individual(
+        &self,
+        c: &Arc<Mutex<ConsumerState>>,
+        pos: Position,
+    ) -> anyhow::Result<()> {
         let sub = {
             let mut st = self.state.lock();
             if let Some(set) = st.pending.get_mut(&pos.ledger_id) {
                 set.remove(&(pos.entry_id as u64));
             }
-            st.get(consumer_id)
-                .map(|c| c.lock().sub.clone())
-                .unwrap_or_default()
+            c.lock().sub.clone()
         };
         if sub.is_empty() {
             return Ok(());
@@ -304,22 +274,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Look up the subscription name for a consumer id (empty if not attached).
-    ///
-    /// Steps: lock → O(1) `by_id` get → clone `sub`, or return `""`.
-    fn sub_of(&self, consumer_id: u64) -> String {
-        let st = self.state.lock();
-        st.get(consumer_id)
-            .map(|c| c.lock().sub.clone())
-            .unwrap_or_default()
-    }
-
     /// Purpose: Background loop that drains available entries until stopped.
-    ///
-    /// Steps:
-    /// 1. Wait on a 500ms tick or a poke/flow/subscribe notify.
-    /// 2. Exit when `stopped` is set.
-    /// 3. Repeatedly call [`Self::dispatch_one`] until it returns false (idle).
     async fn loop_run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
@@ -339,13 +294,11 @@ impl Dispatcher {
     /// Steps:
     /// 1. Under lock, ensure consumers exist and at least one has permits (Exclusive/Failover: active consumer).
     /// 2. Snapshot the cursor head (`read` / `started`) from the active or first consumer.
-    /// 3. Load ledger id chain; compute next `(ledger_id, entry_id)` (first entry if not started, else next after `read`).
+    /// 3. Load ledger id chain; compute next `(ledger_id, entry_id)`.
     /// 4. Read the entry; on miss past end-of-ledger, advance to the next ledger id and retry once.
-    /// 5. Re-lock and pick the target consumer (Exclusive/Failover active, Key_Shared hash ranges, Shared round-robin).
-    /// 6. Decrement a permit, mark started, update read cursor; Exclusive/Failover sync all consumers; Shared tracks pending.
+    /// 5. Re-lock and pick the target consumer (Exclusive/Failover active, Key_Shared, Shared RR).
+    /// 6. Decrement a permit, mark started, update read cursor; Exclusive/Failover sync all; Shared tracks pending.
     /// 7. `try_send` the [`Delivered`]; on full channel, spawn a blocking send.
-    ///
-    /// Returns false when idle (no consumers, no permits, empty ledger chain, or read/selection failure).
     async fn dispatch_one(&self) -> bool {
         let (read, started) = {
             let st = self.state.lock();
@@ -470,11 +423,6 @@ impl Dispatcher {
     }
 }
 
-/// Purpose: Select the Failover consumer with the lowest priority value.
-///
-/// Steps:
-/// 1. If no consumers, set `active = -1`.
-/// 2. Otherwise scan `order` priorities and set `active` to the index of the lowest priority.
 fn pick_active(st: &mut DispState) {
     if st.is_empty() {
         st.active = -1;
@@ -492,12 +440,6 @@ fn pick_active(st: &mut DispState) {
     st.active = best as i32;
 }
 
-/// Purpose: Shared-mode round-robin among consumers that still have permits.
-///
-/// Steps:
-/// 1. Walk `order` from `rr`, wrapping with modulo.
-/// 2. Return the first consumer with `permits > 0`, advancing `rr` past it.
-/// 3. Return None if none qualify.
 fn pick_shared(st: &mut DispState) -> Option<Arc<Mutex<ConsumerState>>> {
     let n = st.len();
     if n == 0 {
@@ -516,12 +458,6 @@ fn pick_shared(st: &mut DispState) -> Option<Arc<Mutex<ConsumerState>>> {
     None
 }
 
-/// Purpose: Prefer a Key_Shared consumer whose ranges cover hash `h`; fall back to hash modulo.
-///
-/// Steps:
-/// 1. If any consumer has empty `key_ranges`, treat it as catch-all and return it.
-/// 2. Else return the first consumer whose inclusive ranges cover `h` and that has permits.
-/// 3. Fallback: pick `order[h % len]` when it has permits; otherwise None.
 fn pick_key_shared(st: &DispState, h: u32) -> Option<Arc<Mutex<ConsumerState>>> {
     for c in st.values() {
         let g = c.lock();
@@ -542,11 +478,6 @@ fn pick_key_shared(st: &DispState, h: u32) -> Option<Arc<Mutex<ConsumerState>>> 
     Some(c)
 }
 
-/// Purpose: FNV-1a 32-bit hash used for Key_Shared sticky routing over payload bytes.
-///
-/// Steps:
-/// 1. Start from offset basis `0x811c9dc5`.
-/// 2. For each byte, XOR then multiply by the FNV prime.
 fn fnv1a32(data: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in data {
@@ -599,16 +530,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_lookup_is_by_id() {
+    async fn flow_targets_arc_not_wire_id() {
         let d = test_dispatcher(modes::SHARED);
-        for i in 0..200u64 {
-            d.subscribe(dummy_consumer(i, modes::SHARED)).unwrap();
-        }
-        d.flow(199, 5);
-        let st = d.state.lock();
-        assert_eq!(st.get(199).unwrap().lock().permits, 5);
-        assert_eq!(st.get(0).unwrap().lock().permits, 0);
-        assert_eq!(st.len(), 200);
+        let a = dummy_consumer(1, modes::SHARED);
+        let b = dummy_consumer(1, modes::SHARED); // same wire id, different Arc
+        d.subscribe(Arc::clone(&a)).unwrap();
+        d.subscribe(Arc::clone(&b)).unwrap();
+        d.flow(&a, 5);
+        d.flow(&b, 3);
+        assert_eq!(a.lock().permits, 5);
+        assert_eq!(b.lock().permits, 3);
+        assert_eq!(d.state.lock().len(), 2);
     }
 
     #[tokio::test]
@@ -618,10 +550,23 @@ mod tests {
         c1.lock().priority = 10;
         let c2 = dummy_consumer(2, modes::FAILOVER);
         c2.lock().priority = 1;
-        d.subscribe(c1).unwrap();
-        d.subscribe(c2).unwrap();
+        d.subscribe(Arc::clone(&c1)).unwrap();
+        d.subscribe(Arc::clone(&c2)).unwrap();
         let st = d.state.lock();
-        assert_eq!(st.active, 1); // order index of id=2
-        assert_eq!(st.order[st.active as usize], 2);
+        assert_eq!(st.active, 1);
+        assert!(Arc::ptr_eq(&st.cons[1], &c2));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_by_arc() {
+        let d = test_dispatcher(modes::SHARED);
+        let a = dummy_consumer(1, modes::SHARED);
+        let b = dummy_consumer(1, modes::SHARED);
+        d.subscribe(Arc::clone(&a)).unwrap();
+        d.subscribe(Arc::clone(&b)).unwrap();
+        d.unsubscribe(&a);
+        let st = d.state.lock();
+        assert_eq!(st.len(), 1);
+        assert!(Arc::ptr_eq(&st.cons[0], &b));
     }
 }
