@@ -1,16 +1,32 @@
 //! Integration: idempotent produce, drain rejects new work, and ownership handoff.
 //!
-//! Covers ownership lease exclusivity, drain/unload, and a second broker acquiring
-//! the bundle after the owner unloads.
+//! Requires remote OL (`BOOKIE_ADDRS` + Oxia). Skips when unset so CI without
+//! bookies still passes. Covers ownership lease exclusivity, drain/unload, and
+//! a second broker acquiring the bundle after the owner unloads.
 
 use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::{bundle_id_for_topic, Store};
-use om_ol::MemoryOl;
+use om_ol::RemoteOl;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>) -> Arc<Broker> {
-    let ol = MemoryOl::qa1();
+fn require_ol() -> Option<Arc<RemoteOl>> {
+    match RemoteOl::from_env() {
+        Ok(ol) => Some(ol),
+        Err(e) => {
+            eprintln!("skip produce_drain: remote OL unavailable ({e})");
+            None
+        }
+    }
+}
+
+fn broker(
+    id: &str,
+    listen: &str,
+    advertise: &str,
+    meta: Arc<Store>,
+    ol: Arc<RemoteOl>,
+) -> Arc<Broker> {
     Broker::new(
         Config {
             broker_id: id.into(),
@@ -28,9 +44,12 @@ fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>) -> Arc<Brok
 
 #[tokio::test]
 async fn produce_idempotent_and_drain() {
+    let Some(ol) = require_ol() else {
+        return;
+    };
     let meta = Arc::new(Store::with_memory());
-    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta));
-    let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta));
+    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta), Arc::clone(&ol));
+    let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta), ol);
     a.start().await.unwrap();
     b.start().await.unwrap();
 
@@ -60,9 +79,12 @@ async fn produce_idempotent_and_drain() {
 
 #[tokio::test]
 async fn dual_broker_not_owner() {
+    let Some(ol) = require_ol() else {
+        return;
+    };
     let meta = Arc::new(Store::with_memory());
-    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta));
-    let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta));
+    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta), Arc::clone(&ol));
+    let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta), ol);
     a.start().await.unwrap();
     b.start().await.unwrap();
     a.produce("public/default/fo", "p", 1, false, b"x")
@@ -91,6 +113,9 @@ async fn dual_broker_not_owner() {
 
 #[tokio::test]
 async fn least_loaded_spreads_unowned_bundles() {
+    let Some(ol) = require_ol() else {
+        return;
+    };
     let meta = Arc::new(Store::with_memory());
     let a = Broker::new(
         Config {
@@ -104,7 +129,7 @@ async fn least_loaded_spreads_unowned_bundles() {
         },
         BrokerDeps {
             meta: Arc::clone(&meta),
-            ol: MemoryOl::qa1(),
+            ol: Arc::clone(&ol),
         },
     );
     let b = Broker::new(
@@ -117,10 +142,7 @@ async fn least_loaded_spreads_unowned_bundles() {
             num_bundles: 4,
             ..Default::default()
         },
-        BrokerDeps {
-            meta: Arc::clone(&meta),
-            ol: MemoryOl::qa1(),
-        },
+        BrokerDeps { meta, ol },
     );
     a.start().await.unwrap();
     b.start().await.unwrap();

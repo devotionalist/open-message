@@ -1,14 +1,23 @@
-//! Per-subscription dispatcher: two subs each receive the full topic log (Pulsar model).
+//! Per-subscription cursors and hole-safe individual acks.
 
 use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::{Position, Store};
-use om_ol::MemoryOl;
+use om_ol::RemoteOl;
 use om_wire::modes;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>) -> Arc<Broker> {
-    let ol = MemoryOl::qa1();
+fn require_ol() -> Option<Arc<RemoteOl>> {
+    match RemoteOl::from_env() {
+        Ok(ol) => Some(ol),
+        Err(e) => {
+            eprintln!("skip multi_sub: remote OL unavailable ({e})");
+            None
+        }
+    }
+}
+
+fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>, ol: Arc<RemoteOl>) -> Arc<Broker> {
     Broker::new(
         Config {
             broker_id: id.into(),
@@ -25,8 +34,11 @@ fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>) -> Arc<Brok
 
 #[tokio::test]
 async fn two_subscriptions_independent_cursors() {
+    let Some(ol) = require_ol() else {
+        return;
+    };
     let meta = Arc::new(Store::with_memory());
-    let b = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta));
+    let b = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta), ol);
     b.start().await.unwrap();
 
     let topic = "public/default/multi-sub";

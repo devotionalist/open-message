@@ -5,7 +5,7 @@
 //! closes the open ledger and clears the index open pointer.
 
 use om_metadata::Store;
-use om_ol::{OlClient, QuorumPolicy};
+use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ pub struct ManagedLedger {
     pub namespace: String,
     pub topic: String,
     meta: Arc<Store>,
-    ol: Arc<dyn OlClient>,
+    ol: Arc<RemoteOl>,
     policy: QuorumPolicy,
     inner: Mutex<Inner>,
 }
@@ -41,7 +41,7 @@ impl ManagedLedger {
         ns: &str,
         topic: &str,
         meta: Arc<Store>,
-        ol: Arc<dyn OlClient>,
+        ol: Arc<RemoteOl>,
         policy: QuorumPolicy,
     ) -> Self {
         Self {
@@ -173,6 +173,8 @@ impl ManagedLedger {
             }
             g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?
         };
+
+        // 追加消息
         match self.ol.append(open_id, payload.to_vec()).await {
             Ok(eid) => Ok((open_id, eid)),
             Err(om_ol::Error::Fenced) | Err(om_ol::Error::Sealed) | Err(om_ol::Error::Unavailable(_)) => {
@@ -234,14 +236,14 @@ impl ManagedLedger {
 
     /// Read one entry from OL by ledger/entry id.
     ///
-    /// Steps: delegate to [`OlClient::read`] and map errors.
+    /// Steps: delegate to [`RemoteOl::read`] and map errors.
     pub async fn read_entry(&self, ledger_id: u64, entry_id: u64) -> anyhow::Result<Vec<u8>> {
         Ok(self.ol.read(ledger_id, entry_id).await?)
     }
 
     /// Last committed entry id for a ledger (`-1` if empty), via OL.
     ///
-    /// Steps: delegate to [`OlClient::last_entry_id`].
+    /// Steps: delegate to [`RemoteOl::last_entry_id`].
     pub async fn last_entry_id(&self, ledger_id: u64) -> anyhow::Result<i64> {
         Ok(self.ol.last_entry_id(ledger_id).await?)
     }

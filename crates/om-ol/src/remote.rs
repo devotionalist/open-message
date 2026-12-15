@@ -9,8 +9,7 @@
 //! workers are not stalled on gRPC I/O.
 
 use crate::oxia_meta::OxiaLedgerMetaStore;
-use crate::{err_tag, ol_defaults, ol_env, Error, OlClient, QuorumPolicy, Result};
-use async_trait::async_trait;
+use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
 use open_ledger_client::{
     advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie,
     read_entry, recover_ledger, schedule_pipe_job, Bookie, BookieId, Ensemble, LedgerId, LedgerMeta,
@@ -193,8 +192,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Other(format!("join: {e}")))?
 }
 
-#[async_trait]
-impl OlClient for RemoteOl {
+impl RemoteOl {
     /// Allocate a ledger id, create open meta on Oxia, and install a pipeline writer.
     ///
     /// Steps:
@@ -203,7 +201,7 @@ impl OlClient for RemoteOl {
     /// 3. Insert [`WriterSlot`] (`lac=-1`, empty pending/completed, fresh `Notify`) and return id.
     ///
     /// Failure: not enough bookies → `Unavailable`; invalid quorum / meta errors mapped.
-    async fn create(&self, policy: QuorumPolicy) -> Result<u64> {
+    pub async fn create(&self, policy: QuorumPolicy) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let q = Quorum {
@@ -266,7 +264,7 @@ impl OlClient for RemoteOl {
     ///
     /// Failure: sealed / missing writer; entry id overflow; pool closed; append errors.
     /// Invariant: LAC only advances through contiguous completed entry ids.
-    async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
+    pub async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
         let (entry_id, rx, notify) = {
             let mut writers = inner.writers.lock();
@@ -345,7 +343,7 @@ impl OlClient for RemoteOl {
     /// 3. Return sealed LAC.
     ///
     /// Failure: pending adds → `Unavailable`; meta CAS / mapping errors.
-    async fn close(&self, ledger_id: u64) -> Result<i64> {
+    pub async fn close(&self, ledger_id: u64) -> Result<i64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let lac = {
@@ -391,7 +389,7 @@ impl OlClient for RemoteOl {
     /// 1. Blocking: `recover_ledger` against dialed bookies + Oxia meta.
     /// 2. Close writer slot: set LAC, clear pending/completed, refresh meta, notify waiters.
     /// 3. Return recovered LAC.
-    async fn fence_and_recover(&self, ledger_id: u64) -> Result<i64> {
+    pub async fn fence_and_recover(&self, ledger_id: u64) -> Result<i64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let refs = bookie_refs(&inner.bookies);
@@ -423,7 +421,7 @@ impl OlClient for RemoteOl {
     /// 1. Snapshot cached `LedgerMeta` from the writer slot if present.
     /// 2. Blocking: else `metas.get`; then `read_entry` via bookie refs.
     /// 3. Return entry payload.
-    async fn read(&self, ledger_id: u64, entry_id: u64) -> Result<Vec<u8>> {
+    pub async fn read(&self, ledger_id: u64, entry_id: u64) -> Result<Vec<u8>> {
         let meta = {
             let writers = self.inner.writers.lock();
             writers.get(&ledger_id).map(|s| s.meta.clone())
@@ -448,7 +446,7 @@ impl OlClient for RemoteOl {
     /// Mark orphan locally and persist best-effort on Oxia.
     ///
     /// Steps: insert into local set → [`OxiaLedgerMetaStore::mark_orphan`].
-    async fn mark_orphan(&self, ledger_id: u64) -> Result<()> {
+    pub async fn mark_orphan(&self, ledger_id: u64) -> Result<()> {
         self.inner.orphans.lock().insert(ledger_id);
         self.inner.metas.mark_orphan(ledger_id).map_err(map_err)
     }
@@ -458,7 +456,7 @@ impl OlClient for RemoteOl {
     /// Steps:
     /// 1. If local `orphans` contains id → `true`.
     /// 2. Else [`OxiaLedgerMetaStore::is_orphan`].
-    async fn is_orphan(&self, ledger_id: u64) -> Result<bool> {
+    pub async fn is_orphan(&self, ledger_id: u64) -> Result<bool> {
         if self.inner.orphans.lock().contains(&ledger_id) {
             return Ok(true);
         }
@@ -468,7 +466,7 @@ impl OlClient for RemoteOl {
     /// List orphan ids (local ∪ Oxia `orphan/` prefix).
     ///
     /// Steps: blocking [`OxiaLedgerMetaStore::list_orphans`].
-    async fn list_orphans(&self) -> Result<Vec<u64>> {
+    pub async fn list_orphans(&self) -> Result<Vec<u64>> {
         let inner = Arc::clone(&self.inner);
         blocking(move || inner.metas.list_orphans().map_err(map_err)).await
     }
@@ -479,7 +477,7 @@ impl OlClient for RemoteOl {
     /// 1. Best-effort `fence_and_recover` then `close` (ignore sealed/missing).
     /// 2. Load meta ensemble; call `delete_ledger` on each unique bookie (best-effort).
     /// 3. Drop local writer/offload slots; [`OxiaLedgerMetaStore::delete_ledger_records`].
-    async fn delete(&self, ledger_id: u64) -> Result<()> {
+    pub async fn delete(&self, ledger_id: u64) -> Result<()> {
         let _ = self.fence_and_recover(ledger_id).await;
         let _ = self.close(ledger_id).await;
         let inner = Arc::clone(&self.inner);
@@ -508,7 +506,7 @@ impl OlClient for RemoteOl {
     /// Steps:
     /// 1. If writer slot exists, return `slot.lac`.
     /// 2. Else blocking `metas.get` → `last_entry_id`.
-    async fn last_entry_id(&self, ledger_id: u64) -> Result<i64> {
+    pub async fn last_entry_id(&self, ledger_id: u64) -> Result<i64> {
         if let Some(s) = self.inner.writers.lock().get(&ledger_id) {
             return Ok(s.lac);
         }
@@ -527,7 +525,7 @@ impl OlClient for RemoteOl {
     /// Rotate ensemble start by at least one bookie.
     ///
     /// Steps: `ens_start.fetch_add(stride.max(1))`.
-    fn advance_ensemble(&self, stride: usize) {
+    pub fn advance_ensemble(&self, stride: usize) {
         self.inner
             .ens_start
             .fetch_add(stride.max(1) as u64, Ordering::Relaxed);
@@ -538,7 +536,7 @@ impl OlClient for RemoteOl {
     /// Steps:
     /// 1. `last_entry_id(ledger_id)` (fails if meta missing).
     /// 2. Insert into in-process `offload` map (not OM index).
-    async fn offload_closed(&self, ledger_id: u64, location: String) -> Result<()> {
+    pub async fn offload_closed(&self, ledger_id: u64, location: String) -> Result<()> {
         let _ = self.last_entry_id(ledger_id).await?;
         self.inner.offload.lock().insert(ledger_id, location);
         Ok(())
@@ -547,7 +545,7 @@ impl OlClient for RemoteOl {
     /// Look up a cold offload location from the in-process map.
     ///
     /// Steps: clone `offload.get(ledger_id)` if present.
-    async fn offload_location(&self, ledger_id: u64) -> Result<Option<String>> {
+    pub async fn offload_location(&self, ledger_id: u64) -> Result<Option<String>> {
         Ok(self.inner.offload.lock().get(&ledger_id).cloned())
     }
 }

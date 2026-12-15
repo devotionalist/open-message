@@ -529,11 +529,17 @@ fn fnv1a32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use om_ol::{MemoryOl, QuorumPolicy};
+    use om_ol::{QuorumPolicy, RemoteOl};
 
-    fn test_dispatcher(mode: &str) -> Arc<Dispatcher> {
+    fn test_dispatcher(mode: &str) -> Option<Arc<Dispatcher>> {
+        let ol = match RemoteOl::from_env() {
+            Ok(ol) => ol,
+            Err(e) => {
+                eprintln!("skip dispatcher test: remote OL unavailable ({e})");
+                return None;
+            }
+        };
         let meta = Arc::new(om_metadata::Store::with_memory());
-        let ol: Arc<dyn om_ol::OlClient> = MemoryOl::qa1();
         let ml = Arc::new(ManagedLedger::new(
             "t",
             "ns",
@@ -542,7 +548,7 @@ mod tests {
             ol,
             QuorumPolicy::default(),
         ));
-        Dispatcher::new(ml, mode)
+        Some(Dispatcher::new(ml, mode))
     }
 
     fn dummy_consumer(id: u64, mode: &str) -> Arc<Mutex<ConsumerState>> {
@@ -565,7 +571,9 @@ mod tests {
 
     #[tokio::test]
     async fn flow_targets_arc_not_wire_id() {
-        let d = test_dispatcher(modes::SHARED);
+        let Some(d) = test_dispatcher(modes::SHARED) else {
+            return;
+        };
         let a = dummy_consumer(1, modes::SHARED);
         let b = dummy_consumer(1, modes::SHARED); // same wire id, different Arc
         d.subscribe(Arc::clone(&a)).unwrap();
@@ -579,7 +587,9 @@ mod tests {
 
     #[tokio::test]
     async fn failover_picks_lowest_priority() {
-        let d = test_dispatcher(modes::FAILOVER);
+        let Some(d) = test_dispatcher(modes::FAILOVER) else {
+            return;
+        };
         let c1 = dummy_consumer(1, modes::FAILOVER);
         c1.lock().priority = 10;
         let c2 = dummy_consumer(2, modes::FAILOVER);
@@ -593,7 +603,9 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_by_arc() {
-        let d = test_dispatcher(modes::SHARED);
+        let Some(d) = test_dispatcher(modes::SHARED) else {
+            return;
+        };
         let a = dummy_consumer(1, modes::SHARED);
         let b = dummy_consumer(1, modes::SHARED);
         d.subscribe(Arc::clone(&a)).unwrap();

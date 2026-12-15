@@ -32,7 +32,7 @@
 | `OL_OXIA_PREFIX` | `/open-ledger/`（LedgerMeta，与 `/om/` 隔离） |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
 
-未设 `BOOKIE_ADDRS` 时回退进程内 memory quorum。
+`BOOKIE_ADDRS` 必填（无内存 OL 回退）。
 
 约束（已定）：
 

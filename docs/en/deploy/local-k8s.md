@@ -32,7 +32,7 @@ Optional:
 | `OL_OXIA_PREFIX` | `/open-ledger/` (LedgerMeta, isolated from `/om/`) |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
 
-If `BOOKIE_ADDRS` is unset, falls back to in-process memory quorum.
+`BOOKIE_ADDRS` is required (no in-process memory OL fallback).
 
 Constraints (decided):
 

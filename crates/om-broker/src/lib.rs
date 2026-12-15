@@ -17,7 +17,7 @@ mod topic;
 pub use server::Broker;
 
 use om_metadata::Store;
-use om_ol::{OlClient, QuorumPolicy};
+use om_ol::{QuorumPolicy, RemoteOl};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,7 +75,7 @@ impl Default for Config {
 /// External dependencies injected at construction (metadata store + OL client).
 pub struct BrokerDeps {
     pub meta: Arc<Store>,
-    pub ol: Arc<dyn OlClient>,
+    pub ol: Arc<RemoteOl>,
 }
 
 /// Purpose: Build [`Config`] from process environment (`BROKER_ID`, `LISTEN_ADDR`, `OL_*`, …).

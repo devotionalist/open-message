@@ -150,7 +150,7 @@ cargo test
 |---|---|
 | `METADATA_BACKEND` | `oxia`（本地示例可 `memory`） |
 | `OXIA_ADDR` / `OXIA_PREFIX` | Oxia；前缀默认 `/om/` |
-| `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | 远程 OL；未设则进程内 MemoryOl |
+| `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | 远程 OL（必填；无内存后端） |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum（k8s 默认 3/2/2） |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker 监听与 Admin |
 

@@ -14,7 +14,7 @@ use crate::quota::{allow_scale_in, Limiter, Policy};
 use crate::topic::TopicName;
 use crate::{derive_admin_http, BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
-use om_ol::OlClient;
+use om_ol::RemoteOl;
 use om_wire::{
     defaults, env as wire_env, err, fields, initial_position, modes, read_frame, types, write_frame,
     Frame, Header,
@@ -102,7 +102,7 @@ struct Dedup {
 pub struct Broker {
     cfg: Config,
     meta: Arc<Store>,
-    ol: Arc<dyn OlClient>,
+    ol: Arc<RemoteOl>,
     /// Serving | Draining | Stopped.
     status: Mutex<String>,
     owned: Mutex<HashMap<String, OwnedBundle>>,
@@ -1544,6 +1544,7 @@ impl Broker {
         idempotent: bool,
         payload: &[u8],
     ) -> anyhow::Result<(u64, u64)> {
+
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
@@ -1568,24 +1569,33 @@ impl Broker {
                 return Ok((d.ledger_id, d.entry_id));
             }
         }
+
+        // 确保 backlog 和 发布速率配额
         if !self.quota.backlog_ok(&tn.ns_id()) || !self.quota.allow_publish(&tn.ns_id(), payload.len())
         {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::QUOTA);
         }
+
+        // 获取或加载主题运行时
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             e
         })?;
+
+        // 确保账本准备就绪
         if !rt.ml.ready() {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::NOT_READY);
         }
+
+        // 追加消息
         let (lid, eid) = rt.ml.append(payload).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             e
         })?;
 
+        // 添加 backlog 
         self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
 
         if idempotent && !producer_name.is_empty() {

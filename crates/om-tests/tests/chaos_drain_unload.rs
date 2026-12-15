@@ -2,16 +2,22 @@
 //!
 //! Broker A produces and drains; broker B then produces on the same topic,
 //! verifying ownership can move after drain/unload.
+//!
+//! Requires remote OL (`BOOKIE_ADDRS`); skips when unavailable.
 
 use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::Store;
-use om_ol::MemoryOl;
+use om_ol::RemoteOl;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// After A drains, B can acquire the topic and produce successfully.
 #[tokio::test]
 async fn c3_drain_unload() {
+    let Ok(ol) = RemoteOl::from_env() else {
+        eprintln!("skip c3_drain_unload: BOOKIE_ADDRS / remote OL unavailable");
+        return;
+    };
     let meta = Arc::new(Store::with_memory());
     let mk = |id: &str, adv: &str| {
         Broker::new(
@@ -26,7 +32,7 @@ async fn c3_drain_unload() {
             },
             BrokerDeps {
                 meta: Arc::clone(&meta),
-                ol: MemoryOl::qa1(),
+                ol: Arc::clone(&ol),
             },
         )
     };
