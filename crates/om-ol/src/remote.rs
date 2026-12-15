@@ -13,13 +13,12 @@ use crate::{err_tag, ol_defaults, ol_env, Error, OlClient, QuorumPolicy, Result}
 use async_trait::async_trait;
 use open_ledger_client::{
     advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie,
-    read_entry, recover_ledger, Bookie, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore,
-    Quorum,
+    read_entry, recover_ledger, schedule_pipe_job, Bookie, BookieId, Ensemble, LedgerId, LedgerMeta,
+    LedgerMetaStore, Quorum,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -252,19 +251,20 @@ impl OlClient for RemoteOl {
         .await
     }
 
-    /// Pipelined append: background bookie write, async contiguous LAC release.
+    /// Pipelined append: shared-pool bookie write, async contiguous LAC release.
     ///
-    /// Mirrors `PipelineWriter`: assign id under lock, append on a dedicated OS
-    /// thread, then wait until LAC advances through this entry via `Notify`.
+    /// Mirrors [`open_ledger_client::PipelineWriter`]: assign id under lock, schedule
+    /// `append_entry` on the process-wide pipe pool (not one OS thread per entry),
+    /// then wait until LAC advances through this entry via `Notify`.
     ///
     /// Steps:
     /// 1. Under writers lock: require open slot; assign `entry_id`, insert into `pending`,
-    ///    spawn named `ol-add-*` thread running `append_entry`.
-    /// 2. `spawn_blocking` recv of the append result; on Err remove pending and notify.
+    ///    `schedule_pipe_job` → `append_entry`; result via oneshot.
+    /// 2. Await oneshot; on Err remove pending and notify.
     /// 3. Loop: move id to `completed`, `advance_lac`, prune completed ≤ LAC, notify;
     ///    return when `lac >= entry_id`, else `notify.notified().await`.
     ///
-    /// Failure: sealed / missing writer; entry id overflow; append/worker/join errors.
+    /// Failure: sealed / missing writer; entry id overflow; pool closed; append errors.
     /// Invariant: LAC only advances through contiguous completed entry ids.
     async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
@@ -285,27 +285,24 @@ impl OlClient for RemoteOl {
             let lac = slot.lac;
             let notify = Arc::clone(&slot.notify);
             let bookies = Arc::clone(&inner.bookies);
-            let (tx, rx) = mpsc::channel();
-            // Append runs on a dedicated OS thread so gRPC I/O does not block
-            // the Tokio worker; LAC wait below is async via Notify.
-            std::thread::Builder::new()
-                .name(format!("ol-add-{ledger_id}-{entry_id}"))
-                .spawn(move || {
-                    let refs = bookie_refs(&bookies);
-                    let res = append_entry(&refs, &meta, entry_id, lac, &payload).map_err(map_err);
-                    let _ = tx.send(res);
-                })
-                .map_err(|e| Error::Other(e.to_string()))?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // Shared pipe pool (same as PipelineWriter::submit): caps OS threads while
+            // keeping bookie gRPC off the Tokio worker. LAC wait below is async Notify.
+            if let Err(e) = schedule_pipe_job(move || {
+                let refs = bookie_refs(&bookies);
+                let res = append_entry(&refs, &meta, entry_id, lac, &payload).map_err(map_err);
+                let _ = tx.send(res);
+            }) {
+                slot.pending.remove(&entry_id);
+                return Err(Error::Other(e.to_string()));
+            }
             (entry_id, rx, notify)
         };
 
-        let qa = tokio::task::spawn_blocking(move || {
-            rx.recv()
-                .unwrap_or_else(|_| Err(Error::Other("append worker dropped".into())))
-        })
-        .await
-        .map_err(|e| Error::Other(format!("join: {e}")))?;
-
+        let qa = match rx.await {
+            Ok(r) => r,
+            Err(_) => Err(Error::Other("append worker dropped".into())),
+        };
         if let Err(e) = qa {
             let mut writers = inner.writers.lock();
             if let Some(slot) = writers.get_mut(&ledger_id) {
