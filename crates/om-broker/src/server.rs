@@ -54,14 +54,14 @@ fn owned_key(tenant: &str, ns: &str, bundle_id: &str) -> String {
     format!("{tenant}/{ns}/{bundle_id}")
 }
 
-/// One subscription on a loaded topic (Pulsar PersistentSubscription analogue).
+/// One subscription on a loaded topic: independent cursor + dispatcher.
 struct SubscriptionRuntime {
     name: String,
     mode: String,
     disp: Arc<Dispatcher>,
 }
 
-/// Loaded topic: managed ledger + per-subscription dispatchers (Pulsar PersistentTopic).
+/// Loaded topic: managed ledger + per-subscription dispatchers.
 struct TopicRuntime {
     name: TopicName,
     ml: Arc<ManagedLedger>,
@@ -104,20 +104,20 @@ pub struct Broker {
     meta: Arc<Store>,
     ol: Arc<dyn OlClient>,
     /// Serving | Draining | Stopped.
-    status: Mutex<String>,// 状态   
-    owned: Mutex<HashMap<String, OwnedBundle>>,// 所有者    
-    topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,// 主题
-    seq_dedup: Mutex<HashMap<String, Dedup>>,// 序列去重
-    /// Cleared on drain so new TCP accepts are dropped.接受
-    accepting: AtomicBool,// 接受
-    /// In-flight produce calls; drain waits until zero.正在进行的生产
-    inflight: AtomicI64,// 正在进行的生产
-    produce_ok: AtomicU64,// 成功的生产
-    produce_err: AtomicU64,// 错误的生产
-    not_owner: AtomicU64,// 不是所有者
-    idempotent_hit: AtomicU64,// 幂等命中
-    orphan_marked: AtomicU64,// 孤儿标记
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,// 停止发送
+    status: Mutex<String>,
+    owned: Mutex<HashMap<String, OwnedBundle>>,
+    topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,
+    seq_dedup: Mutex<HashMap<String, Dedup>>,
+    /// Cleared on drain so new TCP accepts are dropped.
+    accepting: AtomicBool,
+    /// In-flight produce calls; drain waits until zero.
+    inflight: AtomicI64,
+    produce_ok: AtomicU64,
+    produce_err: AtomicU64,
+    not_owner: AtomicU64,
+    idempotent_hit: AtomicU64,
+    orphan_marked: AtomicU64,
+    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     quota: Limiter,// 配额
     load: LoadManager,// 负载
     flush: Arc<CursorFlusher>,// 刷新
@@ -490,7 +490,9 @@ impl Broker {
     /// Subscriptions / dispatchers are created lazily via [`Self::get_or_create_subscription`].
     /// Failure: ownership or ledger load errors propagate to callers (produce / Subscribe / etc.).
     async fn get_or_load_topic(&self, tn: &TopicName) -> anyhow::Result<Arc<TopicRuntime>> {
+        // 确保所有者
         let epoch = self.ensure_owner(tn).await?;
+        // 获取主题键
         let key = tn.as_str();
         if let Some(rt) = self.topics.lock().get(&key).cloned() {
             if rt.ml.ready() {
@@ -536,12 +538,17 @@ impl Broker {
         mode: &str,
         initial: &str,
     ) -> anyhow::Result<Arc<SubscriptionRuntime>> {
+
+        // 获取订阅运行时
         if let Some(existing) = rt.get_sub(sub) {
+            // 模式不匹配
             if existing.mode != mode {
                 anyhow::bail!("{}", fail::MODE_MISMATCH);
             }
             return Ok(existing);
         }
+
+        // 计算初始标记删除
         let mark = self
             .initial_mark_delete(rt, initial)
             .await
@@ -549,6 +556,8 @@ impl Broker {
                 ledger_id: 0,
                 entry_id: -1,
             });
+
+        // 确保游标持久化
         let mark = self
             .meta
             .ensure_cursor(
@@ -559,13 +568,18 @@ impl Broker {
                 mark,
             )
             .await?;
+        // 创建调度器
         let disp = Dispatcher::new(Arc::clone(&rt.ml), mode);
+        // 种子读取头
         disp.seed_read_head(mark);
+        // 创建订阅运行时
         let sr = Arc::new(SubscriptionRuntime {
             name: sub.into(),
             mode: mode.into(),
             disp,
         });
+
+        // 插入订阅运行时
         let mut g = rt.subs.lock();
         // Race: another Subscribe may have inserted first.
         if let Some(existing) = g.get(sub) {
@@ -574,6 +588,8 @@ impl Broker {
             }
             return Ok(Arc::clone(existing));
         }
+
+        // 插入订阅运行时
         g.insert(sub.into(), Arc::clone(&sr));
         Ok(sr)
     }
@@ -1638,592 +1654,485 @@ impl Broker {
         .to_string()
     }
 
-    /// Purpose: Per-connection OM wire loop—dispatch Connect / Lookup / Producer / Send / Subscribe / Flow / Ack frames.
+    /// Purpose: Per-connection OM wire loop—dispatch Connect / Lookup / Producer / Send / Subscribe / Flow / Ack / Nack frames.
     ///
     /// Steps:
-    /// 1. Split the TCP stream; allocate per-connection producer/consumer maps and a Send pipeline semaphore (`OM_SEND_PIPELINE`, default 64).
-    /// 2. Read frames forever; for each type:
-    ///    - **Connect**: optional Bearer auth vs `auth_token`; reply Connected or AuthFailed.
-    ///    - **Ping**: reply Pong.
-    ///    - **Lookup**: [`Self::lookup`] → LookupResponse (`brokerUrl` or Unavailable).
-    ///    - **Producer**: client-generated `producerId` (unique within this connection; `0` → server assigns); duplicate → ProducerBusy; reply ProducerSuccess / NotOwner / Unavailable.
-    ///    - **Send**: look up producer state, acquire send permit, spawn [`Self::produce`]; write SendReceipt or SendError (NotOwner / Unavailable / QuotaExceeded).
-    ///    - **Subscribe**: client-generated `consumerId` (connection-scoped; `0` → server assigns); duplicate → ConsumerBusy; attach Arc to dispatcher; reply SubscribeSuccess / NotOwner.
-    ///    - **Flow**: resolve connection map → dispatcher.flow(Arc).
-    ///    - **Ack**: enqueue cumulative/individual into [`CursorFlusher`] (batched Meta); clear Shared pending in memory; reply AckResponse.
-    ///    - **other**: UnsupportedVersion error echo.
+    /// 1. Split the TCP stream; allocate [`ConnSession`] (producer/consumer maps + Send pipeline semaphore).
+    /// 2. Read frames forever and dispatch via [`Self::dispatch_frame`].
     /// 3. On connection end, detach all consumer Arcs from topic dispatchers (peer close / IO error).
     async fn serve_conn(self: Arc<Self>, stream: TcpStream) -> anyhow::Result<()> {
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
-        let write = Arc::new(tokio::sync::Mutex::new(w));
-        // Pulsar ServerCnx style: ids unique within this TCP connection only.
-        let mut producers: HashMap<u64, (String, String, bool)> = HashMap::new();
-        let mut consumers: HashMap<u64, (String, String, Arc<Mutex<ConsumerState>>)> = HashMap::new();
-        let mut next_prod = 1u64;
-        let mut next_cons = 1u64;
-        // Bound in-flight Sends so one connection cannot unbounded-queue OL work.
-        let send_limit = Arc::new(tokio::sync::Semaphore::new(
-            std::env::var(wire_env::SEND_PIPELINE)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(64),
-        ));
-
+        let mut sess = ConnSession::new(w);
         let result = async {
-        loop {
-            let fr = read_frame(&mut r).await?;
-            match fr.header.type_.as_str() {
-                types::CONNECT => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let token = body
-                        .get(fields::AUTH_TOKEN)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let mut out = Header {
-                        type_: types::CONNECTED.into(),
-                        request_id: fr.header.request_id,
-                        correlation: None,
-                        broker_err: None,
-                        body: Some(json!({
-                            (fields::PROTOCOL_VERSION): 1,
-                            (fields::MAX_MESSAGE_SIZE): 5 << 20,
-                            (fields::SERVER_VERSION): defaults::SERVER_VERSION,
+            loop {
+                let fr = read_frame(&mut r).await?;
+                self.dispatch_frame(&mut sess, fr).await?;
+            }
+        }
+        .await;
+        self.detach_conn_consumers(&mut sess);
+        result
+    }
+
+    /// Route one decoded wire frame to the matching connection handler.
+    ///
+    /// Steps: match `Header.type` → handler; unknown types get UnsupportedVersion.
+    async fn dispatch_frame(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: Frame,
+    ) -> anyhow::Result<()> {
+        match fr.header.type_.as_str() {
+            types::CONNECT => self.on_connect(sess, &fr).await,
+            types::PING => self.on_ping(sess, &fr).await,
+            types::LOOKUP => self.on_lookup(sess, &fr).await,
+            types::PRODUCER => self.on_producer(sess, &fr).await,
+            types::SEND => self.on_send(sess, fr).await,
+            types::SUBSCRIBE => self.on_subscribe(sess, &fr).await,
+            types::FLOW => self.on_flow(sess, &fr).await,
+            types::NACK => self.on_nack(sess, &fr).await,
+            types::ACK => self.on_ack(sess, &fr).await,
+            _ => self.on_unsupported(sess, &fr).await,
+        }
+    }
+
+    /// Authenticate Connect and reply Connected or AuthFailed.
+    ///
+    /// Steps:
+    /// 1. Read optional `authToken` from the Connect body.
+    /// 2. If a broker token is configured and does not match, reply AuthFailed with no body.
+    /// 3. Otherwise reply Connected with protocol / max size / server version.
+    async fn on_connect(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let token = body_str(&body, fields::AUTH_TOKEN, "");
+        let auth_ok = self.cfg.auth_token.is_empty() || token == self.cfg.auth_token;
+        let (broker_err, reply_body) = if auth_ok {
+            (
+                None,
+                Some(json!({
+                    (fields::PROTOCOL_VERSION): 1,
+                    (fields::MAX_MESSAGE_SIZE): 5 << 20,
+                    (fields::SERVER_VERSION): defaults::SERVER_VERSION,
+                })),
+            )
+        } else {
+            (Some(err::AUTH_FAILED), None)
+        };
+        sess.write_header(&wire_reply(
+            types::CONNECTED,
+            fr.header.request_id,
+            broker_err,
+            reply_body,
+        ))
+        .await
+    }
+
+    /// Reply Pong to Ping (keepalive).
+    async fn on_ping(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        sess.write_header(&wire_reply(types::PONG, fr.header.request_id, None, None))
+            .await
+    }
+
+    /// Resolve topic owner URL via [`Self::lookup`].
+    ///
+    /// Steps: parse topic → lookup → LookupResponse with `brokerUrl` or Unavailable.
+    async fn on_lookup(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        let topic = fr
+            .header
+            .body
+            .as_ref()
+            .map(|b| body_str(b, fields::TOPIC, ""))
+            .unwrap_or("");
+        let (url, broker_err) = match self.lookup(topic).await {
+            Ok(u) => (u, None),
+            Err(_) => (String::new(), Some(err::UNAVAILABLE)),
+        };
+        sess.write_header(&wire_reply(
+            types::LOOKUP_RESPONSE,
+            fr.header.request_id,
+            broker_err,
+            Some(json!({
+                (fields::TOPIC): topic,
+                (fields::BROKER_URL): url,
+            })),
+        ))
+        .await
+    }
+
+    /// Register a producer id on this connection and ensure the topic is loaded.
+    ///
+    /// Steps:
+    /// 1. Parse topic; load runtime (NotOwner / Unavailable / InvalidFrame).
+    /// 2. Assign `producerId` if `0`; reject duplicate id with ProducerBusy.
+    /// 3. Insert into connection map; reply ProducerSuccess.
+    async fn on_producer(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let topic = body_str(&body, fields::TOPIC, "");
+        let name = body_str(&body, fields::PRODUCER_NAME, "");
+        let idem = body_bool(&body, fields::ENABLE_IDEMPOTENCY);
+        let mut pid = body_u64(&body, fields::PRODUCER_ID);
+
+        let mut broker_err = match TopicName::parse(topic) {
+            Ok(tn) => match self.get_or_load_topic(&tn).await {
+                Ok(_) => None,
+                Err(e) => Some(load_topic_err(&e)),
+            },
+            Err(_) => Some(err::INVALID_FRAME),
+        };
+
+        if broker_err.is_none() {
+            // 分配生产者ID
+            pid = sess.take_producer_id(pid);
+            if sess.producers.contains_key(&pid) {
+                broker_err = Some(err::PRODUCER_BUSY);
+            } else {
+                // 插入生产者ID
+                sess.producers.insert(pid, (topic.into(), name.into(), idem));
+                // 记录生产者ID
+                sess.note_producer_id(pid);
+            }
+        }
+
+        // 写入生产者成功
+        sess.write_header(&wire_reply(
+            types::PRODUCER_SUCCESS,
+            fr.header.request_id,
+            broker_err,
+            Some(json!({
+                (fields::PRODUCER_ID): pid,
+                (fields::PRODUCER_NAME): name,
+            })),
+        ))
+        .await
+    }
+
+    /// Spawn an async produce for one Send; reply receipt/error on the shared write half.
+    ///
+    /// Steps:
+    /// 1. Resolve producer from the connection map (missing id → empty topic/name).
+    /// 2. Acquire a Send pipeline permit; spawn produce so the read loop stays unblocked.
+    /// 3. On success write SendReceipt; on failure map to wire code and write SendError.
+    async fn on_send(self: &Arc<Self>, sess: &mut ConnSession, fr: Frame) -> anyhow::Result<()> {
+        let body = frame_body(&fr);
+        let pid = body_u64(&body, fields::PRODUCER_ID);
+        let seq = body_u64(&body, fields::SEQUENCE_ID);
+        let req_id = fr.header.request_id;
+        let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
+        let payload = fr.payload;
+        let broker = Arc::clone(self);
+        let write = Arc::clone(&sess.write);
+        let permit = sess.send_limit.clone().acquire_owned().await?;
+        tokio::spawn(async move {
+            let _permit = permit;
+            // 生产
+            let header = match broker.produce(&topic, &name, seq, idem, &payload).await {
+                Ok((lid, eid)) => wire_reply(
+                    types::SEND_RECEIPT,
+                    req_id,
+                    None,
+                    Some(json!({
+                        (fields::PRODUCER_ID): pid,
+                        (fields::SEQUENCE_ID): seq,
+                        (fields::LEDGER_ID): lid,
+                        (fields::ENTRY_ID): eid,
+                    })),
+                ),
+                Err(e) => {
+                    let code = send_fail_code(&e);
+                    wire_reply(
+                        types::SEND_ERROR,
+                        req_id,
+                        Some(code),
+                        Some(json!({
+                            (fields::PRODUCER_ID): pid,
+                            (fields::SEQUENCE_ID): seq,
+                            (fields::CODE): code,
+                            (fields::MESSAGE): e.to_string(),
                         })),
-                    };
-                    if !self.cfg.auth_token.is_empty() && token != self.cfg.auth_token {
-                        out.broker_err = Some(err::AUTH_FAILED.into());
-                        out.body = None;
-                    }
-                    let mut w = write.lock().await;
-                    write_frame(&mut *w, &out, &[]).await?;
-                }
-                types::PING => {
-                    let mut w = write.lock().await;
-                    write_frame(
-                        &mut *w,
-                        &Header {
-                            type_: types::PONG.into(),
-                            request_id: fr.header.request_id,
-                            correlation: None,
-                            broker_err: None,
-                            body: None,
-                        },
-                        &[],
                     )
-                    .await?;
                 }
-                types::LOOKUP => {
-                    let topic = fr
-                        .header
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.get(fields::TOPIC))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let (url, broker_err) = match self.lookup(topic).await {
-                        Ok(u) => (u, None),
-                        Err(_) => (String::new(), Some(err::UNAVAILABLE.into())),
-                    };
-                    let mut w = write.lock().await;
-                    write_frame(
-                        &mut *w,
-                        &Header {
-                            type_: types::LOOKUP_RESPONSE.into(),
-                            request_id: fr.header.request_id,
-                            correlation: None,
-                            broker_err,
-                            body: Some(json!({
-                                (fields::TOPIC): topic,
-                                (fields::BROKER_URL): url,
+            };
+            let mut w = write.lock().await;
+            let _ = write_frame(&mut *w, &header, &[]).await;
+        });
+        Ok(())
+    }
+
+    /// Attach a consumer to a subscription dispatcher and start the delivery pump.
+    ///
+    /// Steps:
+    /// 1. Load topic (NotOwner / Unavailable → SubscribeSuccess with no body).
+    /// 2. Assign `consumerId` if `0`; reject duplicate with ConsumerBusy.
+    /// 3. Ensure subscription (mode mismatch → IncompatibleSubscriptionMode; other → Unavailable).
+    /// 4. Build ConsumerState, subscribe dispatcher, spawn MESSAGE writer; reply SubscribeSuccess.
+    async fn on_subscribe(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let topic = body_str(&body, fields::TOPIC, "");
+        let sub = body_str(&body, fields::SUBSCRIPTION, defaults::SUBSCRIPTION);
+        let mode = body_str(&body, fields::MODE, modes::EXCLUSIVE);
+        let initial = body_str(&body, fields::INITIAL_POSITION, initial_position::EARLIEST);
+        let mut cid = body_u64(&body, fields::CONSUMER_ID);
+        let req_id = fr.header.request_id;
+
+        // 解析主题名称
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        // 获取或加载主题运行时
+        let rt = match self.get_or_load_topic(&tn).await {
+            Ok(rt) => rt,
+            Err(e) => {
+                return sess
+                    .write_header(&wire_reply(
+                        types::SUBSCRIBE_SUCCESS,
+                        req_id,
+                        Some(load_topic_err(&e)),
+                        None,
+                    ))
+                    .await;
+            }
+        };
+
+        cid = sess.take_consumer_id(cid);
+        let broker_err = if sess.consumers.contains_key(&cid) {
+            Some(err::CONSUMER_BUSY)
+        } else {
+            // 创建订阅
+            let sub_rt = match self
+                .get_or_create_subscription(&rt, sub, mode, initial)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) if e.to_string().contains(fail::MODE_MISMATCH) => {
+                    return sess
+                        .write_header(&wire_reply(
+                            types::SUBSCRIBE_SUCCESS,
+                            req_id,
+                            Some(err::INCOMPATIBLE_SUBSCRIPTION_MODE),
+                            Some(json!({
+                                (fields::CONSUMER_ID): cid,
+                                (fields::SUBSCRIPTION): sub,
                             })),
-                        },
-                        &[],
-                    )
-                    .await?;
+                        ))
+                        .await;
                 }
-                types::PRODUCER => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let topic = body.get(fields::TOPIC).and_then(|v| v.as_str()).unwrap_or("");
-                    let name = body
-                        .get(fields::PRODUCER_NAME)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let idem = body
-                        .get(fields::ENABLE_IDEMPOTENCY)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let mut pid = body
-                        .get(fields::PRODUCER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let broker_err = match TopicName::parse(topic) {
-                        Ok(tn) => match self.get_or_load_topic(&tn).await {
-                            Ok(_) => None,
-                            Err(e) if e.to_string().contains(fail::NOT_OWNER) => Some(err::NOT_OWNER),
-                            Err(_) => Some(err::UNAVAILABLE),
-                        },
-                        Err(_) => Some(err::INVALID_FRAME),
-                    };
-                    let mut broker_err = broker_err;
-                    if broker_err.is_none() {
-                        if pid == 0 {
-                            pid = next_prod;
-                            next_prod += 1;
-                        }
-                        // putIfAbsent: same connection must not reuse producerId.
-                        if producers.contains_key(&pid) {
-                            broker_err = Some(err::PRODUCER_BUSY);
-                        } else {
-                            producers.insert(pid, (topic.into(), name.into(), idem));
-                            if pid >= next_prod {
-                                next_prod = pid + 1;
-                            }
-                        }
-                    }
-                    let mut w = write.lock().await;
-                    write_frame(
-                        &mut *w,
-                        &Header {
-                            type_: types::PRODUCER_SUCCESS.into(),
-                            request_id: fr.header.request_id,
-                            correlation: None,
-                            broker_err: broker_err.map(str::to_string),
-                            body: Some(json!({
-                                (fields::PRODUCER_ID): pid,
-                                (fields::PRODUCER_NAME): name,
+                Err(_) => {
+                    return sess
+                        .write_header(&wire_reply(
+                            types::SUBSCRIBE_SUCCESS,
+                            req_id,
+                            Some(err::UNAVAILABLE),
+                            None,
+                        ))
+                        .await;
+                }
+            };
+
+            let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
+            let priority = body_i64(&body, fields::PRIORITY) as i32;
+            let key_ranges = parse_key_ranges(body.get(fields::KEY_RANGES));
+            // 创建消费者状态
+            let cs = Arc::new(Mutex::new(ConsumerState {
+                id: cid,
+                sub: sub.into(),
+                permits: 0,
+                tx,
+                read: Position {
+                    ledger_id: 0,
+                    entry_id: -1,
+                },
+                mode: mode.into(),
+                started: false,
+                priority,
+                key_ranges,
+            }));
+
+            // 订阅消费者
+            if sub_rt.disp.subscribe(Arc::clone(&cs)).is_err() {
+                Some(err::CONSUMER_BUSY)
+            } else {
+                // 插入消费者ID
+                sess.consumers
+                    .insert(cid, (topic.into(), sub.to_string(), Arc::clone(&cs)));
+                // 记录消费者ID
+                sess.note_consumer_id(cid);
+                let write = Arc::clone(&sess.write);
+                // 启动消费者消息写入
+                tokio::spawn(async move {
+                    while let Some(d) = rx.recv().await {
+                        let header = wire_reply(
+                            types::MESSAGE,
+                            0,
+                            None,
+                            Some(json!({
+                                (fields::CONSUMER_ID): cid,
+                                (fields::LEDGER_ID): d.ledger_id,
+                                (fields::ENTRY_ID): d.entry_id,
+                                (fields::REDELIVERY): d.redelivery,
                             })),
-                        },
-                        &[],
-                    )
-                    .await?;
-                }
-                types::SEND => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let pid = body
-                        .get(fields::PRODUCER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let seq = body
-                        .get(fields::SEQUENCE_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let req_id = fr.header.request_id;
-                    let (topic, name, idem) = producers
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let payload = fr.payload;
-                    let b = Arc::clone(&self);
-                    let write = Arc::clone(&write);
-                    let permit = send_limit.clone().acquire_owned().await?;
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let out = b.produce(&topic, &name, seq, idem, &payload).await;
+                        );
                         let mut w = write.lock().await;
-                        match out {
-                            Ok((lid, eid)) => {
-                                let _ = write_frame(
-                                    &mut *w,
-                                    &Header {
-                                        type_: types::SEND_RECEIPT.into(),
-                                        request_id: req_id,
-                                        correlation: None,
-                                        broker_err: None,
-                                        body: Some(json!({
-                                            (fields::PRODUCER_ID): pid,
-                                            (fields::SEQUENCE_ID): seq,
-                                            (fields::LEDGER_ID): lid,
-                                            (fields::ENTRY_ID): eid,
-                                        })),
-                                    },
-                                    &[],
-                                )
-                                .await;
+                        let _ = write_frame(&mut *w, &header, &d.payload).await;
+                    }
+                });
+                None
+            }
+        };
+
+        // 写入订阅成功
+        sess.write_header(&wire_reply(
+            types::SUBSCRIBE_SUCCESS,
+            req_id,
+            broker_err,
+            Some(json!({ (fields::CONSUMER_ID): cid })),
+        ))
+        .await
+    }
+
+    /// Credit Flow permits to the consumer's subscription dispatcher.
+    ///
+    /// Steps: resolve consumer → load topic/sub → `Dispatcher::flow`; missing state is a no-op.
+    async fn on_flow(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let cid = body_u64(&body, fields::CONSUMER_ID);
+        let permits = body_i64(&body, fields::PERMITS) as i32;
+        let Some((topic, sub, cs)) = sess.consumers.get(&cid) else {
+            return Ok(());
+        };
+        let Ok(tn) = TopicName::parse(topic) else {
+            return Ok(());
+        };
+        let Ok(rt) = self.get_or_load_topic(&tn).await else {
+            return Ok(());
+        };
+        if let Some(sr) = rt.get_sub(sub) {
+            sr.disp.flow(cs, permits);
+        }
+        Ok(())
+    }
+
+    /// Negative-ack: re-read entry and ask dispatcher to redeliver or DLQ-append.
+    ///
+    /// Steps:
+    /// 1. Resolve consumer / topic / subscription; missing state is a no-op.
+    /// 2. Read the nacked entry; ask dispatcher to redeliver.
+    /// 3. On max redeliveries, produce the payload to `{topic}-dlq`.
+    async fn on_nack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let cid = body_u64(&body, fields::CONSUMER_ID);
+        let Some((topic, sub, _cs)) = sess.consumers.get(&cid).cloned() else {
+            return Ok(());
+        };
+        let Ok(tn) = TopicName::parse(&topic) else {
+            return Ok(());
+        };
+        let Ok(rt) = self.get_or_load_topic(&tn).await else {
+            return Ok(());
+        };
+        let Some(sr) = rt.get_sub(&sub) else {
+            return Ok(());
+        };
+
+        let lid = body_u64(&body, fields::LEDGER_ID);
+        let eid = body_u64(&body, fields::ENTRY_ID);
+        let prev = body_u64(&body, fields::REDELIVERY) as u32;
+        let Ok(payload) = rt.ml.read_entry(lid, eid).await else {
+            return Ok(());
+        };
+        let d = Delivered {
+            ledger_id: lid,
+            entry_id: eid,
+            payload: payload.clone(),
+            redelivery: prev,
+        };
+        if let Err(dead) = sr
+            .disp
+            .nack_redeliver(d, crate::dispatcher::DEFAULT_MAX_REDELIVERIES)
+        {
+            let dlq = format!("{}{DLQ_TOPIC_SUFFIX}", tn.as_str());
+            let _ = self
+                .produce(&dlq, DLQ_PRODUCER_NAME, dead.entry_id, false, &dead.payload)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Enqueue cumulative/individual acks into [`CursorFlusher`] and clear Shared pending.
+    ///
+    /// Steps:
+    /// 1. Resolve consumer / topic / subscription when present (missing state skips enqueue).
+    /// 2. Enqueue cumulative and/or individual positions; clear Shared pending for individuals.
+    /// 3. Always reply AckResponse for the request id.
+    async fn on_ack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        let body = frame_body(fr);
+        let cid = body_u64(&body, fields::CONSUMER_ID);
+
+        if let Some((topic, sub, _cs)) = sess.consumers.get(&cid).cloned() {
+            if let Ok(tn) = TopicName::parse(&topic) {
+                if let Ok(rt) = self.get_or_load_topic(&tn).await {
+                    let sr = rt.get_sub(&sub);
+                    if let Some(cum) = body.get(fields::CUMULATIVE) {
+                        self.flush.enqueue(
+                            &tn.tenant,
+                            &tn.namespace,
+                            &tn.topic,
+                            &sub,
+                            position_from_json(cum),
+                        );
+                    }
+                    if let Some(inds) = body.get(fields::INDIVIDUAL).and_then(|v| v.as_array()) {
+                        for ind in inds {
+                            let pos = position_from_json(ind);
+                            if let Some(sr) = &sr {
+                                sr.disp.ack_individual_pending(pos.clone());
                             }
-                            Err(e) => {
-                                let code = if e.to_string().contains(fail::NOT_OWNER) {
-                                    err::NOT_OWNER
-                                } else if e.to_string().contains(fail::DRAINING) {
-                                    err::UNAVAILABLE
-                                } else if e.to_string().contains(fail::QUOTA) {
-                                    err::QUOTA_EXCEEDED
-                                } else {
-                                    err::UNAVAILABLE
-                                };
-                                let _ = write_frame(
-                                    &mut *w,
-                                    &Header {
-                                        type_: types::SEND_ERROR.into(),
-                                        request_id: req_id,
-                                        correlation: None,
-                                        broker_err: Some(code.into()),
-                                        body: Some(json!({
-                                            (fields::PRODUCER_ID): pid,
-                                            (fields::SEQUENCE_ID): seq,
-                                            (fields::CODE): code,
-                                            (fields::MESSAGE): e.to_string(),
-                                        })),
-                                    },
-                                    &[],
-                                )
-                                .await;
-                            }
-                        }
-                    });
-                }
-                types::SUBSCRIBE => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let topic = body.get(fields::TOPIC).and_then(|v| v.as_str()).unwrap_or("");
-                    let sub = body
-                        .get(fields::SUBSCRIPTION)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(defaults::SUBSCRIPTION);
-                    let mode = body
-                        .get(fields::MODE)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(modes::EXCLUSIVE);
-                    let initial = body
-                        .get(fields::INITIAL_POSITION)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(initial_position::EARLIEST);
-                    let mut cid = body
-                        .get(fields::CONSUMER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
-                    match self.get_or_load_topic(&tn).await {
-                        Ok(rt) => {
-                            if cid == 0 {
-                                cid = next_cons;
-                                next_cons += 1;
-                            }
-                            let broker_err = if consumers.contains_key(&cid) {
-                                Some(err::CONSUMER_BUSY)
-                            } else {
-                                let sub_rt = match self
-                                    .get_or_create_subscription(&rt, sub, mode, initial)
-                                    .await
-                                {
-                                    Ok(s) => s,
-                                    Err(e) if e.to_string().contains(fail::MODE_MISMATCH) => {
-                                        // Mode conflict for existing subscription.
-                                        let mut w = write.lock().await;
-                                        write_frame(
-                                            &mut *w,
-                                            &Header {
-                                                type_: types::SUBSCRIBE_SUCCESS.into(),
-                                                request_id: fr.header.request_id,
-                                                correlation: None,
-                                                broker_err: Some(
-                                                    err::INCOMPATIBLE_SUBSCRIPTION_MODE.into(),
-                                                ),
-                                                body: Some(json!({
-                                                    (fields::CONSUMER_ID): cid,
-                                                    (fields::SUBSCRIPTION): sub,
-                                                })),
-                                            },
-                                            &[],
-                                        )
-                                        .await?;
-                                        continue;
-                                    }
-                                    Err(_) => {
-                                        let mut w = write.lock().await;
-                                        write_frame(
-                                            &mut *w,
-                                            &Header {
-                                                type_: types::SUBSCRIBE_SUCCESS.into(),
-                                                request_id: fr.header.request_id,
-                                                correlation: None,
-                                                broker_err: Some(err::UNAVAILABLE.into()),
-                                                body: None,
-                                            },
-                                            &[],
-                                        )
-                                        .await?;
-                                        continue;
-                                    }
-                                };
-                                let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
-                                let priority = body
-                                    .get(fields::PRIORITY)
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(0) as i32;
-                                let key_ranges = body
-                                    .get(fields::KEY_RANGES)
-                                    .and_then(|v| v.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|r| {
-                                                let from = r
-                                                    .get(fields::FROM)
-                                                    .and_then(|v| v.as_u64())?
-                                                    as u32;
-                                                let to = r
-                                                    .get(fields::TO)
-                                                    .and_then(|v| v.as_u64())?
-                                                    as u32;
-                                                Some((from, to))
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let cs = Arc::new(Mutex::new(ConsumerState {
-                                    id: cid,
-                                    sub: sub.into(),
-                                    permits: 0,
-                                    tx,
-                                    read: Position {
-                                        ledger_id: 0,
-                                        entry_id: -1,
-                                    },
-                                    mode: mode.into(),
-                                    started: false,
-                                    priority,
-                                    key_ranges,
-                                }));
-                                if sub_rt.disp.subscribe(Arc::clone(&cs)).is_err() {
-                                    Some(err::CONSUMER_BUSY)
-                                } else {
-                                    consumers.insert(
-                                        cid,
-                                        (topic.into(), sub.to_string(), Arc::clone(&cs)),
-                                    );
-                                    if cid >= next_cons {
-                                        next_cons = cid + 1;
-                                    }
-                                    let w2 = Arc::clone(&write);
-                                    tokio::spawn(async move {
-                                        while let Some(d) = rx.recv().await {
-                                            let mut w = w2.lock().await;
-                                            let _ = write_frame(
-                                                &mut *w,
-                                                &Header {
-                                                    type_: types::MESSAGE.into(),
-                                                    request_id: 0,
-                                                    correlation: None,
-                                                    broker_err: None,
-                                                    body: Some(json!({
-                                                        (fields::CONSUMER_ID): cid,
-                                                        (fields::LEDGER_ID): d.ledger_id,
-                                                        (fields::ENTRY_ID): d.entry_id,
-                                                        (fields::REDELIVERY): d.redelivery,
-                                                    })),
-                                                },
-                                                &d.payload,
-                                            )
-                                            .await;
-                                        }
-                                    });
-                                    None
-                                }
-                            };
-                            let mut w = write.lock().await;
-                            write_frame(
-                                &mut *w,
-                                &Header {
-                                    type_: types::SUBSCRIBE_SUCCESS.into(),
-                                    request_id: fr.header.request_id,
-                                    correlation: None,
-                                    broker_err: broker_err.map(str::to_string),
-                                    body: Some(json!({ (fields::CONSUMER_ID): cid })),
-                                },
-                                &[],
-                            )
-                            .await?;
-                        }
-                        Err(e) => {
-                            let code = if e.to_string().contains(fail::NOT_OWNER) {
-                                err::NOT_OWNER
-                            } else {
-                                err::UNAVAILABLE
-                            };
-                            let mut w = write.lock().await;
-                            write_frame(
-                                &mut *w,
-                                &Header {
-                                    type_: types::SUBSCRIBE_SUCCESS.into(),
-                                    request_id: fr.header.request_id,
-                                    correlation: None,
-                                    broker_err: Some(code.into()),
-                                    body: None,
-                                },
-                                &[],
-                            )
-                            .await?;
+                            self.flush.enqueue_individual(
+                                &tn.tenant,
+                                &tn.namespace,
+                                &tn.topic,
+                                &sub,
+                                pos,
+                            );
                         }
                     }
-                }
-                types::FLOW => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let cid = body
-                        .get(fields::CONSUMER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let permits = body
-                        .get(fields::PERMITS)
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32;
-                    if let Some((topic, sub, cs)) = consumers.get(&cid) {
-                        if let Ok(tn) = TopicName::parse(topic) {
-                            if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                if let Some(sr) = rt.get_sub(sub) {
-                                    sr.disp.flow(cs, permits);
-                                }
-                            }
-                        }
-                    }
-                }
-                types::NACK => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let cid = body
-                        .get(fields::CONSUMER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if let Some((topic, sub, _cs)) = consumers.get(&cid) {
-                        if let Ok(tn) = TopicName::parse(topic) {
-                            if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                if let Some(sr) = rt.get_sub(sub) {
-                                    let lid = body
-                                        .get(fields::LEDGER_ID)
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let eid = body
-                                        .get(fields::ENTRY_ID)
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let prev = body
-                                        .get(fields::REDELIVERY)
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0) as u32;
-                                    // Best-effort re-read for redelivery payload.
-                                    if let Ok(payload) = rt.ml.read_entry(lid, eid).await {
-                                        let d = Delivered {
-                                            ledger_id: lid,
-                                            entry_id: eid,
-                                            payload: payload.clone(),
-                                            redelivery: prev,
-                                        };
-                                        match sr.disp.nack_redeliver(
-                                            d,
-                                            crate::dispatcher::DEFAULT_MAX_REDELIVERIES,
-                                        ) {
-                                            Ok(()) => {}
-                                            Err(dead) => {
-                                                // DLQ stub: append to `{topic}-dlq` (design 18 M2).
-                                                let dlq = format!("{}-dlq", tn.as_str());
-                                                let _ = self
-                                                    .produce(
-                                                        &dlq,
-                                                        "dlq",
-                                                        dead.entry_id,
-                                                        false,
-                                                        &dead.payload,
-                                                    )
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                types::ACK => {
-                    let body = fr.header.body.clone().unwrap_or(json!({}));
-                    let cid = body
-                        .get(fields::CONSUMER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if let Some((topic, sub, _cs)) = consumers.get(&cid) {
-                        if let Ok(tn) = TopicName::parse(topic) {
-                            if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                let sr = rt.get_sub(sub);
-                                if let Some(cum) = body.get(fields::CUMULATIVE) {
-                                    let pos = Position {
-                                        ledger_id: cum
-                                            .get(fields::LEDGER_ID)
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0),
-                                        entry_id: cum
-                                            .get(fields::ENTRY_ID)
-                                            .and_then(|v| v.as_i64())
-                                            .unwrap_or(0),
-                                    };
-                                    // Memory enqueue only; Meta CAS is coalesced (~50ms).
-                                    self.flush.enqueue(
-                                        &tn.tenant,
-                                        &tn.namespace,
-                                        &tn.topic,
-                                        sub,
-                                        pos,
-                                    );
-                                }
-                                if let Some(inds) =
-                                    body.get(fields::INDIVIDUAL).and_then(|v| v.as_array())
-                                {
-                                    for ind in inds {
-                                        let pos = Position {
-                                            ledger_id: ind
-                                                .get(fields::LEDGER_ID)
-                                                .and_then(|v| v.as_u64())
-                                                .unwrap_or(0),
-                                            entry_id: ind
-                                                .get(fields::ENTRY_ID)
-                                                .and_then(|v| v.as_i64())
-                                                .unwrap_or(0),
-                                        };
-                                        if let Some(sr) = &sr {
-                                            sr.disp.ack_individual_pending(pos.clone());
-                                        }
-                                        self.flush.enqueue_individual(
-                                            &tn.tenant,
-                                            &tn.namespace,
-                                            &tn.topic,
-                                            sub,
-                                            pos,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut w = write.lock().await;
-                    write_frame(
-                        &mut *w,
-                        &Header {
-                            type_: types::ACK_RESPONSE.into(),
-                            request_id: fr.header.request_id,
-                            correlation: None,
-                            broker_err: None,
-                            body: Some(json!({ (fields::CONSUMER_ID): cid })),
-                        },
-                        &[],
-                    )
-                    .await?;
-                }
-                _ => {
-                    let mut w = write.lock().await;
-                    write_frame(
-                        &mut *w,
-                        &Header {
-                            type_: fr.header.type_.clone(),
-                            request_id: fr.header.request_id,
-                            correlation: None,
-                            broker_err: Some(err::UNSUPPORTED_VERSION.into()),
-                            body: None,
-                        },
-                        &[],
-                    )
-                    .await?;
                 }
             }
         }
-        }.await;
 
-        // Detach consumers from subscription dispatchers (wire ids are connection-local).
-        for (_, (topic, sub, cs)) in consumers.drain() {
+        sess.write_header(&wire_reply(
+            types::ACK_RESPONSE,
+            fr.header.request_id,
+            None,
+            Some(json!({ (fields::CONSUMER_ID): cid })),
+        ))
+        .await
+    }
+
+    /// Echo UnsupportedVersion for unrecognized frame types.
+    async fn on_unsupported(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
+        sess.write_header(&wire_reply(
+            fr.header.type_.as_str(),
+            fr.header.request_id,
+            Some(err::UNSUPPORTED_VERSION),
+            None,
+        ))
+        .await
+    }
+
+    /// Detach all connection-local consumers from their subscription dispatchers.
+    fn detach_conn_consumers(self: &Arc<Self>, sess: &mut ConnSession) {
+        for (_, (topic, sub, cs)) in sess.consumers.drain() {
             if let Ok(tn) = TopicName::parse(&topic) {
                 let key = tn.as_str();
                 if let Some(rt) = self.topics.lock().get(&key).cloned() {
@@ -2233,7 +2142,171 @@ impl Broker {
                 }
             }
         }
-        result
+    }
+}
+
+/// Connection-scoped producer/consumer maps and the shared write half.
+struct ConnSession {
+    write: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    /// producerId → (topic, producer_name, idempotent).
+    producers: HashMap<u64, (String, String, bool)>,
+    /// consumerId → (topic, subscription, state).
+    consumers: HashMap<u64, (String, String, Arc<Mutex<ConsumerState>>)>,
+    next_prod: u64,
+    next_cons: u64,
+    send_limit: Arc<tokio::sync::Semaphore>,
+}
+
+impl ConnSession {
+    /// Build a fresh session: empty id maps and `OM_SEND_PIPELINE` (default 64) semaphore.
+    fn new(w: tokio::net::tcp::OwnedWriteHalf) -> Self {
+        let pipeline = std::env::var(wire_env::SEND_PIPELINE)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        Self {
+            write: Arc::new(tokio::sync::Mutex::new(w)),
+            producers: HashMap::new(),
+            consumers: HashMap::new(),
+            next_prod: 1,
+            next_cons: 1,
+            send_limit: Arc::new(tokio::sync::Semaphore::new(pipeline)),
+        }
+    }
+
+    /// Lock the write half and send a header-only frame.
+    async fn write_header(&self, h: &Header) -> anyhow::Result<()> {
+        let mut w = self.write.lock().await;
+        write_frame(&mut *w, h, &[]).await?;
+        Ok(())
+    }
+
+    /// Return `requested`, or the next auto id when the client sends `0` (bumps `next_prod`).
+    fn take_producer_id(&mut self, requested: u64) -> u64 {
+        if requested == 0 {
+            let id = self.next_prod;
+            self.next_prod += 1;
+            id
+        } else {
+            requested
+        }
+    }
+
+    /// After a successful producer registration, advance `next_prod` past an explicit id.
+    fn note_producer_id(&mut self, pid: u64) {
+        if pid >= self.next_prod {
+            self.next_prod = pid + 1;
+        }
+    }
+
+    /// Return `requested`, or the next auto id when the client sends `0` (bumps `next_cons`).
+    fn take_consumer_id(&mut self, requested: u64) -> u64 {
+        if requested == 0 {
+            let id = self.next_cons;
+            self.next_cons += 1;
+            id
+        } else {
+            requested
+        }
+    }
+
+    /// After a successful consumer attach, advance `next_cons` past an explicit id.
+    fn note_consumer_id(&mut self, cid: u64) {
+        if cid >= self.next_cons {
+            self.next_cons = cid + 1;
+        }
+    }
+}
+
+/// Dead-letter topic suffix and producer name used after max nack redeliveries.
+const DLQ_TOPIC_SUFFIX: &str = "-dlq";
+const DLQ_PRODUCER_NAME: &str = "dlq";
+
+/// Clone frame body JSON, or `{}` when absent.
+fn frame_body(fr: &Frame) -> Value {
+    fr.header.body.clone().unwrap_or(json!({}))
+}
+
+/// Read a string field from a JSON body, or `default` when missing/non-string.
+fn body_str<'a>(body: &'a Value, key: &str, default: &'a str) -> &'a str {
+    body.get(key).and_then(|v| v.as_str()).unwrap_or(default)
+}
+
+/// Read a u64 field from a JSON body, or `0` when missing/non-number.
+fn body_u64(body: &Value, key: &str) -> u64 {
+    body.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// Read an i64 field from a JSON body, or `0` when missing/non-number.
+fn body_i64(body: &Value, key: &str) -> i64 {
+    body.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// Read a bool field from a JSON body, or `false` when missing/non-bool.
+fn body_bool(body: &Value, key: &str) -> bool {
+    body.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Build a correlation-free response [`Header`] for connection handlers.
+fn wire_reply(
+    type_: impl Into<String>,
+    request_id: u64,
+    broker_err: Option<&str>,
+    body: Option<Value>,
+) -> Header {
+    Header {
+        type_: type_.into(),
+        request_id,
+        correlation: None,
+        broker_err: broker_err.map(str::to_string),
+        body,
+    }
+}
+
+/// Map topic-load failures to wire `broker_err` tokens (NotOwner vs Unavailable).
+fn load_topic_err(e: &anyhow::Error) -> &'static str {
+    if e.to_string().contains(fail::NOT_OWNER) {
+        err::NOT_OWNER
+    } else {
+        err::UNAVAILABLE
+    }
+}
+
+/// Map produce failures to wire `broker_err` / body `code` tokens.
+fn send_fail_code(e: &anyhow::Error) -> &'static str {
+    let s = e.to_string();
+    if s.contains(fail::NOT_OWNER) {
+        err::NOT_OWNER
+    } else if s.contains(fail::DRAINING) {
+        err::UNAVAILABLE
+    } else if s.contains(fail::QUOTA) {
+        err::QUOTA_EXCEEDED
+    } else {
+        err::UNAVAILABLE
+    }
+}
+
+/// Parse Key_Shared sticky ranges from Subscribe body `keyRanges`.
+///
+/// Steps: treat missing/non-array as empty; map each `{from,to}` object to a u32 pair.
+fn parse_key_ranges(v: Option<&Value>) -> Vec<(u32, u32)> {
+    let Some(arr) = v.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|r| {
+            let from = r.get(fields::FROM).and_then(|v| v.as_u64())? as u32;
+            let to = r.get(fields::TO).and_then(|v| v.as_u64())? as u32;
+            Some((from, to))
+        })
+        .collect()
+}
+
+/// Build a [`Position`] from cumulative/individual ack JSON object.
+fn position_from_json(v: &Value) -> Position {
+    Position {
+        ledger_id: body_u64(v, fields::LEDGER_ID),
+        entry_id: body_i64(v, fields::ENTRY_ID),
     }
 }
 
