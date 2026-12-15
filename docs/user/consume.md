@@ -50,9 +50,14 @@ Subscribe(topic, subscription, mode, initialPosition)
 |---|---|
 | Ack | 确认处理完成；位点可前移 / 记入 individual 集合 |
 | 未 Ack 断连 | 消息可对其他消费者重投（Shared）或对同一 cursor 重投（Exclusive/Failover） |
-| Nack / ackTimeout | 若 SDK 支持：进入重投；可能换 Consumer（Shared） |
+| Nack | Broker 入重投队列；超过上限后写入 `{topic}-dlq`（旁路 topic） |
+| ackTimeout | SDK 侧超时后发 Nack；Broker 以 Nack 路径重投 |
+
+**Ack 持久化**：Broker 会合并刷 CursorStore（约数十 ms）。进程在刷盘前崩溃时，已内存 Ack 的区间可能重投 → **至少一次**。Unload/Drain 会强制刷盘。
 
 **at-least-once**：业务处理须可承受重复，或依赖生产幂等 + 业务去重键。
+
+**多 subscription**：同一 topic 上各组 **各收全量、独立 cursor**；Exclusive busy 只约束同一 subscription。
 
 ## 5. Failover 注意
 

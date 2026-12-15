@@ -131,16 +131,23 @@ Value BrokerNode {
 
 Bookie 注册 / 磁盘水位 / READONLY → **open-ledger** registry（选 ensemble 由 open-ledger Client 完成）。
 
-### SchemaStore（占位）
+### SchemaStore（L3：Admin 可注册/查询；默认不强制校验 Produce）
 
 ```text
-Key:   "sch/{tenant}/{namespace}/{topic}"
+Key:   "schema/{tenant}/{namespace}/{topic}"   // om_metadata::schema_key
 
 Value: SchemaValue {
-  versions: []{ version: int32, type: string, schemaData: bytes, ts: int64 }
-  compatibility: BACKWARD|FORWARD|FULL|NONE
+  typeName: string,   // e.g. Bytes | Json | Avro
+  data:     string,   // definition as provided by Admin
+  version:  uint64    // monotonic on put
 }
+
+Admin:
+  PUT /admin/v1/topics/{tenant}/{ns}/{topic}/schema?type=…&data=…
+  GET /admin/v1/topics/{tenant}/{ns}/{topic}/schema
 ```
+
+兼容策略（BACKWARD/…）与 Produce 强制校验：**未启用**（避免破坏现有客户端）；另开里程碑。
 
 ### 路由表（集群级配置，非业务热点）
 

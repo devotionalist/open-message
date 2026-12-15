@@ -37,6 +37,7 @@ pub mod types {
     pub const ACK: &str = "Ack";
     pub const ACK_CUMULATIVE: &str = "AckCumulative";
     pub const ACK_RESPONSE: &str = "AckResponse";
+    pub const NACK: &str = "Nack";
     pub const MESSAGE: &str = "Message";
 }
 
@@ -53,6 +54,8 @@ pub mod err {
     pub const PRODUCER_BUSY: &str = "ProducerBusy";
     pub const INVALID_FRAME: &str = "InvalidFrame";
     pub const UNSUPPORTED_VERSION: &str = "UnsupportedVersion";
+    /// Subscribe mode does not match the existing subscription.
+    pub const INCOMPATIBLE_SUBSCRIPTION_MODE: &str = "IncompatibleSubscriptionMode";
 }
 
 /// Shared process environment variable names used by clients / proxy / tools.
@@ -116,9 +119,16 @@ pub mod fields {
     pub const PERMITS: &str = "permits";
     pub const CUMULATIVE: &str = "cumulative";
     pub const INDIVIDUAL: &str = "individual";
+    pub const INITIAL_POSITION: &str = "initialPosition";
     pub const CODE: &str = "code";
     pub const MESSAGE: &str = "message";
     pub const REDELIVERY: &str = "redelivery";
+}
+
+/// Subscribe `initialPosition` string values (design 04 / 21).
+pub mod initial_position {
+    pub const EARLIEST: &str = "Earliest";
+    pub const LATEST: &str = "Latest";
 }
 
 /// Framing / I/O errors.

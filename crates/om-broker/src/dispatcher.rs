@@ -1,7 +1,7 @@
-//! Exclusive / Failover / Shared / Key_Shared dispatch (same rules as the Go broker).
+//! Exclusive / Failover / Shared / Key_Shared dispatch (Pulsar-aligned).
 //!
-//! One dispatcher per loaded topic reads the managed-ledger chain, applies flow
-//! permits, and pushes [`Delivered`] entries to the chosen consumer channel.
+//! **One [`Dispatcher`] = one subscription** on a topic's [`ManagedLedger`].
+//! A topic may host many subscriptions; each has its own dispatcher + cursor.
 //!
 //! Wire `consumerId` is connection-scoped (Pulsar-style). The dispatcher indexes
 //! consumers by [`Arc`] identity so two connections may reuse the same wire id.
@@ -21,7 +21,12 @@ pub struct Delivered {
     pub ledger_id: u64,
     pub entry_id: u64,
     pub payload: Vec<u8>,
+    /// How many times this entry has been redelivered (Nack / timeout); DLQ when ≥ max.
+    pub redelivery: u32,
 }
+
+/// Default max redeliveries before DLQ stub (design 18 M2).
+pub const DEFAULT_MAX_REDELIVERIES: u32 = 16;
 
 /// Per-consumer flow/cursor state held under a mutex inside the dispatcher.
 pub struct ConsumerState {
@@ -44,6 +49,7 @@ pub struct ConsumerState {
 
 /// Dispatcher runtime: ordered consumer Arcs for selection (not keyed by wire id).
 struct DispState {
+    /// Fixed at construction (subscription type); not changed by later consumers.
     mode: String,
     /// Subscribe order; `active` / `rr` index into this list.
     cons: Vec<Arc<Mutex<ConsumerState>>>,
@@ -53,6 +59,11 @@ struct DispState {
     rr: usize,
     /// Unacked individual entries for Shared / Key_Shared.
     pending: HashMap<u64, HashSet<u64>>,
+    /// Subscription read head (markDelete); next dispatch is after this position.
+    read_head: Position,
+    read_started: bool,
+    /// Nack / ackTimeout redelivery queue (front first).
+    redelivery: std::collections::VecDeque<Delivered>,
 }
 
 impl DispState {
@@ -101,19 +112,20 @@ impl DispState {
 ///
 /// Durable cursor writes go through [`crate::cursor_flush::CursorFlusher`], not this type.
 pub struct Dispatcher {
-    ml: Arc<ManagedLedger>,
-    state: Mutex<DispState>,
-    notify: tokio::sync::Notify,
-    stopped: std::sync::atomic::AtomicBool,
+    ml: Arc<ManagedLedger>,// 管理账本
+    state: Mutex<DispState>,// 状态
+    notify: tokio::sync::Notify,// 通知
+    stopped: std::sync::atomic::AtomicBool,// 停止
 }
 
 impl Dispatcher {
-    /// Purpose: Construct a dispatcher and spawn its background dispatch loop.
+    /// Purpose: Construct a per-subscription dispatcher and spawn its background loop.
     ///
     /// Steps:
-    /// 1. Default empty `mode` to `"Exclusive"`.
-    /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending set.
-    /// 3. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
+    /// 1. Default empty `mode` to `"Exclusive"`; mode is fixed for this subscription.
+    /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending/redelivery.
+    /// 3. Read head starts unset (`read_started=false`) until [`Self::seed_read_head`].
+    /// 4. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
     pub fn new(ml: Arc<ManagedLedger>, mode: &str) -> Arc<Self> {
         let d = Arc::new(Self {
             ml,
@@ -127,6 +139,12 @@ impl Dispatcher {
                 active: 0,
                 rr: 0,
                 pending: HashMap::new(),
+                read_head: Position {
+                    ledger_id: 0,
+                    entry_id: -1,
+                },
+                read_started: false,
+                redelivery: std::collections::VecDeque::new(),
             }),
             notify: tokio::sync::Notify::new(),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -134,6 +152,49 @@ impl Dispatcher {
         let d2 = Arc::clone(&d);
         tokio::spawn(async move { d2.loop_run().await });
         d
+    }
+
+    /// Subscription dispatch mode fixed at construction.
+    pub fn mode(&self) -> String {
+        self.state.lock().mode.clone()
+    }
+
+    /// Purpose: Seed the read head from CursorStore `markDelete` (Subscribe path).
+    ///
+    /// Steps:
+    /// 1. Under lock, set `read_head = mark` and `read_started = true` so the next
+    ///    entry is strictly after `mark` (entry_id+1, or ledger roll).
+    /// 2. Wake the loop.
+    ///
+    /// Call once when the subscription runtime is created / restored.
+    pub fn seed_read_head(&self, mark: Position) {
+        let mut st = self.state.lock();
+        st.read_head = mark;
+        st.read_started = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    /// Purpose: Re-queue a nacked / timed-out message, or signal DLQ when over the limit.
+    ///
+    /// Steps:
+    /// 1. Increment `d.redelivery`.
+    /// 2. If `redelivery > max_redeliveries`, return `Err(d)` so the caller can append to DLQ.
+    /// 3. Else push onto the redelivery deque and wake the loop.
+    ///
+    /// Returns `Ok(())` when queued; `Err(Delivered)` when the caller should DLQ.
+    pub fn nack_redeliver(
+        &self,
+        mut d: Delivered,
+        max_redeliveries: u32,
+    ) -> Result<(), Delivered> {
+        d.redelivery = d.redelivery.saturating_add(1);
+        if d.redelivery > max_redeliveries {
+            return Err(d);
+        }
+        self.state.lock().redelivery.push_back(d);
+        self.notify.notify_one();
+        Ok(())
     }
 
     /// Purpose: Stop the background loop (used on unload / drain).
@@ -152,23 +213,21 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Attach a consumer under the topic's subscription mode rules.
+    /// Purpose: Attach a consumer under this subscription's fixed mode rules.
     ///
     /// Steps:
-    /// 1. If this is the first consumer and it carries a mode string, adopt that mode.
-    /// 2. Exclusive: reject with `"busy"` when a consumer already exists; else set as sole active.
-    /// 3. Failover: append and recompute active via [`pick_active`] (lowest priority wins).
-    /// 4. Shared / Key_Shared: append without changing active selection.
-    /// 5. Unknown mode: replace the consumer set with this single consumer.
-    /// 6. Unlock, then wake the dispatch loop.
+    /// 1. Exclusive: reject with `"busy"` when a consumer already exists; else set as sole active.
+    /// 2. Failover: append and recompute active via [`pick_active`] (lowest priority wins).
+    /// 3. Shared / Key_Shared: append without changing active selection.
+    /// 4. Unknown mode: replace the consumer set with this single consumer.
+    /// 5. Unlock, then wake the dispatch loop.
+    ///
+    /// Mode is **not** changed here (set at [`Self::new`]). Caller must reject
+    /// incompatible Subscribe modes before calling.
     ///
     /// Note: identity is the `Arc`, not wire `consumerId` (Pulsar ServerCnx style).
     pub fn subscribe(&self, c: Arc<Mutex<ConsumerState>>) -> Result<(), &'static str> {
         let mut st = self.state.lock();
-        let mode_in = c.lock().mode.clone();
-        if st.is_empty() && !mode_in.is_empty() {
-            st.mode = mode_in;
-        }
         match st.mode.as_str() {
             modes::EXCLUSIVE => {
                 if !st.is_empty() {
@@ -247,18 +306,17 @@ impl Dispatcher {
         }
     }
 
-    /// Purpose: Deliver at most one managed-ledger entry to the mode-selected consumer.
+    /// Purpose: Deliver at most one entry (redelivery or ledger) to the mode-selected consumer.
     ///
     /// Steps:
-    /// 1. Under lock, ensure consumers exist and at least one has permits (Exclusive/Failover: active consumer).
-    /// 2. Snapshot the cursor head (`read` / `started`) from the active or first consumer.
-    /// 3. Load ledger id chain; compute next `(ledger_id, entry_id)`.
-    /// 4. Read the entry; on miss past end-of-ledger, advance to the next ledger id and retry once.
-    /// 5. Re-lock and pick the target consumer (Exclusive/Failover active, Key_Shared, Shared RR).
-    /// 6. Decrement a permit, mark started, update read cursor; Exclusive/Failover sync all; Shared tracks pending.
-    /// 7. `try_send` the [`Delivered`]; on full channel, spawn a blocking send.
+    /// 1. Under lock, ensure consumers exist and at least one has permits.
+    /// 2. Prefer a nack redelivery entry when the queue is non-empty.
+    /// 3. Else snapshot subscription `read_head`, load ledger chain, compute next position, read entry.
+    /// 4. Re-lock and pick the target consumer; decrement permit; advance `read_head` (ledger path only).
+    /// 5. Exclusive/Failover sync consumer `read`; Shared tracks `pending`.
+    /// 6. `try_send` [`Delivered`]; on full channel, spawn a blocking send.
     async fn dispatch_one(&self) -> bool {
-        let (read, started) = {
+        {
             let st = self.state.lock();
             if st.is_empty() {
                 return false;
@@ -278,48 +336,52 @@ impl Dispatcher {
                     }
                 }
             }
-            let base = if st.mode == modes::EXCLUSIVE || st.mode == modes::FAILOVER {
-                st.active_consumer()
-            } else {
-                st.get_at(0)
-            };
-            let Some(base) = base else {
-                return false;
-            };
-            let g = base.lock();
-            (g.read.clone(), g.started)
-        };
+        }
 
-        let ids = match self.ml.ledger_ids().await {
-            Ok(ids) if !ids.is_empty() => ids,
-            _ => return false,
-        };
-        let (mut lid, mut eid) = if !started {
-            (ids[0], 0u64)
+        let (lid, eid, payload, from_ledger, redelivery) = if let Some(d) = {
+            let mut st = self.state.lock();
+            st.redelivery.pop_front()
+        } {
+            (d.ledger_id, d.entry_id, d.payload, false, d.redelivery)
         } else {
-            (read.ledger_id, (read.entry_id + 1) as u64)
-        };
-        let payload = match self.ml.read_entry(lid, eid).await {
-            Ok(p) => p,
-            Err(_) => {
-                let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
-                let past = last >= 0 && (eid as i64) > last;
-                if !past {
-                    return false;
+            let (read, started) = {
+                let st = self.state.lock();
+                (st.read_head.clone(), st.read_started)
+            };
+            let ids = match self.ml.ledger_ids().await {
+                Ok(ids) if !ids.is_empty() => ids,
+                _ => return false,
+            };
+            let (mut lid, mut eid) = if !started {
+                (ids[0], 0u64)
+            } else if read.entry_id < 0 {
+                (read.ledger_id.max(ids[0]), 0u64)
+            } else {
+                (read.ledger_id, (read.entry_id + 1) as u64)
+            };
+            let payload = match self.ml.read_entry(lid, eid).await {
+                Ok(p) => p,
+                Err(_) => {
+                    let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+                    let past = last >= 0 && (eid as i64) > last;
+                    if !past {
+                        return false;
+                    }
+                    let Some(i) = ids.iter().position(|id| *id == lid) else {
+                        return false;
+                    };
+                    if i + 1 >= ids.len() {
+                        return false;
+                    }
+                    lid = ids[i + 1];
+                    eid = 0;
+                    match self.ml.read_entry(lid, eid).await {
+                        Ok(p) => p,
+                        Err(_) => return false,
+                    }
                 }
-                let Some(i) = ids.iter().position(|id| *id == lid) else {
-                    return false;
-                };
-                if i + 1 >= ids.len() {
-                    return false;
-                }
-                lid = ids[i + 1];
-                eid = 0;
-                match self.ml.read_entry(lid, eid).await {
-                    Ok(p) => p,
-                    Err(_) => return false,
-                }
-            }
+            };
+            (lid, eid, payload, true, 0u32)
         };
 
         let tx = {
@@ -333,11 +395,28 @@ impl Dispatcher {
                 _ => pick_shared(&mut st),
             };
             let Some(c) = chosen else {
+                // Put redelivery back if we could not deliver.
+                if !from_ledger {
+                    st.redelivery.push_front(Delivered {
+                        ledger_id: lid,
+                        entry_id: eid,
+                        payload,
+                        redelivery,
+                    });
+                }
                 return false;
             };
             let tx = {
                 let mut g = c.lock();
                 if g.permits <= 0 {
+                    if !from_ledger {
+                        st.redelivery.push_front(Delivered {
+                            ledger_id: lid,
+                            entry_id: eid,
+                            payload,
+                            redelivery,
+                        });
+                    }
                     return false;
                 }
                 g.permits -= 1;
@@ -348,20 +427,21 @@ impl Dispatcher {
                 };
                 g.tx.clone()
             };
+            let pos = Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            };
+            if from_ledger {
+                st.read_head = pos.clone();
+                st.read_started = true;
+            }
             if mode == modes::EXCLUSIVE || mode == modes::FAILOVER {
-                let pos = c.lock().read.clone();
                 for x in st.values() {
                     let mut g = x.lock();
                     g.started = true;
                     g.read = pos.clone();
                 }
-            } else if !st.is_empty() {
-                let pos = c.lock().read.clone();
-                if let Some(head) = st.get_at(0) {
-                    let mut g = head.lock();
-                    g.started = true;
-                    g.read = pos;
-                }
+            } else {
                 st.pending.entry(lid).or_default().insert(eid);
             }
             tx
@@ -370,6 +450,7 @@ impl Dispatcher {
             ledger_id: lid,
             entry_id: eid,
             payload,
+            redelivery,
         };
         if tx.try_send(d.clone()).is_err() {
             let tx2 = tx.clone();

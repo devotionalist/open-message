@@ -101,6 +101,21 @@ pub struct IdemValue {
     pub receipts: std::collections::HashMap<String, MsgId>,
 }
 
+/// Topic schema registry value (design/02 SchemaStore; Admin register/get).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaValue {
+    /// Schema type label (e.g. `Bytes`, `Json`, `Avro`); opaque to Broker unless enforce enabled.
+    #[serde(default)]
+    pub type_name: String,
+    /// Schema definition / payload (UTF-8 or base64 text as provided by Admin).
+    #[serde(default)]
+    pub data: String,
+    /// Monotonic schema version for the topic.
+    #[serde(default)]
+    pub version: u64,
+}
+
 /// Tenant registry entry (design/07 M1: roles + allowed clusters + optional quota hint).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

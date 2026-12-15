@@ -19,6 +19,8 @@ pub mod fail {
     pub const UNAVAILABLE: &str = "unavailable";
     pub const BUSY: &str = "busy";
     pub const TOPIC_NOT_READY: &str = "topic not ready";
+    /// Subscribe mode conflicts with an existing subscription.
+    pub const MODE_MISMATCH: &str = "mode mismatch";
     /// This broker is not the least-loaded candidate for an unowned bundle.
     pub const NOT_PREFERRED: &str = "not preferred";
 }
@@ -103,6 +105,8 @@ pub mod paths {
     pub const TOPIC_INTERNAL_STATS_SUFFIX: &str = "/internalStats";
     /// Topic admin path suffix for force-delete (skip trim wait).
     pub const TOPIC_FORCE_SUFFIX: &str = "/force";
+    /// Topic admin path suffix for SchemaStore register/get.
+    pub const TOPIC_SCHEMA_SUFFIX: &str = "/schema";
 }
 
 /// Topic `/stats` and `/internalStats` JSON field names (Admin).
@@ -158,6 +162,9 @@ pub mod admin {
     pub const LOADED: &str = "loaded";
     pub const DELETED: &str = "deleted";
     pub const CREATED: &str = "created";
+    pub const TYPE: &str = "type";
+    pub const DATA: &str = "data";
+    pub const VERSION: &str = "version";
     /// Remote target unknown / not Serving / missing admin_http.
     pub const REMOTE_UNAVAILABLE: &str = "remote broker unavailable";
     /// Nested `?broker=` forward refused (loop guard).

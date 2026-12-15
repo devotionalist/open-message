@@ -90,3 +90,10 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 - M1：Exclusive + Cumulative + 合并刷盘。  
 - M2：Failover + ack timeout。  
 - M3：Shared/Key_Shared + individual + 按 ledger 拆 ack 存储。
+
+### 8.1 实现状态
+
+- `ensure_cursor` + Subscribe `seed_read_head(markDelete)`；`initialPosition` Earliest|Latest。  
+- Ack → CursorFlusher ~50ms 合并；Unload/Drain `flush_now`。  
+- Shared：`cas_advance` **禁跳** individual 空洞；individual 另写 `cur/…/{sub}/l/{ledgerId}`（按 ledger 拆）。  
+- Wire `Nack` → 重投队列；超限 → `{topic}-dlq`。

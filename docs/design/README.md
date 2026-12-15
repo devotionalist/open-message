@@ -76,6 +76,14 @@ L4  28 →（开发 30 / 测试 31 / 运维 32 / 客户 33）→ 36
 | 04 | [04-cursor-subscription.md](./04-cursor-subscription.md) |
 | 07 | [07-multitenancy.md](./07-multitenancy.md) |
 | 18 | [18-dispatch-modes.md](./18-dispatch-modes.md) |
+| 40 | [40-nondurable-reader.md](./40-nondurable-reader.md)（**GAP**） |
+
+### C′ · 未冻结缺口（禁止直接实现）
+
+| 编号 | 文档 |
+|---|---|
+| 38 | [38-transactions.md](./38-transactions.md)（跨 topic 事务 **GAP**） |
+| 39 | [39-geo-replication.md](./39-geo-replication.md)（Geo **GAP**） |
 
 ### D · 客户端与入口
 

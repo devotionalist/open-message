@@ -123,6 +123,7 @@
 | **OL Client/Bookie/AR** | 无耐久闭环 | 存储权威与补副本 | Broker 内再造 AR |
 | **Ownership/Index/Cursor Store** | 状态随进程丢 | 外置可迁可分片 | Broker 本地权威盘 |
 | **Dispatcher** | 四模式无法统一 | 同日志多订阅语义 | 每模式一份存储 |
+| **Dispatcher per subscription**（非 per topic） | 多 sub 无法独立积压/模式；Exclusive busy 误伤整 topic | 一份 ML × N cursor；对齐 Pulsar PersistentSubscription；mode 固定在 sub 创建 | Topic 级单 Dispatcher（实现捷径，语义错误） |
 | **SDK** | 用户自写重试易错 | 默认重试+幂等字段 | 裸协议当默认 |
 | **Admin/LoadManager** | 只能杀进程迁主 | 受控 Unload/密度 | SSH 改 Meta |
 | **Console BFF + SPA** | 运维直连多 Broker Admin（CORS/token 散落）；或嵌进单 Broker 只见局部 | 聚合 Meta+Admin 画拓扑；统一反代；缺口显式 | 浏览器直连各 Admin；嵌进 Broker 冒充全集群面；编造未实现 API |

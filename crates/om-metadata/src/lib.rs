@@ -13,6 +13,7 @@ mod node;
 mod ns_policy;
 mod ownership;
 mod oxia_store;
+mod schema;
 mod tenant;
 mod types;
 
@@ -33,6 +34,7 @@ pub use node::*;
 pub use ns_policy::*;
 pub use ownership::*;
 pub use oxia_store::{OxiaKv, OxiaStore};
+pub use schema::*;
 pub use tenant::*;
 pub use types::*;
 
@@ -142,21 +144,49 @@ pub fn ownership_key(tenant: &str, ns: &str, bundle_id: &str) -> String {
 pub fn index_key(tenant: &str, ns: &str, topic: &str) -> String {
     format!("{}/{tenant}/{ns}/{topic}", meta_kv::IDX)
 }
+/// Per-ledger individual ack set key (design 04 M3: AckSet split by user ledger).
+///
+/// Steps: format `cur/{tenant}/{ns}/{topic}/{sub}/l/{ledger_id}`.
+pub fn cursor_ledger_acks_key(
+    tenant: &str,
+    ns: &str,
+    topic: &str,
+    sub: &str,
+    ledger_id: u64,
+) -> String {
+    format!(
+        "{}/{tenant}/{ns}/{topic}/{sub}/l/{ledger_id}",
+        meta_kv::CUR
+    )
+}
+
 /// Key for subscription cursor.
 ///
 /// Steps: format `cur/{tenant}/{ns}/{topic}/{sub}`.
 pub fn cursor_key(tenant: &str, ns: &str, topic: &str, sub: &str) -> String {
     format!("{}/{tenant}/{ns}/{topic}/{sub}", meta_kv::CUR)
 }
+
 /// Key for broker node registration.
 ///
 /// Steps: format `node/broker/{broker_id}`.
 pub fn node_key(broker_id: &str) -> String {
     format!("{}{broker_id}", meta_kv::NODE_BROKER_PREFIX)
 }
-/// Key for producer idempotency receipts.
+
+/// Key for topic schema registry.
 ///
-/// Steps: format `idem/{tenant}/{ns}/{topic}/{producer}`.
+/// Steps: format `schema/{tenant}/{ns}/{topic}`.
+pub fn schema_key(tenant: &str, ns: &str, topic: &str) -> String {
+    format!(
+        "{}{}/{}/{}",
+        meta_kv::SCHEMA_PREFIX,
+        tenant,
+        ns,
+        topic
+    )
+}
+
 pub fn idem_key(tenant: &str, ns: &str, topic: &str, producer: &str) -> String {
     format!("{}/{tenant}/{ns}/{topic}/{producer}", meta_kv::IDEM)
 }

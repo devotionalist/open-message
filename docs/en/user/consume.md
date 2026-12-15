@@ -50,7 +50,12 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 |---|---|
 | Ack | Processing done; cursor may advance / record in individual set |
 | Disconnect without Ack | Message may redeliver to another consumer (Shared) or same cursor (Exclusive/Failover) |
-| Nack / ackTimeout | If SDK supports: enter redelivery; may switch Consumer (Shared) |
+| Nack | Broker redelivery queue; over limit → `{topic}-dlq` |
+| ackTimeout | SDK times out then sends Nack |
+
+**Ack durability**: Broker coalesces CursorStore writes (~tens of ms). Crash before flush may redeliver → **at-least-once**. Unload/Drain force-flush.
+
+**Multiple subscriptions**: each group gets the full log with an independent cursor; Exclusive busy is per subscription.
 
 **at-least-once**: business handling must tolerate duplicates, or rely on produce idempotency + business dedupe keys.
 

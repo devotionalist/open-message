@@ -44,4 +44,6 @@ pub mod kv {
     pub const TENANT_PREFIX: &str = "tenant/";
     /// Namespace policy: `ns/policy/{tenant}/{ns}` (design/07; durable Admin PUT).
     pub const NS_POLICY_PREFIX: &str = "ns/policy/";
+    /// Schema registry: `schema/{tenant}/{ns}/{topic}` (design/02 placeholder → L3).
+    pub const SCHEMA_PREFIX: &str = "schema/";
 }

@@ -66,6 +66,7 @@ CommandHeader {
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | 消息体 |
 | Ack / AckResponse | C↔B | cumulative 或 individual 位点 | — |
+| Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 超限 → `{topic}-dlq` |
 | CloseProducer / CloseConsumer | 双向 | id | — |
 | GetLastMessageId | C↔B | topic / producer 范围 | — |
 

@@ -231,6 +231,14 @@ loop:
 
 四种模式 **全部交付**；M1/M2 的 Dispatcher 预留 `mode`，按里程碑填齐，不从范围删除。
 
+### 9.1 实现状态（Broker）
+
+- **TopicRuntime** 持有 `ManagedLedger` + `subs: Map<subName, SubscriptionRuntime>`（对齐 Pulsar PersistentTopic）。
+- **SubscriptionRuntime** = 固定 `mode` + 一个 **Dispatcher**（对齐 PersistentSubscription）；Exclusive busy **按 subscription**，不是按 topic。
+- Subscribe：`ensure_cursor` 从 CursorStore 恢复 / 按 `initialPosition`（Earliest|Latest）创建；`seed_read_head(markDelete)`。
+- Produce：`poke` 该 topic 下 **全部** subscription dispatcher。
+- Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
+
 ## 10. 不变量
 
 1. 同一 subscription 下，同一 MessageID **成功投递语义**：Shared/Key_Shared 未 ack 前可重投；ack 后不再投（正常路径）。  

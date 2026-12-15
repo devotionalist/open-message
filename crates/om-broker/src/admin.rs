@@ -497,6 +497,22 @@ async fn topic_put(
             json!({ (admin::PARTITIONS): n }),
         );
     }
+    if let Some(topic) = path.strip_suffix(paths::TOPIC_SCHEMA_SUFFIX) {
+        let type_name = q.get(admin::TYPE).map(|s| s.as_str()).unwrap_or("Bytes");
+        let data = q.get(admin::DATA).map(|s| s.as_str()).unwrap_or("");
+        return match b.put_topic_schema(topic, type_name, data).await {
+            Ok(version) => (
+                StatusCode::OK,
+                json!({
+                    (admin::OK): true,
+                    (admin::VERSION): version,
+                    "topic": topic,
+                })
+                .to_string(),
+            ),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
     topic_write_result(
         b.ensure_topic(&path).await,
         json!({ (admin::CREATED): true, "topic": path }),
@@ -547,6 +563,9 @@ async fn topic_get(
     }
     if let Some(topic) = path.strip_suffix(paths::TOPIC_INTERNAL_STATS_SUFFIX) {
         return ok_or_500(b.topic_internal_stats_json(topic).await);
+    }
+    if let Some(topic) = path.strip_suffix(paths::TOPIC_SCHEMA_SUFFIX) {
+        return ok_or_500(b.get_topic_schema_json(topic).await);
     }
     let Some(topic) = path.strip_suffix(paths::TOPIC_STATS_SUFFIX) else {
         return (StatusCode::NOT_FOUND, admin::NOT_FOUND.into());

@@ -16,7 +16,8 @@ use crate::{derive_admin_http, BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::OlClient;
 use om_wire::{
-    defaults, env as wire_env, err, fields, modes, read_frame, types, write_frame, Frame, Header,
+    defaults, env as wire_env, err, fields, initial_position, modes, read_frame, types, write_frame,
+    Frame, Header,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -53,13 +54,41 @@ fn owned_key(tenant: &str, ns: &str, bundle_id: &str) -> String {
     format!("{tenant}/{ns}/{bundle_id}")
 }
 
-/// Loaded topic: managed ledger + dispatcher bound to an ownership epoch.
+/// One subscription on a loaded topic (Pulsar PersistentSubscription analogue).
+struct SubscriptionRuntime {
+    name: String,
+    mode: String,
+    disp: Arc<Dispatcher>,
+}
+
+/// Loaded topic: managed ledger + per-subscription dispatchers (Pulsar PersistentTopic).
 struct TopicRuntime {
     name: TopicName,
     ml: Arc<ManagedLedger>,
-    disp: Arc<Dispatcher>,
+    /// Subscription name → runtime (independent cursor + dispatcher each).
+    subs: Mutex<HashMap<String, Arc<SubscriptionRuntime>>>,
     bundle: String,
     epoch: u64,
+}
+
+impl TopicRuntime {
+    /// Wake every subscription dispatcher after a successful produce.
+    fn poke_all(&self) {
+        for s in self.subs.lock().values() {
+            s.disp.poke();
+        }
+    }
+
+    /// Stop all subscription dispatch loops (unload / delete).
+    fn stop_all(&self) {
+        for s in self.subs.lock().values() {
+            s.disp.stop();
+        }
+    }
+
+    fn get_sub(&self, name: &str) -> Option<Arc<SubscriptionRuntime>> {
+        self.subs.lock().get(name).cloned()
+    }
 }
 
 /// In-memory idempotency receipt for `(producer_name, sequence_id)`.
@@ -75,23 +104,23 @@ pub struct Broker {
     meta: Arc<Store>,
     ol: Arc<dyn OlClient>,
     /// Serving | Draining | Stopped.
-    status: Mutex<String>,
-    owned: Mutex<HashMap<String, OwnedBundle>>,
-    topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,
-    seq_dedup: Mutex<HashMap<String, Dedup>>,
-    /// Cleared on drain so new TCP accepts are dropped.
-    accepting: AtomicBool,
-    /// In-flight produce calls; drain waits until zero.
-    inflight: AtomicI64,
-    produce_ok: AtomicU64,
-    produce_err: AtomicU64,
-    not_owner: AtomicU64,
-    idempotent_hit: AtomicU64,
-    orphan_marked: AtomicU64,
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
-    quota: Limiter,
-    load: LoadManager,
-    flush: Arc<CursorFlusher>,
+    status: Mutex<String>,// 状态   
+    owned: Mutex<HashMap<String, OwnedBundle>>,// 所有者    
+    topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,// 主题
+    seq_dedup: Mutex<HashMap<String, Dedup>>,// 序列去重
+    /// Cleared on drain so new TCP accepts are dropped.接受
+    accepting: AtomicBool,// 接受
+    /// In-flight produce calls; drain waits until zero.正在进行的生产
+    inflight: AtomicI64,// 正在进行的生产
+    produce_ok: AtomicU64,// 成功的生产
+    produce_err: AtomicU64,// 错误的生产
+    not_owner: AtomicU64,// 不是所有者
+    idempotent_hit: AtomicU64,// 幂等命中
+    orphan_marked: AtomicU64,// 孤儿标记
+    stop_tx: Mutex<Option<oneshot::Sender<()>>>,// 停止发送
+    quota: Limiter,// 配额
+    load: LoadManager,// 负载
+    flush: Arc<CursorFlusher>,// 刷新
 }
 
 impl Broker {
@@ -450,15 +479,15 @@ impl Broker {
         }
     }
 
-    /// Purpose: Return a ready topic runtime, loading managed ledger + Exclusive dispatcher on first use.
+    /// Purpose: Return a ready topic runtime, loading managed ledger on first use (no dispatcher yet).
     ///
     /// Steps:
     /// 1. [`Self::ensure_owner`] to obtain/confirm the bundle lease epoch.
     /// 2. If `topics` already has a ready runtime for this key, return it.
     /// 3. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor).
-    /// 4. Spawn an Exclusive [`Dispatcher`] bound to the ledger and metadata.
-    /// 5. Insert into `topics`, observe topic density in the load manager, return the runtime.
+    /// 4. Insert into `topics` with empty `subs` map; observe density; return the runtime.
     ///
+    /// Subscriptions / dispatchers are created lazily via [`Self::get_or_create_subscription`].
     /// Failure: ownership or ledger load errors propagate to callers (produce / Subscribe / etc.).
     async fn get_or_load_topic(&self, tn: &TopicName) -> anyhow::Result<Arc<TopicRuntime>> {
         let epoch = self.ensure_owner(tn).await?;
@@ -478,11 +507,10 @@ impl Broker {
             quorum,
         ));
         ml.load().await?;
-        let disp = Dispatcher::new(Arc::clone(&ml), modes::EXCLUSIVE);
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
             name: tn.clone(),
             ml,
-            disp,
+            subs: Mutex::new(HashMap::new()),
             bundle: tn.bundle_id(self.cfg.num_bundles),
             epoch,
         });
@@ -490,6 +518,95 @@ impl Broker {
         let n = self.topics.lock().len() as i32;
         self.load.observe(&self.cfg.broker_id, n);
         Ok(rt)
+    }
+
+    /// Purpose: Get or create a per-subscription dispatcher seeded from CursorStore.
+    ///
+    /// Steps:
+    /// 1. If `rt.subs` already has `sub`, require matching `mode` else bail `mode mismatch`.
+    /// 2. Else compute initial markDelete (Earliest = before first ledger entry; Latest = LAC).
+    /// 3. [`Store::ensure_cursor`] so Meta holds the durable cursor.
+    /// 4. `Dispatcher::new(ml, mode)`, [`Dispatcher::seed_read_head`], insert into `subs`.
+    ///
+    /// Returns the shared [`SubscriptionRuntime`].
+    async fn get_or_create_subscription(
+        &self,
+        rt: &TopicRuntime,
+        sub: &str,
+        mode: &str,
+        initial: &str,
+    ) -> anyhow::Result<Arc<SubscriptionRuntime>> {
+        if let Some(existing) = rt.get_sub(sub) {
+            if existing.mode != mode {
+                anyhow::bail!("{}", fail::MODE_MISMATCH);
+            }
+            return Ok(existing);
+        }
+        let mark = self
+            .initial_mark_delete(rt, initial)
+            .await
+            .unwrap_or(Position {
+                ledger_id: 0,
+                entry_id: -1,
+            });
+        let mark = self
+            .meta
+            .ensure_cursor(
+                &rt.name.tenant,
+                &rt.name.namespace,
+                &rt.name.topic,
+                sub,
+                mark,
+            )
+            .await?;
+        let disp = Dispatcher::new(Arc::clone(&rt.ml), mode);
+        disp.seed_read_head(mark);
+        let sr = Arc::new(SubscriptionRuntime {
+            name: sub.into(),
+            mode: mode.into(),
+            disp,
+        });
+        let mut g = rt.subs.lock();
+        // Race: another Subscribe may have inserted first.
+        if let Some(existing) = g.get(sub) {
+            if existing.mode != mode {
+                anyhow::bail!("{}", fail::MODE_MISMATCH);
+            }
+            return Ok(Arc::clone(existing));
+        }
+        g.insert(sub.into(), Arc::clone(&sr));
+        Ok(sr)
+    }
+
+    /// Compute initial markDelete for a new subscription (Earliest vs Latest).
+    ///
+    /// Steps:
+    /// 1. Earliest (default): `(first_ledger_or_0, -1)` so next read is entry 0.
+    /// 2. Latest: last ledger's `last_entry_id` as mark (next read is after LAC).
+    async fn initial_mark_delete(
+        &self,
+        rt: &TopicRuntime,
+        initial: &str,
+    ) -> anyhow::Result<Position> {
+        let ids = rt.ml.ledger_ids().await.unwrap_or_default();
+        if initial.eq_ignore_ascii_case(om_wire::initial_position::LATEST) {
+            if let Some(&last_lid) = ids.last() {
+                let last_e = rt.ml.last_entry_id(last_lid).await.unwrap_or(-1);
+                return Ok(Position {
+                    ledger_id: last_lid,
+                    entry_id: last_e,
+                });
+            }
+            return Ok(Position {
+                ledger_id: 0,
+                entry_id: -1,
+            });
+        }
+        // Earliest
+        Ok(Position {
+            ledger_id: ids.first().copied().unwrap_or(0),
+            entry_id: -1,
+        })
     }
 
     /// Purpose: Tear down all topics in a bundle and release the ownership lease (drain / renew-fail / admin unload).
@@ -535,7 +652,9 @@ impl Broker {
         }
         self.wait_inflight().await;
         for rt in &to_close {
-            rt.disp.stop();
+            // Flush coalesced cursor CAS before tearing down dispatchers (design 04).
+            self.flush.flush_now().await;
+            rt.stop_all();
             let _ = rt.ml.close_for_unload().await;
         }
         if let Some(o) = owned {
@@ -963,6 +1082,49 @@ impl Broker {
         Ok(())
     }
 
+    /// Purpose: Register or update a topic schema in SchemaStore (Admin PUT `…/schema`).
+    ///
+    /// Steps: parse topic → Meta [`Store::put_schema`] → return new schema version.
+    pub async fn put_topic_schema(
+        &self,
+        topic: &str,
+        type_name: &str,
+        data: &str,
+    ) -> anyhow::Result<u64> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        Ok(self
+            .meta
+            .put_schema(&tn.tenant, &tn.namespace, &tn.topic, type_name, data)
+            .await?)
+    }
+
+    /// Purpose: Fetch topic schema JSON for Admin GET `…/schema`.
+    ///
+    /// Steps: parse topic → Meta get; NotFound → JSON null fields; else serialize SchemaValue.
+    pub async fn get_topic_schema_json(&self, topic: &str) -> anyhow::Result<String> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        match self
+            .meta
+            .get_schema(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(rec) => Ok(json!({
+                "topic": topic,
+                (crate::keys::admin::TYPE): rec.value.type_name,
+                (crate::keys::admin::DATA): rec.value.data,
+                (crate::keys::admin::VERSION): rec.value.version,
+            })
+            .to_string()),
+            Err(om_metadata::Error::NotFound) => Ok(json!({
+                "topic": topic,
+                (crate::keys::admin::TYPE): Value::Null,
+                (crate::keys::admin::VERSION): 0,
+            })
+            .to_string()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Purpose: Ensure a non-partitioned topic is owned and loaded on this broker (Admin PUT).
     ///
     /// Steps: parse topic → [`Self::get_or_load_topic`].
@@ -1005,7 +1167,8 @@ impl Broker {
         let removed = self.topics.lock().remove(&key);
         if let Some(rt) = removed {
             rt.ml.fence_local();
-            rt.disp.stop();
+            self.flush.flush_now().await;
+            rt.stop_all();
             let _ = rt.ml.close_for_unload().await;
         }
         let Some(rec) = self.get_index_opt(&tn).await? else {
@@ -1448,7 +1611,7 @@ impl Broker {
                     .await;
             }
         }
-        rt.disp.poke();
+        rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         Ok((lid, eid))
     }
@@ -1720,6 +1883,10 @@ impl Broker {
                         .get(fields::MODE)
                         .and_then(|v| v.as_str())
                         .unwrap_or(modes::EXCLUSIVE);
+                    let initial = body
+                        .get(fields::INITIAL_POSITION)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(initial_position::EARLIEST);
                     let mut cid = body
                         .get(fields::CONSUMER_ID)
                         .and_then(|v| v.as_u64())
@@ -1734,6 +1901,50 @@ impl Broker {
                             let broker_err = if consumers.contains_key(&cid) {
                                 Some(err::CONSUMER_BUSY)
                             } else {
+                                let sub_rt = match self
+                                    .get_or_create_subscription(&rt, sub, mode, initial)
+                                    .await
+                                {
+                                    Ok(s) => s,
+                                    Err(e) if e.to_string().contains(fail::MODE_MISMATCH) => {
+                                        // Mode conflict for existing subscription.
+                                        let mut w = write.lock().await;
+                                        write_frame(
+                                            &mut *w,
+                                            &Header {
+                                                type_: types::SUBSCRIBE_SUCCESS.into(),
+                                                request_id: fr.header.request_id,
+                                                correlation: None,
+                                                broker_err: Some(
+                                                    err::INCOMPATIBLE_SUBSCRIPTION_MODE.into(),
+                                                ),
+                                                body: Some(json!({
+                                                    (fields::CONSUMER_ID): cid,
+                                                    (fields::SUBSCRIPTION): sub,
+                                                })),
+                                            },
+                                            &[],
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        let mut w = write.lock().await;
+                                        write_frame(
+                                            &mut *w,
+                                            &Header {
+                                                type_: types::SUBSCRIBE_SUCCESS.into(),
+                                                request_id: fr.header.request_id,
+                                                correlation: None,
+                                                broker_err: Some(err::UNAVAILABLE.into()),
+                                                body: None,
+                                            },
+                                            &[],
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
+                                };
                                 let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
                                 let priority = body
                                     .get(fields::PRIORITY)
@@ -1772,7 +1983,7 @@ impl Broker {
                                     priority,
                                     key_ranges,
                                 }));
-                                if rt.disp.subscribe(Arc::clone(&cs)).is_err() {
+                                if sub_rt.disp.subscribe(Arc::clone(&cs)).is_err() {
                                     Some(err::CONSUMER_BUSY)
                                 } else {
                                     consumers.insert(
@@ -1797,7 +2008,7 @@ impl Broker {
                                                         (fields::CONSUMER_ID): cid,
                                                         (fields::LEDGER_ID): d.ledger_id,
                                                         (fields::ENTRY_ID): d.entry_id,
-                                                        (fields::REDELIVERY): 0,
+                                                        (fields::REDELIVERY): d.redelivery,
                                                     })),
                                                 },
                                                 &d.payload,
@@ -1854,10 +2065,67 @@ impl Broker {
                         .get(fields::PERMITS)
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0) as i32;
-                    if let Some((topic, _, cs)) = consumers.get(&cid) {
+                    if let Some((topic, sub, cs)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
-                                rt.disp.flow(cs, permits);
+                                if let Some(sr) = rt.get_sub(sub) {
+                                    sr.disp.flow(cs, permits);
+                                }
+                            }
+                        }
+                    }
+                }
+                types::NACK => {
+                    let body = fr.header.body.clone().unwrap_or(json!({}));
+                    let cid = body
+                        .get(fields::CONSUMER_ID)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if let Some((topic, sub, _cs)) = consumers.get(&cid) {
+                        if let Ok(tn) = TopicName::parse(topic) {
+                            if let Ok(rt) = self.get_or_load_topic(&tn).await {
+                                if let Some(sr) = rt.get_sub(sub) {
+                                    let lid = body
+                                        .get(fields::LEDGER_ID)
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    let eid = body
+                                        .get(fields::ENTRY_ID)
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    let prev = body
+                                        .get(fields::REDELIVERY)
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0) as u32;
+                                    // Best-effort re-read for redelivery payload.
+                                    if let Ok(payload) = rt.ml.read_entry(lid, eid).await {
+                                        let d = Delivered {
+                                            ledger_id: lid,
+                                            entry_id: eid,
+                                            payload: payload.clone(),
+                                            redelivery: prev,
+                                        };
+                                        match sr.disp.nack_redeliver(
+                                            d,
+                                            crate::dispatcher::DEFAULT_MAX_REDELIVERIES,
+                                        ) {
+                                            Ok(()) => {}
+                                            Err(dead) => {
+                                                // DLQ stub: append to `{topic}-dlq` (design 18 M2).
+                                                let dlq = format!("{}-dlq", tn.as_str());
+                                                let _ = self
+                                                    .produce(
+                                                        &dlq,
+                                                        "dlq",
+                                                        dead.entry_id,
+                                                        false,
+                                                        &dead.payload,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1871,6 +2139,7 @@ impl Broker {
                     if let Some((topic, sub, _cs)) = consumers.get(&cid) {
                         if let Ok(tn) = TopicName::parse(topic) {
                             if let Ok(rt) = self.get_or_load_topic(&tn).await {
+                                let sr = rt.get_sub(sub);
                                 if let Some(cum) = body.get(fields::CUMULATIVE) {
                                     let pos = Position {
                                         ledger_id: cum
@@ -1905,7 +2174,9 @@ impl Broker {
                                                 .and_then(|v| v.as_i64())
                                                 .unwrap_or(0),
                                         };
-                                        rt.disp.ack_individual_pending(pos.clone());
+                                        if let Some(sr) = &sr {
+                                            sr.disp.ack_individual_pending(pos.clone());
+                                        }
                                         self.flush.enqueue_individual(
                                             &tn.tenant,
                                             &tn.namespace,
@@ -1951,12 +2222,14 @@ impl Broker {
         }
         }.await;
 
-        // Detach consumers from topic dispatchers (wire ids are connection-local).
-        for (_, (topic, _, cs)) in consumers.drain() {
+        // Detach consumers from subscription dispatchers (wire ids are connection-local).
+        for (_, (topic, sub, cs)) in consumers.drain() {
             if let Ok(tn) = TopicName::parse(&topic) {
                 let key = tn.as_str();
                 if let Some(rt) = self.topics.lock().get(&key).cloned() {
-                    rt.disp.unsubscribe(&cs);
+                    if let Some(sr) = rt.get_sub(&sub) {
+                        sr.disp.unsubscribe(&cs);
+                    }
                 }
             }
         }
