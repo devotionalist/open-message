@@ -13,6 +13,7 @@ members = [
     "bins/faultdrill",
     "bins/omexample",
     "bins/omstress",
+    "bins/omscenario",
     "bins/om-console",
 ]
 default-members = [
@@ -21,6 +22,7 @@ default-members = [
     "bins/faultdrill",
     "bins/omexample",
     "bins/omstress",
+    "bins/omscenario",
     "bins/om-console",
 ]
 

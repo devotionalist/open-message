@@ -1339,6 +1339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omscenario"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "om-wire",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "omstress"
 version = "0.1.0"
 dependencies = [
