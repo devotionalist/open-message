@@ -302,7 +302,8 @@ sequenceDiagram
 
 **Consume/Ack 写 Metadata 的时机**：
 
-- Cursor 合并刷盘（按时间/条数，如每 50ms 或每 N 条 ack）  
+- Cursor 合并刷盘（按时间/条数：默认 50ms 或 256 条 ack；`OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX`）  
+- 同一 coalesce 窗口内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key  
 - 订阅创建、Unload 前强制 flush  
 
 若做成「每 Produce/每 Ack 都同步 Cas Metadata」，Meta 会先于 Bookie 成为瓶颈，**违反 §7 目标与扩容模型**——视为设计缺陷。

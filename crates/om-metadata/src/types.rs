@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Message / cursor position within a topic's ledger chain.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
     pub ledger_id: u64,
@@ -55,7 +55,7 @@ pub struct LedgerIndexValue {
 }
 
 /// Subscription cursor: cumulative mark-delete plus optional individual acks.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorValue {
     pub mark_delete: Position,

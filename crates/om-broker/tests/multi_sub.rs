@@ -147,3 +147,63 @@ async fn cas_advance_does_not_skip_individual_holes() {
         "individual ack for 1 must remain"
     );
 }
+
+#[tokio::test]
+async fn cas_flush_acks_batches_individuals_one_cas() {
+    let meta = Arc::new(Store::with_memory());
+    meta.ensure_cursor(
+        "public",
+        "default",
+        "batch",
+        "s",
+        Position {
+            ledger_id: 0,
+            entry_id: -1,
+        },
+    )
+    .await
+    .unwrap();
+    // Contiguous 0..2 + sparse 4 in one flush → mark advances to 2, 4 remains.
+    meta.cas_flush_acks(
+        "public",
+        "default",
+        "batch",
+        "s",
+        None,
+        [
+            Position {
+                ledger_id: 0,
+                entry_id: 0,
+            },
+            Position {
+                ledger_id: 0,
+                entry_id: 1,
+            },
+            Position {
+                ledger_id: 0,
+                entry_id: 2,
+            },
+            Position {
+                ledger_id: 0,
+                entry_id: 4,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let cur = meta
+        .get_cursor("public", "default", "batch", "s")
+        .await
+        .unwrap();
+    assert_eq!(cur.value.mark_delete.entry_id, 2);
+    assert!(cur
+        .value
+        .individual_acks
+        .iter()
+        .any(|p| p.entry_id == 4));
+    assert!(!cur
+        .value
+        .individual_acks
+        .iter()
+        .any(|p| p.entry_id <= 2));
+}

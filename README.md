@@ -151,6 +151,7 @@ cargo test
 | `METADATA_BACKEND` | `oxia`（本地示例可 `memory`） |
 | `OXIA_ADDR` / `OXIA_PREFIX` | Oxia；前缀默认 `/om/` |
 | `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | 远程 OL（必填；无内存后端） |
+| `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Cursor Meta 合并：间隔 ms（50）/ 积压阈值（256）/ 跨 sub 并发 CAS（16） |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum（k8s 默认 3/2/2） |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker 监听与 Admin |
 

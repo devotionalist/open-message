@@ -120,7 +120,7 @@ pub struct Broker {
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     quota: Limiter,// 配额
     load: LoadManager,// 负载
-    flush: Arc<CursorFlusher>,// 刷新
+    flush: Arc<CursorFlusher>,
 }
 
 impl Broker {

@@ -57,6 +57,12 @@ pub mod env {
     pub const MAX_BUNDLES_PER_BROKER: &str = "MAX_BUNDLES_PER_BROKER";
     /// Cool-down between semi-auto unloads (seconds).
     pub const REBALANCE_COOLDOWN_SECS: &str = "REBALANCE_COOLDOWN_SECS";
+    /// Cursor Meta coalesce interval in milliseconds (design/04; default 50).
+    pub const CURSOR_FLUSH_MS: &str = "OM_CURSOR_FLUSH_MS";
+    /// Flush early once pending ack events reach this count (default 256).
+    pub const CURSOR_FLUSH_MAX: &str = "OM_CURSOR_FLUSH_MAX";
+    /// Max concurrent `cas_flush_acks` across subscriptions (default 16).
+    pub const CURSOR_FLUSH_CONCURRENCY: &str = "OM_CURSOR_FLUSH_CONCURRENCY";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";

@@ -150,16 +150,9 @@ impl Store {
         Err(Error::VersionConflict)
     }
 
-    /// Record an individual ack and compact contiguous acks into `mark_delete`.
+    /// Record one individual ack (thin wrapper over [`Self::cas_flush_acks`]).
     ///
-    /// Steps:
-    /// 1. Build cursor key; loop up to 16 times for CAS retries.
-    /// 2. Load cursor or create empty (`mark_delete` before first entry).
-    /// 3. If `pos` is already in `individual_acks`, return Ok (idempotent).
-    /// 4. Push `pos`, then walk `mark_delete` forward while the next entry is acked.
-    /// 5. CAS the updated value; retry on version conflict.
-    ///
-    /// Returns `VersionConflict` if all retries fail.
+    /// Steps: delegate to [`Self::cas_flush_acks`] with no cumulative and a single position.
     pub async fn cas_advance_individual(
         &self,
         tenant: &str,
@@ -168,42 +161,99 @@ impl Store {
         sub: &str,
         pos: Position,
     ) -> Result<()> {
+        self.cas_flush_acks(tenant, ns, topic, sub, None, std::iter::once(pos))
+            .await
+    }
+
+    /// Apply a coalesce window of cumulative and/or individual acks in **one** cursor CAS.
+    ///
+    /// Purpose: cut Meta QPS under high Ack rate — many wire acks → one durable write per
+    /// `(topic, sub)` flush (design 04 §3.1 / §7.4; ledger-split AckSet on the side).
+    ///
+    /// Steps:
+    /// 1. Dedup `individuals` by `(ledger_id, entry_id)`.
+    /// 2. Load cursor (or empty); merge new individual positions; compact contiguous prefix.
+    /// 3. If `cumulative` is set, hole-safe advance `mark_delete` (never jump unacked gaps).
+    /// 4. Drop individuals ≤ mark; CAS main cursor once; retry up to 16 on conflict.
+    /// 5. Best-effort [`Self::sync_ledger_individual_acks`] only for **dirty** ledgers
+    ///    (put remaining acks, or delete split key when a ledger was fully compacted away).
+    ///
+    /// No-op when both cumulative is `None` and `individuals` is empty.
+    /// Returns `VersionConflict` if CAS retries are exhausted.
+    pub async fn cas_flush_acks(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        sub: &str,
+        cumulative: Option<Position>,
+        individuals: impl IntoIterator<Item = Position>,
+    ) -> Result<()> {
+        use std::collections::HashSet;
+        let mut uniq: HashSet<(u64, i64)> = HashSet::new();
+        let mut ind: Vec<Position> = Vec::new();
+        for p in individuals {
+            if uniq.insert((p.ledger_id, p.entry_id)) {
+                ind.push(p);
+            }
+        }
+        if cumulative.is_none() && ind.is_empty() {
+            return Ok(());
+        }
+
         let key = cursor_key(tenant, ns, topic, sub);
         for _ in 0..16 {
-            let (expect, next) = match get_json::<CursorValue>(self.raw.as_ref(), &key).await {
+            let (expect, next, dirty) = match get_json::<CursorValue>(self.raw.as_ref(), &key).await
+            {
                 Ok(rec) => {
+                    let prev = rec.value.clone();
+                    let mut dirty: HashSet<u64> =
+                        prev.individual_acks.iter().map(|p| p.ledger_id).collect();
+                    for p in &ind {
+                        dirty.insert(p.ledger_id);
+                    }
                     let mut next = rec.value;
-                    if next
+                    let mut have: HashSet<(u64, i64)> = next
                         .individual_acks
                         .iter()
-                        .any(|p| p.ledger_id == pos.ledger_id && p.entry_id == pos.entry_id)
-                    {
+                        .map(|p| (p.ledger_id, p.entry_id))
+                        .collect();
+                    for p in &ind {
+                        if have.insert((p.ledger_id, p.entry_id)) {
+                            next.individual_acks.push(p.clone());
+                        }
+                    }
+                    apply_compact_and_cumulative(&mut next, cumulative.as_ref());
+                    if next == prev {
                         return Ok(());
                     }
-                    next.individual_acks.push(pos.clone());
-                    next.mark_delete =
-                        advance_past_contiguous(&next.mark_delete, &next.individual_acks);
-                    next.individual_acks
-                        .retain(|p| position_after(p, &next.mark_delete));
-                    (rec.version, next)
+                    (rec.version, next, dirty)
                 }
-                Err(Error::NotFound) => (
-                    0,
-                    CursorValue {
+                Err(Error::NotFound) => {
+                    let mut dirty: HashSet<u64> = ind.iter().map(|p| p.ledger_id).collect();
+                    let mut next = CursorValue {
                         mark_delete: Position {
                             ledger_id: 0,
                             entry_id: -1,
                         },
-                        individual_acks: vec![pos.clone()],
-                    },
-                ),
+                        individual_acks: ind.clone(),
+                    };
+                    apply_compact_and_cumulative(&mut next, cumulative.as_ref());
+                    if next.individual_acks.is_empty() && cumulative.is_none() {
+                        return Ok(());
+                    }
+                    // Cumulative-only create still needs no ledger side keys.
+                    if next.individual_acks.is_empty() {
+                        dirty.clear();
+                    }
+                    (0, next, dirty)
+                }
                 Err(e) => return Err(e),
             };
             match cas_json(self.raw.as_ref(), &key, expect, &next).await {
                 Ok(_) => {
-                    // Also persist this ledger's remaining individual acks (M3 split).
                     let _ = self
-                        .put_ledger_individual_acks(tenant, ns, topic, sub, &next)
+                        .sync_ledger_individual_acks(tenant, ns, topic, sub, &next, &dirty)
                         .await;
                     return Ok(());
                 }
@@ -214,50 +264,90 @@ impl Store {
         Err(Error::VersionConflict)
     }
 
-    /// Persist individual acks for `pos.ledger_id` under the per-ledger cursor key.
+    /// Sync per-ledger AckSet keys for `dirty` ledgers only (design 04 M3).
     ///
     /// Steps:
-    /// 1. Filter `value.individual_acks` for the ledger of interest (all ledgers present).
-    /// 2. For each ledger with remaining acks, CAS-put `CursorValue`-shaped `{markDelete, acks}`.
+    /// 1. Group remaining `value.individual_acks` by ledger.
+    /// 2. For each dirty ledger with remaining acks → CAS-put split key.
+    /// 3. For each dirty ledger with no remaining acks → best-effort delete split key.
     ///
     /// Best-effort: failures do not fail the main cursor CAS (already committed).
-    async fn put_ledger_individual_acks(
+    /// No-op when `dirty` is empty (pure cumulative with no prior individual side keys).
+    async fn sync_ledger_individual_acks(
         &self,
         tenant: &str,
         ns: &str,
         topic: &str,
         sub: &str,
         value: &CursorValue,
+        dirty: &std::collections::HashSet<u64>,
     ) -> Result<()> {
         use std::collections::HashMap;
+        if dirty.is_empty() {
+            return Ok(());
+        }
         let mut by_ledger: HashMap<u64, Vec<Position>> = HashMap::new();
         for p in &value.individual_acks {
             by_ledger.entry(p.ledger_id).or_default().push(p.clone());
         }
-        for (ledger_id, acks) in by_ledger {
-            let key = cursor_ledger_acks_key(tenant, ns, topic, sub, ledger_id);
-            let slice = CursorValue {
-                mark_delete: value.mark_delete.clone(),
-                individual_acks: acks,
-            };
-            let expect = match get_json::<CursorValue>(self.raw.as_ref(), &key).await {
-                Ok(rec) => rec.version,
-                Err(Error::NotFound) => 0,
-                Err(e) => return Err(e),
-            };
-            let _ = cas_json(self.raw.as_ref(), &key, expect, &slice).await;
+        for ledger_id in dirty {
+            let key = cursor_ledger_acks_key(tenant, ns, topic, sub, *ledger_id);
+            match by_ledger.get(ledger_id) {
+                Some(acks) if !acks.is_empty() => {
+                    let slice = CursorValue {
+                        mark_delete: value.mark_delete.clone(),
+                        individual_acks: acks.clone(),
+                    };
+                    let expect = match get_json::<CursorValue>(self.raw.as_ref(), &key).await {
+                        Ok(rec) => rec.version,
+                        Err(Error::NotFound) => 0,
+                        Err(_) => continue,
+                    };
+                    let _ = cas_json(self.raw.as_ref(), &key, expect, &slice).await;
+                }
+                _ => {
+                    // Ledger fully compacted out of individualAcks — drop stale split key.
+                    if let Ok(rec) = get_json::<CursorValue>(self.raw.as_ref(), &key).await {
+                        let _ = self.raw.delete(&key, rec.version).await;
+                    }
+                }
+            }
         }
         Ok(())
     }
 }
 
+/// Compact contiguous individual acks into `mark_delete`, then apply optional cumulative.
+fn apply_compact_and_cumulative(next: &mut CursorValue, cumulative: Option<&Position>) {
+    if !next.individual_acks.is_empty() {
+        next.mark_delete = advance_past_contiguous(&next.mark_delete, &next.individual_acks);
+    }
+    if let Some(pos) = cumulative {
+        if position_after(pos, &next.mark_delete) {
+            if next.individual_acks.is_empty() {
+                next.mark_delete = pos.clone();
+            } else {
+                let compacted = advance_past_contiguous(&next.mark_delete, &next.individual_acks);
+                next.mark_delete = if position_after(pos, &compacted) {
+                    compacted
+                } else {
+                    pos.clone()
+                };
+            }
+        }
+    }
+    next.individual_acks
+        .retain(|p| position_after(p, &next.mark_delete));
+}
+
 /// Walk mark-delete forward while the next contiguous entry is present in `acks`.
 ///
 /// Steps:
-/// 1. Start from `mark`.
-/// 2. Compute the next expected `(ledger_id, entry_id)` (entry 0 if mark is before first).
-/// 3. If that position is in `acks`, advance mark and repeat; otherwise stop.
+/// 1. Index `acks` into a set for O(1) membership.
+/// 2. From `mark`, repeatedly take the next expected entry if present in the set.
 fn advance_past_contiguous(mark: &Position, acks: &[Position]) -> Position {
+    use std::collections::HashSet;
+    let set: HashSet<(u64, i64)> = acks.iter().map(|a| (a.ledger_id, a.entry_id)).collect();
     let mut next = mark.clone();
     loop {
         let (want_l, want_e) = if next.entry_id < 0 {
@@ -265,11 +355,9 @@ fn advance_past_contiguous(mark: &Position, acks: &[Position]) -> Position {
         } else {
             (next.ledger_id, next.entry_id + 1)
         };
-        if let Some(a) = acks
-            .iter()
-            .find(|a| a.ledger_id == want_l && a.entry_id == want_e)
-        {
-            next = a.clone();
+        if set.contains(&(want_l, want_e)) {
+            next.ledger_id = want_l;
+            next.entry_id = want_e;
             continue;
         }
         break;
