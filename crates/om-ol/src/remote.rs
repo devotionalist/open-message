@@ -8,15 +8,18 @@
 //! blocking bookie/meta calls use dedicated threads or `spawn_blocking` so
 //! workers are not stalled on gRPC I/O.
 
+use crate::bookie_pool::{spawn_reconcile_loop, BookiePool, BookiePoolStats};
 use crate::oxia_meta::OxiaLedgerMetaStore;
+use crate::oxia_registry::OxiaBookieRegistry;
 use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
+use open_ledger_client::BookieRegistry;
 use open_ledger_client::{
-    advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, dial_bookie,
-    read_entry, recover_ledger, schedule_pipe_job, Bookie, BookieId, Ensemble, LedgerId, LedgerMeta,
-    LedgerMetaStore, Quorum,
+    advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, read_entry,
+    recover_ledger, schedule_pipe_job, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore,
+    Quorum,
 };
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -38,13 +41,13 @@ struct WriterSlot {
 /// Shared remote OL state behind [`RemoteOl`].
 struct Inner {
     metas: Arc<OxiaLedgerMetaStore>,
-    bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>>,
-    bookie_ids: Vec<BookieId>,
+    /// Hot-refreshable connections + Create candidates (design/20 §3.1).
+    pool: Arc<BookiePool>,
     /// Round-robin cursor for ensemble selection on create.
     ens_start: AtomicU64,
-    writers: Mutex<HashMap<u64, WriterSlot>>,
+    writers: Mutex<std::collections::HashMap<u64, WriterSlot>>,
     orphans: Mutex<HashSet<u64>>,
-    offload: Mutex<HashMap<u64, String>>,
+    offload: Mutex<std::collections::HashMap<u64, String>>,
     master_key: Vec<u8>,
 }
 
@@ -55,11 +58,12 @@ pub struct RemoteOl {
 }
 
 impl RemoteOl {
-    /// Build from `BOOKIE_ADDRS` (+ optional `BOOKIE_IDS`).
+    /// Build from bootstrap `BOOKIE_ADDRS` (+ optional `BOOKIE_IDS`), then watch registry.
     ///
     /// When `BOOKIE_IDS` is unset, ids are derived from the host portion of each
     /// address (first DNS label). Also reads `OXIA_ADDR` / `OL_OXIA_ADDR` and
-    /// `OL_OXIA_PREFIX` via [`Self::connect`].
+    /// `OL_OXIA_PREFIX` via [`Self::connect`]. Runtime Create candidates follow the
+    /// OL bookie registry (design/20 §3.1); `BOOKIE_ADDRS` is seed only.
     ///
     /// Steps:
     /// 1. Parse comma-separated `BOOKIE_ADDRS`; reject missing/empty.
@@ -103,32 +107,26 @@ impl RemoteOl {
         Self::connect(ids, addrs)
     }
 
-    /// Dial bookies and connect Oxia meta (`OXIA_ADDR` / `OL_OXIA_ADDR`,
-    /// `OL_OXIA_PREFIX`, with cluster-local defaults).
+    /// Dial seed bookies, connect Oxia meta, start registry reconcile.
     ///
     /// Steps:
-    /// 1. On a dedicated OS thread, `dial_bookie` each `(id, addr)` into `Arc<dyn Bookie>`.
+    /// 1. On a dedicated OS thread, [`BookiePool::from_seed`] (nested runtime in dial).
     /// 2. Resolve Oxia addr/prefix from env (defaults: cluster svc / `/open-ledger/`).
-    /// 3. [`OxiaLedgerMetaStore::connect`], install fixed `master_key`, return `Arc<RemoteOl>`.
+    /// 3. [`OxiaLedgerMetaStore::connect`], install fixed `master_key`.
+    /// 4. Spawn background reconcile: list `/open-ledger/bookies/` → smooth pool update.
+    /// 5. Return `Arc<RemoteOl>`.
     ///
     /// Invariant: never dial on a Tokio worker (nested runtime inside `GrpcBookie::dial`).
     /// Failure: dial/join panic → `Unavailable`/`Other`; Oxia connect → `Unavailable`.
     pub fn connect(ids: Vec<BookieId>, addrs: Vec<String>) -> Result<Arc<Self>> {
         // GrpcBookie::dial builds a nested Tokio runtime; never call it on a
         // worker already driving #[tokio::main].
-        let dial_ids = ids.clone();
-        let dial_addrs = addrs.clone();
-        let owned = std::thread::spawn(move || -> Result<HashMap<BookieId, Arc<dyn Bookie>>> {
-            let mut owned: HashMap<BookieId, Arc<dyn Bookie>> = HashMap::new();
-            for (id, addr) in dial_ids.iter().zip(dial_addrs.iter()) {
-                let b = dial_bookie(addr)
-                    .map_err(|e| Error::Unavailable(format!("dial bookie {id} ({addr}): {e}")))?;
-                owned.insert(id.clone(), Arc::new(b) as Arc<dyn Bookie>);
-            }
-            Ok(owned)
-        })
-        .join()
-        .map_err(|_| Error::Other("dial bookie thread panicked".into()))??;
+        let dial_ids = ids;
+        let dial_addrs = addrs;
+        let pool = std::thread::spawn(move || BookiePool::from_seed(&dial_ids, &dial_addrs))
+            .join()
+            .map_err(|_| Error::Other("dial bookie thread panicked".into()))??;
+        let pool = Arc::new(pool);
 
         let addr = std::env::var(ol_env::OXIA_ADDR)
             .or_else(|_| std::env::var(ol_env::OL_OXIA_ADDR))
@@ -139,18 +137,49 @@ impl RemoteOl {
             OxiaLedgerMetaStore::connect(&addr, &prefix)
                 .map_err(|e| Error::Unavailable(format!("oxia ledger meta: {e}")))?,
         );
+
+        let registry: Arc<dyn BookieRegistry> =
+            Arc::new(OxiaBookieRegistry::new(metas.kv()));
+        let isolation = std::env::var(ol_env::OL_ISOLATION_GROUP)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // Best-effort first sync before serving Creates against a stale seed-only pool.
+        match registry.list_alive() {
+            Ok(rows) if !rows.is_empty() => {
+                let pool_bg = Arc::clone(&pool);
+                let iso = isolation.clone();
+                let _ = std::thread::spawn(move || {
+                    pool_bg.reconcile_registry(&rows, iso.as_deref());
+                })
+                .join();
+            }
+            Ok(_) => {
+                tracing::info!("bookie registry empty at connect; using BOOKIE_ADDRS seed");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "bookie registry list at connect failed; using seed");
+            }
+        }
+
+        spawn_reconcile_loop(Arc::clone(&pool), Arc::clone(&registry), addr.clone());
+
         Ok(Arc::new(Self {
             inner: Arc::new(Inner {
                 metas,
-                bookies: Arc::new(owned),
-                bookie_ids: ids,
+                pool,
                 ens_start: AtomicU64::new(0),
-                writers: Mutex::new(HashMap::new()),
+                writers: Mutex::new(std::collections::HashMap::new()),
                 orphans: Mutex::new(HashSet::new()),
-                offload: Mutex::new(HashMap::new()),
+                offload: Mutex::new(std::collections::HashMap::new()),
                 master_key: crate::ol_identity::MASTER_KEY.to_vec(),
             }),
         }))
+    }
+
+    /// Snapshot bookie pool sizes (known conns / Create-writable).
+    pub fn bookie_pool_stats(&self) -> BookiePoolStats {
+        self.inner.pool.stats()
     }
 }
 
@@ -210,21 +239,23 @@ impl RemoteOl {
                 qa: policy.qa.max(1),
             };
             q.validate().map_err(|e| Error::Other(e.to_string()))?;
+            let writable = inner.pool.writable_ids();
+            let bookies = inner.pool.conns_arc();
             let ensemble = {
-                let n = inner.bookie_ids.len();
+                let n = writable.len();
                 let e = q.e as usize;
                 if e > n {
                     return Err(Error::Unavailable(format!("need {e} bookies, have {n}")));
                 }
                 let start = inner.ens_start.fetch_add(1, Ordering::Relaxed) as usize % n;
                 (0..e)
-                    .map(|i| inner.bookie_ids[(start + i) % n].clone())
+                    .map(|i| writable[(start + i) % n].clone())
                     .collect::<Ensemble>()
             };
             let ledger_id = inner.metas.alloc_ledger_id().map_err(map_err)?;
             let meta = create_open_ledger(
                 inner.metas.as_ref() as &dyn LedgerMetaStore,
-                &inner.bookies,
+                bookies.as_ref(),
                 ledger_id as LedgerId,
                 q,
                 ensemble,
@@ -280,11 +311,13 @@ impl RemoteOl {
             slot.pending.insert(entry_id);
             let meta = slot.meta.clone();
             let lac = slot.lac;
-            let bookies = Arc::clone(&inner.bookies);
+            // Snapshot Arc: stays valid if reconcile publishes a newer map.
+            let bookies = inner.pool.conns_arc();
             let (tx, rx) = tokio::sync::oneshot::channel();
             // Shared pipe pool: caps OS threads while keeping bookie gRPC off Tokio.
             if let Err(e) = schedule_pipe_job(move || {
-                let res = append_entry(&bookies, &meta, entry_id, lac, &payload).map_err(map_err);
+                let res =
+                    append_entry(bookies.as_ref(), &meta, entry_id, lac, &payload).map_err(map_err);
                 let _ = tx.send(res);
             }) {
                 slot.pending.remove(&entry_id);
@@ -392,9 +425,10 @@ impl RemoteOl {
     pub async fn fence_and_recover(&self, ledger_id: u64) -> Result<i64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
+            let bookies = inner.pool.conns_arc();
             let lac = recover_ledger(
                 inner.metas.as_ref() as &dyn LedgerMetaStore,
-                &inner.bookies,
+                bookies.as_ref(),
                 ledger_id as LedgerId,
             )
             .map_err(map_err)?;
@@ -435,7 +469,8 @@ impl RemoteOl {
                     .get(ledger_id as LedgerId)
                     .map_err(map_err)?,
             };
-            let refs = bookie_refs(&inner.bookies);
+            let bookies = inner.pool.conns_arc();
+            let refs = bookie_refs(bookies.as_ref());
             let e = read_entry(&refs, &meta, entry_id).map_err(map_err)?;
             Ok(e.payload)
         })
@@ -482,12 +517,13 @@ impl RemoteOl {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             if let Ok(meta) = inner.metas.as_ref().get(ledger_id as LedgerId) {
+                let bookies = inner.pool.conns_arc();
                 let mut seen = HashSet::new();
                 for bid in meta.fragments.iter().flat_map(|f| f.ensemble.iter()) {
                     if !seen.insert(bid.as_str()) {
                         continue;
                     }
-                    if let Some(b) = inner.bookies.get(bid) {
+                    if let Some(b) = bookies.get(bid) {
                         let _ = b.delete_ledger(ledger_id as LedgerId);
                     }
                 }

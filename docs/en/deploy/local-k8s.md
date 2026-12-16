@@ -28,7 +28,7 @@ Optional:
 
 | Env var | Default |
 |---|---|
-| `BOOKIE_ADDRS` | `bookie-0..2.bookie.open-ledger.svc.cluster.local:3181` (align with open-ledger STS replicas; via [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust) `GrpcBookie`) |
+| `BOOKIE_ADDRS` | Cold-start **seed** (e.g. `bookie-0..2...:3181`); runtime Create candidates hot-refresh from OL registry `/open-ledger/bookies/` — bookie scale-out needs **no** Broker env patch/roll (design/20 §3.1) |
 | `OL_OXIA_PREFIX` | `/open-ledger/` (LedgerMeta, isolated from `/om/`) |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
 

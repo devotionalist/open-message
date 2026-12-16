@@ -85,6 +85,10 @@ pub mod stats {
     pub const TOPICS: &str = "topics";
     pub const IDEMPOTENT_HIT: &str = "idempotentHit";
     pub const ORPHAN_MARKED: &str = "orphanMarked";
+    /// Dialed bookie connections retained by RemoteOl (incl. non-writable).
+    pub const BOOKIE_KNOWN: &str = "bookieKnown";
+    /// Bookies eligible for new Create ensembles (registry-reconciled).
+    pub const BOOKIE_WRITABLE: &str = "bookieWritable";
 }
 
 /// Admin HTTP route paths.

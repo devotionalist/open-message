@@ -7,12 +7,27 @@ pub mod env {
     pub const OXIA_ADDR: &str = "OXIA_ADDR";
     pub const OL_OXIA_ADDR: &str = "OL_OXIA_ADDR";
     pub const OL_OXIA_PREFIX: &str = "OL_OXIA_PREFIX";
+    /// Seconds between OL bookie-registry reconcile passes (default 5).
+    pub const OL_BOOKIE_RECONCILE_SECS: &str = "OL_BOOKIE_RECONCILE_SECS";
+    /// Preferred bookie isolation group for Create ensembles (optional).
+    pub const OL_ISOLATION_GROUP: &str = "OL_ISOLATION_GROUP";
 }
 
 /// Defaults when env is unset.
 pub mod defaults {
     pub const OXIA_ADDR: &str = "oxia.open-ledger.svc.cluster.local:6648";
     pub const OL_OXIA_PREFIX: &str = "/open-ledger/";
+    pub const BOOKIE_RECONCILE_SECS: u64 = 5;
+}
+
+/// OL Bookie Registry keys / JSON (aligned with open-ledger `keys::bookies_*`).
+pub mod bookie_reg {
+    /// Inclusive start of ephemeral bookie registrations.
+    pub const KEY_PREFIX: &str = "/open-ledger/bookies/";
+    /// Exclusive end of the bookie key range.
+    pub const KEY_PREFIX_END: &str = "/open-ledger/bookies/~";
+    pub const FIELD_BOOKIE_ID: &str = "bookie_id";
+    pub const FIELD_ADDRESS: &str = "address";
 }
 
 /// Durable ledger meta `state` strings stored in Oxia LedgerMeta JSON.

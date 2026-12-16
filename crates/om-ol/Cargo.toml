@@ -8,6 +8,7 @@ description = "open-ledger adapter for open-message Broker"
 [dependencies]
 open-ledger-client = { workspace = true }
 om-metadata = { workspace = true }
+oxia-client = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true }

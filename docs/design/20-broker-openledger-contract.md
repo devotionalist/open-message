@@ -49,6 +49,39 @@ Broker **不**直连拼装 quorum；一律走 Client。Bookie 进程是 **openle
 
 写失败换 fragment：Client 换 ensemble 并 CAS **OL LedgerMeta**；Broker 无感知细节，只见 AddEntry 错误/重试结果。
 
+### 3.1 Bookie 候选池热更新（已定）
+
+**问题**：若 Create 候选池冻在进程启动的 `BOOKIE_ADDRS`，扩容 Bookie 必须滚动 Broker，运维面差且与「Client 按 registry 选盘」分叉。
+
+**选型**：运行期 SoT = **OL Bookie Registry**（Oxia ephemeral：`/open-ledger/bookies/{id}`）。`BOOKIE_ADDRS`（+ 可选 `BOOKIE_IDS`）仅 **bootstrap seed**。
+
+**Registry payload（已定）**：
+
+| 字段 | 含义 |
+|---|---|
+| `bookie_id` / `address` | 身份与 gRPC 地址 |
+| `state` | `Writable`（可进新 ensemble）/ `Readonly`（可读/修复源，不进 Create） |
+| `disk_free_bytes` / `disk_total_bytes` | 水位；AR 可按 `--disk-full-pct` 自动标 Readonly |
+| `isolation_groups[]` | 空 = 服务所有组；非空则仅匹配组；Broker 用 `OL_ISOLATION_GROUP` 过滤 |
+
+Client：`open_ledger_client::BookieRegistry::list_alive` / `list_writable`（实现可在 OM Oxia 适配层）。
+
+**平滑约束（对用户无感）**：
+
+| 规则 | 含义 |
+|---|---|
+| 热路径不 dial | `dial_bookie` 只在启动 / reconcile 后台；produce/consume 不阻塞 |
+| 原子快照 | 读路径完整 `conns` + `writable_ids` |
+| 只增可写、成功才上线 | dial 成功且 `Writable`（+ isolation）才进 Create 候选 |
+| 摘除不砍连接 | 失联/Readonly → 只移出 writable；保留连接给 OPEN ledger |
+| 扫空 / 扫失败 | **不**清空池；warn + 沿用上一快照 |
+| 地址变更 | 新地址 dial 成功后再换 `Arc` |
+| 已有 ensemble | 不改 OPEN fragment；不搬 CLOSED |
+
+调和：**Oxia notifications watch**（前缀 `/open-ledger/bookies/`）+ 周期 list 兜底（`OL_BOOKIE_RECONCILE_SECS`，默认 5）。Writable &lt; E → Create `Unavailable`。
+
+**运维**：scale bookie → registry 可见 → **无需**改 Broker env / 滚动；磁盘满或 `--readonly` → 自动退出新选点池。
+
 ## 4. OffloadLocation 挂哪（已定）
 
 | 字段 | 位置 |
@@ -91,3 +124,5 @@ Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Rece
 2. Create 返回的 ledgerId 写入 Index 前后一致。  
 3. 杀 Bookie：Broker 只见 Client 错误；AR 不在 Broker 内。  
 4. Index Cas 永久放弃挂链后必调 `MarkOrphan`；OL Meta 可见 orphan 标记；无 Broker 本地删副本旁路。  
+5. 扩容 Bookie：registry 可见后，**不滚动** Broker 即可使新 Create ensemble 含新节点；调和过程无 produce 中断（§3.1）。  
+

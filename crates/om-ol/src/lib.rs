@@ -1,17 +1,21 @@
 //! Broker-facing open-ledger (OL) facade.
 //!
 //! Brokers talk to storage through [`RemoteOl`] (open-ledger-client
-//! `GrpcBookie` + Oxia LedgerMeta via `BOOKIE_ADDRS` / `OXIA_ADDR`).
+//! `GrpcBookie` + Oxia LedgerMeta via `BOOKIE_ADDRS` seed / OL bookie registry).
 //!
 //! Use [`open_from_env`] / [`RemoteOl::from_env`] to open the client.
 
+mod bookie_pool;
 mod constants;
 mod oxia_meta;
+mod oxia_registry;
+mod registry_watch;
 mod remote;
 
+pub use bookie_pool::BookiePoolStats;
 pub use constants::{
-    defaults as ol_defaults, env as ol_env, err_tag, identity as ol_identity, kv as ol_kv,
-    meta_state,
+    bookie_reg, defaults as ol_defaults, env as ol_env, err_tag, identity as ol_identity,
+    kv as ol_kv, meta_state,
 };
 pub use remote::RemoteOl;
 

@@ -1760,10 +1760,12 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Snapshot owned-bundle count and status string under their locks.
-    /// 2. Emit brokerId, status, owned, produceOk/Err, notOwner, topics, idempotentHit, orphanMarked.
+    /// 2. Snapshot OL bookie pool known/writable (design/20 §3.1).
+    /// 3. Emit brokerId, status, owned, produce counters, topics, idempotentHit, orphanMarked, bookie pool.
     pub fn stats_json(&self) -> String {
         let owned = self.owned.lock().len();
         let status = self.status.lock().clone();
+        let pool = self.ol.bookie_pool_stats();
         json!({
             (stats_keys::BROKER_ID): self.cfg.broker_id,
             (stats_keys::STATUS): status,
@@ -1774,6 +1776,8 @@ impl Broker {
             (stats_keys::TOPICS): self.topics.lock().len(),
             (stats_keys::IDEMPOTENT_HIT): self.idempotent_hit.load(Ordering::Relaxed),
             (stats_keys::ORPHAN_MARKED): self.orphan_marked.load(Ordering::Relaxed),
+            (stats_keys::BOOKIE_KNOWN): pool.known,
+            (stats_keys::BOOKIE_WRITABLE): pool.writable,
         })
         .to_string()
     }

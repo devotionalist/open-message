@@ -47,7 +47,7 @@ open-message Broker
 |---|---|---|---|
 | Entry 字节、Journal | open-ledger Bookie | Bookie | 经 Client Add/Read |
 | 单本 **LedgerMeta**（E/Qw/Qa、state、fragments、lastEntryId、masterKey、**OffloadLocation?**） | **open-ledger Metadata** | **open-ledger Client**（Create/Close/Recover） | **不**往 open-message Meta 写 LedgerMeta |
-| Bookie 注册 / 心跳 / underreplicated / AR 选举 | **open-ledger Metadata** | Bookie / AR | 不参与 |
+| Bookie 注册 / 心跳 / underreplicated / AR 选举 | **open-ledger Metadata** | Bookie / AR | 不参与写；**只读** registry 热更新 Create 候选池（见 [20 §3.1](./20-broker-openledger-contract.md)） |
 | **AutoRecovery** | open-ledger（Auditor + Worker） | AR sidecar | 不实现、不调度 |
 | Topic→ledger **链**（`ledgerIds[]`、`openLedgerId`） | **open-message Metadata · LedgerIndex** | **ManagedLedger** | Cas 维护链 |
 | Ownership / Cursor / 订阅 / NS 策略 | open-message Metadata | Broker | 本职 |

@@ -49,6 +49,39 @@ Ban Broker and OL each allocating their own ids causing conflicts.
 
 On write failure fragment change: Client changes ensemble and CAS **OL LedgerMeta**; Broker sees no detail, only AddEntry error/retry result.
 
+### 3.1 Hot bookie candidate pool (decided)
+
+**Problem**: Freezing Create candidates at process-start `BOOKIE_ADDRS` forces a Broker rollout on every bookie scale-out and diverges from “Client selects from registry”.
+
+**Choice**: Runtime SoT = **OL Bookie Registry** (Oxia ephemeral `/open-ledger/bookies/{id}`). `BOOKIE_ADDRS` (+ optional `BOOKIE_IDS`) is **bootstrap seed only**.
+
+**Registry payload (decided)**:
+
+| Field | Meaning |
+|---|---|
+| `bookie_id` / `address` | Identity and gRPC address |
+| `state` | `Writable` (new ensembles) / `Readonly` (read/repair only) |
+| `disk_free_bytes` / `disk_total_bytes` | Watermark; AR may auto-Readonly via `--disk-full-pct` |
+| `isolation_groups[]` | Empty = all groups; else match; Broker filters with `OL_ISOLATION_GROUP` |
+
+Client: `open_ledger_client::BookieRegistry::list_alive` / `list_writable` (OM Oxia adapter implements).
+
+**Smoothness (user-transparent)**:
+
+| Rule | Meaning |
+|---|---|
+| No dial on hot path | dial only on startup / reconcile; produce/consume never block |
+| Atomic snapshot | Full `conns` + `writable_ids` |
+| Add-only after dial OK | Dial OK and Writable (+ isolation) before Create eligibility |
+| Remove from writable, keep conns | Lost/Readonly → drop writable only; keep conns for OPEN ledgers |
+| Empty / failed scan | Do not clear pool; warn + keep prior |
+| Address change | Swap `Arc` only after new dial OK |
+| Existing ensembles | Do not rewrite OPEN; do not move CLOSED |
+
+Reconcile: **Oxia notifications watch** on `/open-ledger/bookies/` + periodic list fallback (`OL_BOOKIE_RECONCILE_SECS`, default 5). Writable &lt; E → Create `Unavailable`.
+
+**Ops**: scale bookie → registry visible → no Broker env/roll; disk full or `--readonly` → leave Create pool automatically.
+
 ## 4. Where OffloadLocation hangs (decided)
 
 | Field | Location |
@@ -91,3 +124,5 @@ Receipt **only** after Client confirms Qa durable; Broker must not Receipt early
 2. ledgerId returned by Create is consistent before/after writing Index.  
 3. Kill Bookie: Broker only sees Client errors; AR is not inside Broker.  
 4. After Index Cas permanently abandons attach, must call `MarkOrphan`; OL Meta shows orphan mark; no Broker local replica-delete bypass.  
+5. Bookie scale-out: once visible in registry, **without** rolling Brokers, new Create ensembles may include the new node; reconcile must not interrupt produce (§3.1).  
+

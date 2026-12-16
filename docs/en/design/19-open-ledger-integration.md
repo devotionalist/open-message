@@ -47,7 +47,7 @@ Full component role catalog (all roles inside/outside Broker): [35-component-rol
 |---|---|---|---|
 | Entry bytes, Journal | open-ledger Bookie | Bookie | Add/Read via Client |
 | Per-ledger **LedgerMeta** (E/Qw/Qa, state, fragments, lastEntryId, masterKey, **OffloadLocation?**) | **open-ledger Metadata** | **open-ledger Client** (Create/Close/Recover) | **Does not** write LedgerMeta into open-message Meta |
-| Bookie registry / heartbeat / underreplicated / AR election | **open-ledger Metadata** | Bookie / AR | Does not participate |
+| Bookie registry / heartbeat / underreplicated / AR election | **open-ledger Metadata** | Bookie / AR | Does not write; **read-only** registry to hot-refresh Create candidates ([20 §3.1](./20-broker-openledger-contract.md)) |
 | **AutoRecovery** | open-ledger (Auditor + Worker) | AR sidecar | Does not implement or schedule |
 | Topic→ledger **chain** (`ledgerIds[]`, `openLedgerId`) | **open-message Metadata · LedgerIndex** | **ManagedLedger** | Cas maintains chain |
 | Ownership / Cursor / subscription / NS policy | open-message Metadata | Broker | Own job |

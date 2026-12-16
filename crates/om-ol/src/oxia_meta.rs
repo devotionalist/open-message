@@ -216,6 +216,11 @@ impl OxiaLedgerMetaStore {
         self.orphans.lock().remove(&ledger_id);
         Ok(())
     }
+
+    /// Shared Oxia handle (also used by [`crate::oxia_registry::OxiaBookieRegistry`]).
+    pub fn kv(&self) -> OxiaKv {
+        self.kv.clone()
+    }
 }
 
 /// Encode [`LedgerMeta`] as JSON [`WireMeta`] bytes for Oxia.
