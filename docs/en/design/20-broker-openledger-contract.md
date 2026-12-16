@@ -74,6 +74,7 @@ Orphan: Create not attached to chain → [22-orphan-gc.md](./22-orphan-gc.md).
 
 Receipt **only** after Client confirms Qa durable; Broker must not Receipt early.
 **Readability**: a Qa Receipt does not require this end to have waited for contiguous LAC; the Writer still advances contiguous LAC, and consumers become readable once LAC catches up (holes fill → visible; aligns with pipeline).
+**Qa early return**: `append_entry` may return once Qa journal acks arrive — it need not join remaining slow write-set replicas. Outstanding Qw RPCs continue in the background; `OPENLEDGER_QW_TAIL` (default sized like the pipe pool) caps in-flight fanouts so early return cannot flood bookies. Recover / fence paths still join all workers.
 
 ## 6. Processes and ports (deploy)
 

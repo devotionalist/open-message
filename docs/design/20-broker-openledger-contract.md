@@ -73,7 +73,8 @@ Orphan：Create 未挂链 → [22-orphan-gc.md](./22-orphan-gc.md)。
 | 选不出 ensemble | `Unavailable` | |
 
 Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Receipt。  
-**可读性**：Qa Receipt 不要求本端已等齐连续 LAC；Writer 侧仍推进 contiguous LAC，消费读到 LAC 追上即可（空洞填平后可见，对齐 pipeline）。
+**可读性**：Qa Receipt 不要求本端已等齐连续 LAC；Writer 侧仍推进 contiguous LAC，消费读到 LAC 追上即可（空洞填平后可见，对齐 pipeline）。  
+**Qa 早返回**：`append_entry` 在 Qa 个 journal ack 到达后即可返回，**不必 join 写集中剩余慢副本**；未完成的 Qw RPC 在后台继续，并用 `OPENLEDGER_QW_TAIL`（默认与 pipe pool 同量级）限制仍在飞行的 fanout 数，避免早返回打爆 Bookie。Recover / fence 路径仍 join 全员。
 
 ## 6. 进程与端口（部署）
 
