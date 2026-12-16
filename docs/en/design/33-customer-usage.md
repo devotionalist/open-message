@@ -51,7 +51,7 @@ Must appear in user docs (wording may be colloquial; **bounds must not widen**):
 | Fact | User docs must acknowledge |
 |---|---|
 | Broker failover (crash) | Brief failure/timeout; app should retry; planned Drain near-transparent |
-| Receipt received | Reached Qa, readable; ≠ business processed once (unless idempotency in place) |
+| Receipt received | Reached Qa (durable); readable after contiguous LAC catches up; ≠ business processed once (unless idempotency in place) |
 | No Receipt | Uncertain; resend may duplicate (by stage) |
 | Multi-subscription | Multiple subscriptions on one topic = each group gets the full stream (pub-sub) |
 | Shared | No in-partition global order; requires individual ack |

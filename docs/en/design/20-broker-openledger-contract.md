@@ -73,6 +73,7 @@ Orphan: Create not attached to chain → [22-orphan-gc.md](./22-orphan-gc.md).
 | Cannot choose ensemble | `Unavailable` | |
 
 Receipt **only** after Client confirms Qa durable; Broker must not Receipt early.
+**Readability**: a Qa Receipt does not require this end to have waited for contiguous LAC; the Writer still advances contiguous LAC, and consumers become readable once LAC catches up (holes fill → visible; aligns with pipeline).
 
 ## 6. Processes and ports (deploy)
 

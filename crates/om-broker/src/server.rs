@@ -124,26 +124,39 @@ impl ProduceJob {
     ///
     /// Steps:
     /// 1. Call [`Broker::produce`] with topic / producer name / sequence / payload.
-    /// 2. On success build `SendReceipt`; on failure map to wire code and `SendError`.
-    /// 3. Lock the shared write half and send the header-only reply frame.
-    /// 4. Drop `_permit` when the future completes so the connection can accept more Sends.
+    /// 2. On success: debug-log `produce_us` (`om_broker::produce_timing`), build `SendReceipt`.
+    /// 3. On failure: map to wire code and `SendError`.
+    /// 4. Lock the shared write half and send the header-only reply frame.
+    /// 5. Drop `_permit` when the future completes so the connection can accept more Sends.
     async fn run(self) {
+        let t0 = std::time::Instant::now();
         let header = match self
             .broker
             .produce(&self.topic, &self.name, self.seq, self.idem, &self.payload)
             .await
         {
-            Ok((lid, eid)) => wire_reply(
-                types::SEND_RECEIPT,
-                self.req_id,
-                None,
-                Some(json!({
-                    (fields::PRODUCER_ID): self.pid,
-                    (fields::SEQUENCE_ID): self.seq,
-                    (fields::LEDGER_ID): lid,
-                    (fields::ENTRY_ID): eid,
-                })),
-            ),
+            Ok((lid, eid)) => {
+                tracing::debug!(
+                    target: "om_broker::produce_timing",
+                    topic = %self.topic,
+                    seq = self.seq,
+                    ledger_id = lid,
+                    entry_id = eid,
+                    produce_us = t0.elapsed().as_micros(),
+                    "produce ok"
+                );
+                wire_reply(
+                    types::SEND_RECEIPT,
+                    self.req_id,
+                    None,
+                    Some(json!({
+                        (fields::PRODUCER_ID): self.pid,
+                        (fields::SEQUENCE_ID): self.seq,
+                        (fields::LEDGER_ID): lid,
+                        (fields::ENTRY_ID): eid,
+                    })),
+                )
+            }
             Err(e) => {
                 let code = send_fail_code(&e);
                 wire_reply(

@@ -2,7 +2,7 @@
 //! `GrpcBookie` + Oxia LedgerMeta (`OXIA_ADDR`, prefix `/open-ledger/`).
 //!
 //! Hot path mirrors [`PipelineWriter`](open_ledger_client::PipelineWriter):
-//! cached [`LedgerMeta`], background write-set append, contiguous LAC release.
+//! cached [`LedgerMeta`], background write-set append, Qa durable Receipt.
 //!
 //! `GrpcBookie::dial` must run off the Tokio runtime (nested runtime). Other
 //! blocking bookie/meta calls use dedicated threads or `spawn_blocking` so
@@ -29,9 +29,9 @@ struct WriterSlot {
     open: bool,
     /// Entry ids whose append is still in flight.
     pending: BTreeSet<u64>,
-    /// Successfully appended ids awaiting contiguous LAC advancement.
+    /// Successfully appended ids; drives contiguous LAC for readers.
     completed: BTreeSet<u64>,
-    /// Wakes waiters when LAC may have advanced past a completed entry.
+    /// Wakes waiters when pending/completed/LAC may have changed.
     notify: Arc<Notify>,
 }
 
@@ -222,10 +222,9 @@ impl RemoteOl {
                     .collect::<Ensemble>()
             };
             let ledger_id = inner.metas.alloc_ledger_id().map_err(map_err)?;
-            let refs = bookie_refs(&inner.bookies);
             let meta = create_open_ledger(
                 inner.metas.as_ref() as &dyn LedgerMetaStore,
-                &refs,
+                &inner.bookies,
                 ledger_id as LedgerId,
                 q,
                 ensemble,
@@ -249,24 +248,24 @@ impl RemoteOl {
         .await
     }
 
-    /// Pipelined append: shared-pool bookie write, async contiguous LAC release.
+    /// Pipelined append: Qa durable Receipt, contiguous LAC advanced in the background.
     ///
-    /// Mirrors [`open_ledger_client::PipelineWriter`]: assign id under lock, schedule
-    /// `append_entry` on the process-wide pipe pool (not one OS thread per entry),
-    /// then wait until LAC advances through this entry via `Notify`.
+    /// Mirrors design/20: Receipt after Client confirms Qa (not after LAC). Contiguous
+    /// LAC still advances so readers catch up when holes fill; produce does not wait.
     ///
     /// Steps:
     /// 1. Under writers lock: require open slot; assign `entry_id`, insert into `pending`,
     ///    `schedule_pipe_job` → `append_entry`; result via oneshot.
-    /// 2. Await oneshot; on Err remove pending and notify.
-    /// 3. Loop: move id to `completed`, `advance_lac`, prune completed ≤ LAC, notify;
-    ///    return when `lac >= entry_id`, else `notify.notified().await`.
+    /// 2. Await oneshot (Qa); on Err remove pending and notify.
+    /// 3. Move id to `completed`, `advance_lac`, prune, notify waiters; **return entry_id**
+    ///    immediately (design/20 Qa Receipt). Visibility catches up as LAC contiguous.
     ///
     /// Failure: sealed / missing writer; entry id overflow; pool closed; append errors.
     /// Invariant: LAC only advances through contiguous completed entry ids.
     pub async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
+        let t0 = std::time::Instant::now();
         let inner = Arc::clone(&self.inner);
-        let (entry_id, rx, notify) = {
+        let (entry_id, rx) = {
             let mut writers = inner.writers.lock();
             let slot = writers
                 .get_mut(&ledger_id)
@@ -281,27 +280,25 @@ impl RemoteOl {
             slot.pending.insert(entry_id);
             let meta = slot.meta.clone();
             let lac = slot.lac;
-            let notify = Arc::clone(&slot.notify);
             let bookies = Arc::clone(&inner.bookies);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            // Shared pipe pool (same as PipelineWriter::submit): caps OS threads while
-            // keeping bookie gRPC off the Tokio worker. LAC wait below is async Notify.
+            // Shared pipe pool: caps OS threads while keeping bookie gRPC off Tokio.
             if let Err(e) = schedule_pipe_job(move || {
-                let refs = bookie_refs(&bookies);
-                let res = append_entry(&refs, &meta, entry_id, lac, &payload).map_err(map_err);
+                let res = append_entry(&bookies, &meta, entry_id, lac, &payload).map_err(map_err);
                 let _ = tx.send(res);
             }) {
                 slot.pending.remove(&entry_id);
                 return Err(Error::Other(e.to_string()));
             }
-            (entry_id, rx, notify)
+            (entry_id, rx)
         };
+        let queued_us = t0.elapsed().as_micros();
 
-        let qa = match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(Error::Other("append worker dropped".into())),
-        };
-        if let Err(e) = qa {
+        let t_qa = std::time::Instant::now();
+        if let Err(e) = rx
+            .await
+            .unwrap_or_else(|_| Err(Error::Other("append worker dropped".into())))
+        {
             let mut writers = inner.writers.lock();
             if let Some(slot) = writers.get_mut(&ledger_id) {
                 slot.pending.remove(&entry_id);
@@ -309,29 +306,32 @@ impl RemoteOl {
             }
             return Err(e);
         }
+        let qa_us = t_qa.elapsed().as_micros();
 
-        // Release only when LAC advances contiguously through this entry
-        // (later completes may already be in `completed`).
-        loop {
-            let released = {
-                let mut writers = inner.writers.lock();
-                let Some(slot) = writers.get_mut(&ledger_id) else {
-                    return Err(Error::Unavailable("writer gone".into()));
-                };
-                if slot.pending.contains(&entry_id) {
-                    slot.pending.remove(&entry_id);
-                    slot.completed.insert(entry_id);
-                    slot.lac = advance_lac(slot.lac, &slot.completed);
-                    slot.completed.retain(|id| (*id as i64) > slot.lac);
-                    slot.notify.notify_waiters();
-                }
-                slot.lac >= entry_id as i64
+        // Qa durable: release Receipt. Advance contiguous LAC for readers without
+        // blocking this produce on holes (design/20; readable catches up via LAC).
+        {
+            let mut writers = inner.writers.lock();
+            let Some(slot) = writers.get_mut(&ledger_id) else {
+                return Err(Error::Unavailable("writer gone".into()));
             };
-            if released {
-                return Ok(entry_id);
+            if slot.pending.remove(&entry_id) {
+                slot.completed.insert(entry_id);
+                slot.lac = advance_lac(slot.lac, &slot.completed);
+                slot.completed.retain(|id| (*id as i64) > slot.lac);
+                slot.notify.notify_waiters();
             }
-            notify.notified().await;
         }
+        tracing::debug!(
+            target: "om_ol::produce_timing",
+            ledger_id,
+            entry_id,
+            queued_us,
+            qa_us,
+            total_us = t0.elapsed().as_micros(),
+            "append qa receipt"
+        );
+        Ok(entry_id)
     }
 
     /// Seal after draining in-flight adds; persist closed meta with LAC.
@@ -392,10 +392,9 @@ impl RemoteOl {
     pub async fn fence_and_recover(&self, ledger_id: u64) -> Result<i64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let refs = bookie_refs(&inner.bookies);
             let lac = recover_ledger(
                 inner.metas.as_ref() as &dyn LedgerMetaStore,
-                &refs,
+                &inner.bookies,
                 ledger_id as LedgerId,
             )
             .map_err(map_err)?;

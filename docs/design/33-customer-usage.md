@@ -51,7 +51,7 @@
 | 事实 | 用户文档必须承认 |
 |---|---|
 | Broker 切主（崩溃） | 短暂失败/超时；应用应重试；计划内 Drain 近无感 |
-| 已 Receipt | 达 Qa，可读；不等于业务侧只处理一次（除非幂等到位） |
+| 已 Receipt | 达 Qa（耐久）；连续 LAC 追上后可读；不等于业务侧只处理一次（除非幂等到位） |
 | 未 Receipt | 不确定；重发可能重复（按阶段） |
 | 多订阅 | 同一 topic 多 subscription = 各组各收全量（pub-sub） |
 | Shared | 无分区内全局顺序；须 individual ack |

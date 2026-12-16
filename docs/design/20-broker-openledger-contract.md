@@ -72,7 +72,8 @@ Orphan：Create 未挂链 → [22-orphan-gc.md](./22-orphan-gc.md)。
 | Bookie 不足 / IN_RECOVERY 卡住 | `Unavailable` | 退避 Recover；见 [11](./11-ledger-recovery-deep.md) §3.1 |
 | 选不出 ensemble | `Unavailable` | |
 
-Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Recipt。
+Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Receipt。  
+**可读性**：Qa Receipt 不要求本端已等齐连续 LAC；Writer 侧仍推进 contiguous LAC，消费读到 LAC 追上即可（空洞填平后可见，对齐 pipeline）。
 
 ## 6. 进程与端口（部署）
 
