@@ -310,12 +310,18 @@ ADD_BEFORE="${ADD_BEFORE:-0}"
 echo "add_entry_count_${NEW_BOOKIE}_before_pool_sync=$ADD_BEFORE"
 
 broker_bookie_writable() {
-  local pod
-  pod="$(kubectl -n "$NS" get pods -l app=broker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-  [[ -z "$pod" ]] && echo 0 && return
-  kubectl -n "$NS" exec "$pod" -- wget -qO- --header="Authorization: Bearer ${AUTH}" \
-    http://127.0.0.1:8080/admin/v1/stats 2>/dev/null \
-    | python3 -c 'import sys,json; d=json.load(sys.stdin); print(int(d.get("bookieWritable") or 0))' 2>/dev/null || echo 0
+  # Broker image has no curl/wget; query admin via an ephemeral curl pod.
+  local raw
+  raw="$(kubectl -n "$NS" run "om-bw-${RANDOM}" --rm -i --restart=Never \
+    --image=curlimages/curl:8.5.0 -- \
+    curl -sfS --max-time 15 -H "Authorization: Bearer ${AUTH}" \
+    "http://broker-0.broker.${NS}.svc.cluster.local:8080/admin/v1/stats" 2>/dev/null || true)"
+  printf '%s' "$raw" | python3 -c '
+import sys, json, re
+s = sys.stdin.read()
+m = re.search(r"\{.*\}", s, re.S)
+print(int(json.loads(m.group(0)).get("bookieWritable") or 0) if m else 0)
+' 2>/dev/null || echo 0
 }
 
 if [[ "$FORCE_ROLL" == "1" ]]; then
