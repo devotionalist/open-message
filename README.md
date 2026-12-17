@@ -9,53 +9,16 @@
 
 ## 它解决什么问题
 
-### 1. 流量翻倍，加机器却要先搬几 TB 历史数据
-
-当消息和计算绑在同一台机器的本地盘上，扩容就意味着把旧分区重新均衡到新节点：数据量越大搬迁越久，IO 被占满，还只能挑业务低峰期做。
-
-open-message 把消息体放在独立的存储层（open-ledger Bookie），Broker 不存消息、只持有 topic 的所有权。扩容时新节点注册后直接承接新的写入，历史消息原地不动。
-
-### 2. 半夜节点宕机，值班同学要手工恢复
-
-当系统的「高可用」意味着主节点挂了要有人登上去拷数据、改配置、重启，每次故障都是一次人工介入。
-
-open-message 的常见故障（Broker 崩溃、Bookie 单盘故障、Meta 分片切换）由集群自动收敛：租约过期 → 新节点接管 → Fence → Recover → 恢复服务。只有数据中心级灾难或元数据损坏才需要人工。
-
-### 3. 集群扩缩容、滚动升级，业务方要跟着改配置
-
-当你下发「今晚下线 3 台 Broker，请各业务更新连接地址」时，每一次运维变更都变成一次跨团队协调。
-
-open-message 的应用只连一个 Proxy 地址（`om://host:port`）。Broker 扩缩、Drain、Unload 对应用透明，SDK 遇到 `NotOwner` / 超时会自动重新 Lookup 并重试，运维变更不需要业务改代码。
-
-### 4. 明明收到了发送成功，消息却丢了
-
-当写入端在内存里就返回成功，或只等单个副本落盘就 ack，机器一挂数据就没了。
-
-open-message 只在至少 Qa 个 Bookie 的 Journal 落盘后才返回 Receipt（K8s 默认 Qa=2，即挂 1 台不丢已确认消息）；坏盘后由 AutoRecovery 自动补副本。
-
-### 5. 主备切换后，日志出现了两个版本
-
-当旧主在网络分区后「诈尸」继续接受写入，新主也在写，恢复后两边日志分叉、顺序对不上。
-
-open-message 用租约 + epoch + Fence 保证同一时刻至多一个 Owner 能写：切换时先隔离旧主、Recover 出唯一的日志尾，再开新 ledger 续写。切换窗口存在（秒到数十秒），但不会出现双主分叉。
-
-### 6. 元数据层成了整个集群的天花板
-
-当所有 topic 的元数据压在单个协调服务上，分区数一多就卡住，再加计算节点也没用。
-
-open-message 的业务元数据放在可分片的 KV（Oxia）上，不同 key 的写入并行；Meta 吃紧时加 shard 即可。
-
-### 7. 消费跟不上生产，加消费者却没有变快
-
-当单个订阅只能被一个消费者消费时，堆积再多也只能干等。
-
-open-message 提供 Exclusive / Failover / Shared / Key_Shared 四种订阅模式：要提速用 Shared（多消费者并行）或加分区；要保序用 Exclusive / Failover；Key_Shared 兼顾同 key 有序与并行。
-
-### 8. 接入一个消息系统，要先读懂它的架构文档
-
-当接入指南里全是内部概念，业务方不得不先理解协调、选举、副本，才能发出第一条消息。
-
-open-message 的应用开发者只需读 [docs/user](./docs/user/README.md) 和官方 SDK 即可完成收发；语义上诚实承诺：默认 at-least-once，不宣称 exactly-once。
+| 痛点 | 做法 |
+|---|---|
+| **流量翻倍，加机器却要先搬几 TB 历史** — 消息与计算绑本地盘，扩容要重均衡旧分区，IO 打满还只能低峰做 | 消息体在 open-ledger；Broker 只持有 topic 所有权。新节点注册即接新写，**历史消息不搬** |
+| **半夜节点宕机，要人登上去手工恢复** — 「高可用」依赖拷数据、改配置、重启 | Broker / Bookie / Meta 常见故障自动收敛：租约过期 → 接管 → Fence → Recover；人工只留给机房级灾难 |
+| **扩缩容 / 滚动升级，业务要改连接配置** — 每次运维变成跨团队协调 | 应用只连 Proxy（`om://host:port`）；Drain / Unload 透明，SDK 对 `NotOwner` / 超时自动 Lookup 重试 |
+| **明明发送成功，消息却丢了** — 内存成功或单副本落盘就 ack | Receipt 要求 ≥Qa 个 Bookie **Journal 落盘**（K8s 默认 Qa=2）；坏盘由 AutoRecovery 补副本 |
+| **主备切换后日志分叉成两个版本** — 旧主诈尸与新主双写 | 租约 + epoch + Fence：**至多一主**；先隔离旧主、Recover 唯一尾，再开新 ledger（有秒级窗口，无双主分叉） |
+| **元数据层成了集群天花板** — 单协调服务扛不住分区膨胀 | 业务 Meta 在可分片 Oxia；异 key 并行写，吃紧就加 shard |
+| **消费跟不上，加消费者也不快** — 单订阅只能单消费者 | Exclusive / Failover / Shared / Key_Shared：要吞吐用 Shared 或加分区，要保序用 Exclusive / Failover |
+| **接入要先啃完整架构文档** — 内部概念拦在发第一条消息之前 | 应用侧读 [docs/user](./docs/user/README.md) + 官方 SDK 即可；默认 **at-least-once**，不宣称 exactly-once |
 
 **能力主张（合同见 [34](./docs/design/34-architecture-goals.md)）**
 

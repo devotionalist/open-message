@@ -9,53 +9,16 @@ A compute/storage-separated messaging system built for **very large scale, high 
 
 ## Problems It Solves
 
-### 1. Traffic doubles, but adding machines means moving terabytes of history first
-
-When messages and compute are tied to the same machine's local disk, scaling out means rebalancing old partitions onto new nodes: the more data you have, the longer the move takes, I/O is saturated, and you can only do it during off-peak hours.
-
-open-message keeps message bodies in a separate storage layer (open-ledger Bookies). Brokers do not store messages; they only hold topic ownership. When you scale out, a new node registers and starts taking new writes right away, while historical messages stay exactly where they are.
-
-### 2. A node dies at 2 a.m. and the on-call engineer has to fix it by hand
-
-When "high availability" means someone has to log in after the primary dies to copy data, edit configs, and restart, every incident becomes a manual intervention.
-
-In open-message, common failures (Broker crash, a single Bookie disk failure, Meta shard failover) converge automatically: lease expires → a new node takes over → Fence → Recover → service resumes. Human intervention is needed only for data-center-level disasters or metadata corruption.
-
-### 3. Scaling or rolling upgrades force every application team to change their config
-
-When you announce "we are taking 3 Brokers down tonight, please update your connection addresses," every operational change turns into a cross-team coordination effort.
-
-Applications connect to open-message through a single Proxy address (`om://host:port`). Broker scaling, Drain, and Unload are transparent to applications; the SDK automatically re-Lookups and retries on `NotOwner` or timeout, so operational changes require no application code changes.
-
-### 4. The send was reported as successful, but the message is gone
-
-When the writer returns success from memory, or acks after only a single replica hits disk, data vanishes the moment a machine dies.
-
-open-message returns a Receipt only after at least Qa Bookies have persisted to Journal (K8s default Qa=2, so losing 1 Bookie does not lose acknowledged messages); after a disk fails, AutoRecovery rebuilds the replica automatically.
-
-### 5. After a failover, the log has two divergent versions
-
-When the old primary comes back as a zombie after a network partition and keeps accepting writes while the new primary is also writing, the two logs diverge after recovery and the ordering no longer lines up.
-
-open-message uses lease + epoch + Fence to guarantee that at most one Owner can write at any moment: on failover it first isolates the old primary, Recovers a single authoritative log tail, then opens a new ledger to continue writing. A failover window does exist (seconds to tens of seconds), but split-brain divergence cannot happen.
-
-### 6. The metadata layer becomes the ceiling of the entire cluster
-
-When metadata for every topic is pinned to a single coordination service, things stall once the partition count grows, and adding more compute nodes does not help.
-
-open-message keeps business metadata in a shardable KV store (Oxia), where writes to different keys proceed in parallel; when Meta is under pressure, add shards.
-
-### 7. Consumption cannot keep up with production, and adding consumers does not help
-
-When a subscription can only be consumed by a single consumer, all you can do is watch the backlog grow.
-
-open-message provides four subscription modes: Exclusive / Failover / Shared / Key_Shared. Use Shared (parallel multi-consumer) or add partitions for throughput; use Exclusive / Failover for ordering; Key_Shared gives both per-key ordering and parallelism.
-
-### 8. Integrating with a messaging system requires reading its architecture docs first
-
-When the getting-started guide is full of internal concepts, application teams have to understand coordination, elections, and replication before they can send their first message.
-
-With open-message, application developers only need [docs/user](./docs/en/user/README.md) and the official SDK to produce and consume. The delivery semantics are stated honestly: at-least-once by default, no exactly-once claims.
+| Pain | Approach |
+|---|---|
+| **Traffic doubles, but scaling means moving TBs of history** — messages tied to local disks; rebalance saturates I/O and needs off-peak windows | Message bodies in open-ledger; Brokers hold ownership only. New nodes take new writes immediately; **history stays put** |
+| **Node dies at 2 a.m.; on-call must fix by hand** — HA means copy data, edit config, restart | Common Broker / Bookie / Meta faults self-heal: lease expires → take over → Fence → Recover; humans only for DC-scale disasters |
+| **Scale / rolling upgrade forces apps to change endpoints** — every ops change becomes cross-team coordination | Apps use one Proxy (`om://host:port`); Drain / Unload are transparent; SDK re-Lookups and retries on `NotOwner` / timeout |
+| **Send looked successful, but the message is gone** — ack from memory or a single replica | Receipt only after ≥Qa Bookie **Journal** persistence (K8s default Qa=2); AutoRecovery rebuilds after disk loss |
+| **Failover leaves two divergent log versions** — zombie primary keeps writing beside the new one | Lease + epoch + Fence: **at most one Owner**; isolate old primary, Recover one tail, open a new ledger (seconds-long window, no split-brain) |
+| **Metadata becomes the cluster ceiling** — one coordinator chokes as partitions grow | Business Meta on shardable Oxia; different keys write in parallel; add shards under pressure |
+| **Consumers cannot keep up; adding more does not help** — one subscription, one consumer | Exclusive / Failover / Shared / Key_Shared: Shared or more partitions for throughput; Exclusive / Failover for order |
+| **Integration requires reading the full architecture first** — internal concepts block the first produce | App path: [docs/user](./docs/en/user/README.md) + official SDKs; default **at-least-once**, no exactly-once claims |
 
 **Capability claims (see [34](./docs/en/design/34-architecture-goals.md) for the contract)**
 
