@@ -315,13 +315,13 @@ impl RemoteOl {
             let bookies = inner.pool.conns_arc();
             let (tx, rx) = tokio::sync::oneshot::channel();
             // Shared pipe pool: caps OS threads while keeping bookie gRPC off Tokio.
-            if let Err(e) = schedule_pipe_job(move || {
+            if !schedule_pipe_job(move || {
                 let res =
                     append_entry(bookies.as_ref(), &meta, entry_id, lac, &payload).map_err(map_err);
                 let _ = tx.send(res);
             }) {
                 slot.pending.remove(&entry_id);
-                return Err(Error::Other(e.to_string()));
+                return Err(Error::Other("pipeline worker pool closed".into()));
             }
             (entry_id, rx)
         };

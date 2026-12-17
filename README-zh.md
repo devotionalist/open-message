@@ -169,6 +169,8 @@ cargo test
 | `OXIA_ADDR` / `OXIA_PREFIX` | Oxia；前缀默认 `/om/` |
 | `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | 远程 OL（必填；无内存后端） |
 | `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Cursor Meta 合并：间隔 ms（50）/ 积压阈值（256）/ 跨 sub 并发 CAS（16） |
+| `OM_SEND_PIPELINE` / `OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` | Produce：单连接在途（64）/ Tokio produce 池（默认 `pipeline×conn_budget`）/ 队列（`workers×2`）/ 估连接数（16） |
+| `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` / `OPENLEDGER_QW_TAIL` | OL 阻塞池（RTT 在途槽）：入口编排（`max(128,4×CPU)`）/ 每 Bookie RPC（`max(256,8×CPU)`）/ Qw fanout 门闩（默认=pipe） |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum（k8s 默认 3/2/2） |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker 监听与 Admin |
 

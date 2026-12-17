@@ -171,7 +171,9 @@ Orphan: Create not attached to chain → [22-orphan-gc.md](./22-orphan-gc.md).
 
 Receipt **only** after Client confirms Qa durable; Broker must not Receipt early.
 **Readability**: a Qa Receipt does not require this end to have waited for contiguous LAC; the Writer still advances contiguous LAC, and consumers become readable once LAC catches up (holes fill → visible; aligns with pipeline).
-**Qa early return**: `append_entry` may return once Qa journal acks arrive — it need not join remaining slow write-set replicas. Outstanding Qw RPCs continue in the background; `OPENLEDGER_QW_TAIL` (default sized like the pipe pool) caps in-flight fanouts so early return cannot flood bookies. Recover / fence paths still join all workers.
+**Qa early return**: `append_entry` may return once Qa journal acks arrive — it need not join remaining slow write-set replicas. Outstanding Qw RPCs continue in the background; `OPENLEDGER_QW_TAIL` (default sized like pipe workers: `max(128, 4×CPU)`) caps in-flight fanouts so early return cannot flood bookies. Recover / fence paths still join all workers.
+
+**Blocking I/O pools (open-ledger-client)**: sync gRPC must leave Tokio workers. Entry orchestration uses the **pipe** pool (`OPENLEDGER_PIPE_WORKERS`, default `max(128, 4×CPU)`); per-bookie AddEntry uses a separate **rpc** pool (`OPENLEDGER_RPC_WORKERS`, default `max(256, 8×CPU)`). Pool size is **RTT in-flight slots** (throughput ≈ `pipe_workers / Qa latency`), not CPU cores. The two pools must not merge: a pipe worker waiting on Qa would deadlock under saturation if child RPC jobs shared the same worker set.
 
 ## 6. Processes and ports (deploy)
 
