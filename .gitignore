@@ -7,10 +7,6 @@ tmp/
 .cursor/
 web/console/node_modules/
 web/console/dist/
-# Process artifacts (docs/STRUCTURE.md): keep local only
-docs/implementation-plan.md
-docs/roles/
-docs/ops/records/
-docs/en/implementation-plan.md
-docs/en/roles/
-docs/en/ops/records/
+# Process artifacts (see docs/README.md): keep local only
+docs/zh/usage/ops/records/
+docs/en/usage/ops/records/

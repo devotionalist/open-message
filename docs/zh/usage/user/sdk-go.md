@@ -1,0 +1,76 @@
+# Go SDK（客户面）
+
+> Language: **中文** | [English](../../../en/usage/user/sdk-go.md)
+
+规格：[33-customer-usage.md](../../develop/design/33-customer-usage.md)。  
+官方库：[open-message-client-go](https://github.com/devotionalist/open-message-client-go)（另有 [Rust](https://github.com/devotionalist/open-message-client-rust)）。  
+示例：`examples/produce-consume`。
+
+## 安装
+
+```bash
+go get github.com/devotionalist/open-message-client-go@latest
+```
+
+本地开发可（`replace` 右侧用本机**绝对路径**）：
+
+```text
+replace github.com/devotionalist/open-message-client-go => /absolute/path/to/open-message-client-go
+```
+
+## 连接
+
+```go
+import om "github.com/devotionalist/open-message-client-go"
+
+c, err := om.Connect(ctx, om.Config{
+  ServiceURL: "om://proxy.example:6650", // 生产默认 Proxy 绝对地址；勿枚举 Broker
+  AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
+  MaxPending: 1000,
+  MaxRetries: 8,
+})
+```
+
+`ServiceURL` 填 **Proxy** 绝对地址 `om://host:port`（亦接受裸 `host:port`；SDK 拨号剥掉 scheme 后 TCP）。勿写各 Broker 地址。
+
+## 生产
+
+```go
+p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true) // 末参=幂等
+ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
+// 仅收到 Receipt（无 error）才算成功；失败见 errors-and-retries
+```
+
+同 Owner 存活期内，开启幂等后相同 `sequence_id` 不会重复落盘（M2）。**不要**宣称崩溃切主后仍精确一次（见 [delivery-semantics](./delivery-semantics.md)）。
+
+## 消费
+
+```go
+co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
+_ = co.Flow(ctx, 10)
+msg, err := co.Receive(ctx)
+_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+```
+
+## 官方客户端
+
+| 语言 | 仓库 | 示例 |
+|---|---|---|
+| Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) | `examples/produce-consume` |
+| Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) | `examples/produce_consume` |
+
+Go / Rust 对本地 Broker 一键验收（主机 port-forward `broker-0`；因无法解析集群内 Owner DNS）：
+
+```bash
+./scripts/sdk-accept-all.sh
+```
+
+## 本地 K8s 验收
+
+```bash
+./scripts/k8s-up.sh
+./scripts/k8s-customer-accept.sh   # 集群内 Go 镜像 → Proxy
+./scripts/sdk-accept-all.sh        # 主机侧 Go/Rust SDK → broker-0
+```
+
+期望输出含 `customer-acceptance: PASS` / `sdk-accept-all: PASS`。

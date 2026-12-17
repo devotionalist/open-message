@@ -244,7 +244,7 @@ report = {
     "post_scale_consume": bool($pass_post_consume),
   },
   "reasons": json.loads('''$REASONS_JSON'''),
-  "design": "docs/design/31-test-strategy.md §6A",
+  "design": "docs/zh/test/31-test-strategy.md §6A",
 }
 open("$REPORT", "w").write(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report, indent=2))

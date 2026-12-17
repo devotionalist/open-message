@@ -18,9 +18,9 @@
 | **主备切换后日志分叉成两个版本** — 旧主诈尸与新主双写 | 租约 + epoch + Fence：**至多一主**；先隔离旧主、Recover 唯一尾，再开新 ledger（有秒级窗口，无双主分叉） |
 | **元数据层成了集群天花板** — 单协调服务扛不住分区膨胀 | 业务 Meta 在可分片 Oxia；异 key 并行写，吃紧就加 shard |
 | **消费跟不上，加消费者也不快** — 单订阅只能单消费者 | Exclusive / Failover / Shared / Key_Shared：要吞吐用 Shared 或加分区，要保序用 Exclusive / Failover |
-| **接入要先啃完整架构文档** — 内部概念拦在发第一条消息之前 | 应用侧读 [docs/user](./docs/user/README.md) + 官方 SDK 即可；默认 **at-least-once**，不宣称 exactly-once |
+| **接入要先啃完整架构文档** — 内部概念拦在发第一条消息之前 | 应用侧读 [docs/user](./docs/zh/usage/user/README.md) + 官方 SDK 即可；默认 **at-least-once**，不宣称 exactly-once |
 
-**能力主张（合同见 [34](./docs/design/34-architecture-goals.md)）**
+**能力主张（合同见 [34](./docs/zh/develop/design/34-architecture-goals.md)）**
 
 | | |
 |---|---|
@@ -37,7 +37,7 @@
 | LedgerMeta / AR | open-ledger Metadata `/open-ledger/`（与 OM 前缀隔离） |
 | 生产入口 | Proxy（`om://host:port`）；Broker 对应用透明 |
 
-默认 **at-least-once**；跨切主精确一次见 [23](./docs/design/23-producer-idempotency.md)。**不加未压测的 QPS 口号**。
+默认 **at-least-once**；跨切主精确一次见 [23](./docs/zh/develop/design/23-producer-idempotency.md)。**不加未压测的 QPS 口号**。
 
 ---
 
@@ -69,7 +69,7 @@
 
 - 客户端对 `NotOwner` / `Timeout` / 断连：**Lookup → 换后端 → 有限退避重试**（Go / Rust SDK）
 - 统一入口连 Proxy；Broker 地址对应用透明
-- 手册：[扩容](./docs/ops/runbooks/scale-out.md) · [缩容](./docs/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/ops/runbooks/broker-drain-unload.md)
+- 手册：[扩容](./docs/zh/usage/ops/runbooks/scale-out.md) · [缩容](./docs/zh/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/zh/usage/ops/runbooks/broker-drain-unload.md)
 
 ### 3. 数据一致性
 
@@ -88,7 +88,7 @@
 
 ### 4. 数据存储
 
-语义对齐 BookKeeper；实现仓 [open-ledger](https://github.com/devotionalist/open-ledger)。细章：[01](./docs/design/01-ledger.md) · [17](./docs/design/17-storage-vs-bookkeeper.md) · [19](./docs/design/19-open-ledger-integration.md)。
+语义对齐 BookKeeper；实现仓 [open-ledger](https://github.com/devotionalist/open-ledger)。细章：[01](./docs/zh/develop/design/01-ledger.md) · [17](./docs/zh/develop/design/17-storage-vs-bookkeeper.md) · [19](./docs/zh/develop/design/19-open-ledger-integration.md)。
 
 - **Append-only Ledger**：CLOSED 不可变；`MessageID=(ledgerId,entryId)` 生命周期唯一
 - **ManagedLedger**：Broker 只编 topic → ledger id 链；单本 Meta / ensemble / fragment 由 OL 自管
@@ -96,11 +96,11 @@
 - **LAC**：仅 `entryId ≤ LAC` 可读
 - **换 ensemble**：写路径单盘失败可换 fragment；已 Qa 确认不丢
 - **策略**：`persistence{E,Qw,Qa}`、retention / backlog；调耐久只影响**新** ledger
-- **Offload（M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL（[24](./docs/design/24-offload.md)）
+- **Offload（M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL（[24](./docs/zh/develop/design/24-offload.md)）
 
 ### 5. 节点故障自恢复
 
-常见故障停在 **L0–L2 自愈**（[00 §2](./docs/design/00-principles.md)）；日常依赖人工搬盘 = 设计失败。
+常见故障停在 **L0–L2 自愈**（[00 §2](./docs/zh/develop/design/00-principles.md)）；日常依赖人工搬盘 = 设计失败。
 
 | 故障面 | 自愈路径 | 用户观感 |
 |---|---|---|
@@ -111,7 +111,7 @@
 | **Meta 分片切换** | ErrRetry / 法定人数恢复；禁假装切主完成 | Lookup / 租约恢复后继续 |
 | **旧主诈尸** | epoch / Fence 拒绝旧写 | 防双主分叉 |
 
-演练：`faultdrill`、本地 K8s fault drill（[32](./docs/design/32-operations.md)）。
+演练：`faultdrill`、本地 K8s fault drill（[32](./docs/zh/develop/design/32-operations.md)）。
 
 ### 消息与订阅
 
@@ -127,7 +127,7 @@
 |---|---|
 | `broker` | Oxia Meta + OM 协议 + Admin + open-ledger Client |
 | `proxy` | 生产入口；多 Broker bootstrap |
-| `om-console` | 运维 Console（拓扑 + Admin BFF；[25 §6](./docs/design/25-admin-api.md)） |
+| `om-console` | 运维 Console（拓扑 + Admin BFF；[25 §6](./docs/zh/develop/design/25-admin-api.md)） |
 | `faultdrill` | Admin Drain 演练 |
 | `omexample` / `omstress` | 验收示例 / 压测 |
 
@@ -189,18 +189,19 @@ cargo test
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
 `ServiceURL`：生产用 Proxy 绝对地址，如 `om://proxy.example:6650`（拨号剥 scheme → TCP `proxy.example:6650`）。  
-一键验收：`./scripts/sdk-accept-all.sh`（[docs/user/sdk-go.md](./docs/user/sdk-go.md)）。
+一键验收：`./scripts/sdk-accept-all.sh`（[docs/zh/usage/user/sdk-go.md](./docs/zh/usage/user/sdk-go.md)）。
 
 ---
 
 ## 文档
 
-| | |
+中英同级：[docs/zh/](./docs/zh/README.md) · [docs/en/](./docs/en/README.md) · [总入口](./docs/README.md)
+
+| 目录 | |
 |---|---|
-| 中文权威 | [docs/README.md](./docs/README.md) |
-| English mirror | [docs/en/README.md](./docs/en/README.md)（中文为设计不变量权威） |
-| 架构目标 / 硬约束 | [34](./docs/design/34-architecture-goals.md) · [00](./docs/design/00-principles.md) |
-| 可跑示例 | [examples/README.md](./examples/README.md) |
+| [docs/zh/develop/](./docs/zh/develop/) · [docs/en/develop/](./docs/en/develop/) | 开发 |
+| [docs/zh/test/](./docs/zh/test/) · [docs/en/test/](./docs/en/test/) | 测试 |
+| [docs/zh/usage/](./docs/zh/usage/) · [docs/en/usage/](./docs/en/usage/) | 使用 |
 
 ---
 
@@ -208,7 +209,7 @@ cargo test
 
 | 企业 | 说明 |
 |---|---|
-| [极风文档](./docs/enterprise/jifeng-docs.md) | 演示账号与离线版下载 |
+| [极风文档](./docs/zh/usage/enterprise/jifeng-docs.md) | 演示账号与离线版下载 |
 
 ---
 

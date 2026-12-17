@@ -1,0 +1,76 @@
+# Go SDK (customer face)
+
+> Language: [中文](../../../zh/usage/user/sdk-go.md) | **English**
+
+Spec: [33-customer-usage.md](../../zh/develop/design/33-customer-usage.md).  
+Official library: [open-message-client-go](https://github.com/devotionalist/open-message-client-go) (also [Rust](https://github.com/devotionalist/open-message-client-rust)).  
+Example: `examples/produce-consume`.
+
+## Install
+
+```bash
+go get github.com/devotionalist/open-message-client-go@latest
+```
+
+For local development you may (`replace` right-hand side = **absolute** filesystem path):
+
+```text
+replace github.com/devotionalist/open-message-client-go => /absolute/path/to/open-message-client-go
+```
+
+## Connect
+
+```go
+import om "github.com/devotionalist/open-message-client-go"
+
+c, err := om.Connect(ctx, om.Config{
+  ServiceURL: "om://proxy.example:6650", // absolute Proxy URL; do not enumerate Brokers
+  AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
+  MaxPending: 1000,
+  MaxRetries: 8,
+})
+```
+
+`ServiceURL` is the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). Do not hard-code Broker addresses.
+
+## Produce
+
+```go
+p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true) // last arg = idempotency
+ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
+// Only a Receipt (no error) counts as success; failures → errors-and-retries
+```
+
+While the same Owner is alive, with idempotency on, the same `sequence_id` does not double-append (M2). **Do not** claim exact-once after crash failover (see [delivery-semantics](./delivery-semantics.md)).
+
+## Consume
+
+```go
+co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
+_ = co.Flow(ctx, 10)
+msg, err := co.Receive(ctx)
+_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+```
+
+## Official clients
+
+| Language | Repository | Example |
+|---|---|---|
+| Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) | `examples/produce-consume` |
+| Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) | `examples/produce_consume` |
+
+Go / Rust one-shot acceptance against local Broker (host port-forward `broker-0`; cannot resolve in-cluster Owner DNS):
+
+```bash
+./scripts/sdk-accept-all.sh
+```
+
+## Local K8s acceptance
+
+```bash
+./scripts/k8s-up.sh
+./scripts/k8s-customer-accept.sh   # in-cluster Go image → Proxy
+./scripts/sdk-accept-all.sh        # host-side Go/Rust SDKs → broker-0
+```
+
+Expected output includes `customer-acceptance: PASS` / `sdk-accept-all: PASS`.

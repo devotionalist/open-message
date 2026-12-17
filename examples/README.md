@@ -1,6 +1,6 @@
 # Examples
 
-> Language: **中文** | [English](../docs/en/user/getting-started.md)
+> Language: **中文** | [English](../docs/en/usage/user/getting-started.md)
 
 本仓内置可跑通的 **Produce → Consume → Ack** 示例（OM wire，不依赖外部 SDK）。
 

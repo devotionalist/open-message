@@ -22,9 +22,45 @@ mkdir -p "$OUT_DIR"
 PROXY_PORT="${OM_PROXY_PORT:-16650}"
 B0_PORT="${OM_B0_PORT:-16651}"
 B1_PORT="${OM_B1_PORT:-16652}"
+B2_PORT="${OM_B2_PORT:-16653}"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done; }
 trap cleanup EXIT
+
+# Host omscenario cannot resolve *.svc.cluster.local; rewrite Lookup owners via port-forwards.
+# Include broker-2 when the StatefulSet has scaled past 2 replicas.
+owner_map_env() {
+  local map="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}"
+  if kubectl -n "$NS_OM" get pod broker-2 >/dev/null 2>&1; then
+    map="${map},broker-2=127.0.0.1:${B2_PORT}"
+  fi
+  printf '%s' "$map"
+}
+
+start_broker_pfs() {
+  kubectl -n "$NS_OM" port-forward pod/broker-0 "${B0_PORT}:6650" >/tmp/om-sc-pf-b0.log 2>&1 &
+  PIDS+=($!)
+  kubectl -n "$NS_OM" port-forward pod/broker-1 "${B1_PORT}:6650" >/tmp/om-sc-pf-b1.log 2>&1 &
+  PIDS+=($!)
+  if kubectl -n "$NS_OM" get pod broker-2 >/dev/null 2>&1; then
+    kubectl -n "$NS_OM" port-forward pod/broker-2 "${B2_PORT}:6650" >/tmp/om-sc-pf-b2.log 2>&1 &
+    PIDS+=($!)
+  fi
+}
+
+wait_pf_ports() {
+  local ports=("$PROXY_PORT" "$B0_PORT" "$B1_PORT")
+  if kubectl -n "$NS_OM" get pod broker-2 >/dev/null 2>&1; then
+    ports+=("$B2_PORT")
+  fi
+  local port
+  for port in "${ports[@]}"; do
+    for _ in $(seq 1 60); do
+      if nc -z 127.0.0.1 "$port" 2>/dev/null; then break; fi
+      sleep 0.25
+    done
+  done
+}
 
 pass=0
 fail=0
@@ -42,16 +78,8 @@ cargo build --release -p omscenario
 echo "==> port-forward proxy/brokers"
 kubectl -n "$NS_OM" port-forward svc/proxy "${PROXY_PORT}:6650" >/tmp/om-sc-pf-proxy.log 2>&1 &
 PIDS+=($!)
-kubectl -n "$NS_OM" port-forward pod/broker-0 "${B0_PORT}:6650" >/tmp/om-sc-pf-b0.log 2>&1 &
-PIDS+=($!)
-kubectl -n "$NS_OM" port-forward pod/broker-1 "${B1_PORT}:6650" >/tmp/om-sc-pf-b1.log 2>&1 &
-PIDS+=($!)
-for port in "$PROXY_PORT" "$B0_PORT" "$B1_PORT"; do
-  for _ in $(seq 1 40); do
-    if nc -z 127.0.0.1 "$port" 2>/dev/null; then break; fi
-    sleep 0.25
-  done
-done
+start_broker_pfs
+wait_pf_ports
 sleep 3
 
 MODE_RC=0
@@ -61,7 +89,7 @@ if [[ "$SECTION" == "all" || "$SECTION" == "modes" ]]; then
   log_line ""
   set +e
   OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-  OM_OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
+  OM_OWNER_MAP="$(owner_map_env)" \
   OM_AUTH_TOKEN="$AUTH" \
   OM_MSG_COUNT="${OM_MSG_COUNT:-40}" \
   OM_SCENARIO="${OM_SCENARIO:-all}" \
@@ -104,16 +132,8 @@ refresh_pfs() {
   PIDS=()
   kubectl -n "$NS_OM" port-forward svc/proxy "${PROXY_PORT}:6650" >/tmp/om-sc-pf-proxy.log 2>&1 &
   PIDS+=($!)
-  kubectl -n "$NS_OM" port-forward pod/broker-0 "${B0_PORT}:6650" >/tmp/om-sc-pf-b0.log 2>&1 &
-  PIDS+=($!)
-  kubectl -n "$NS_OM" port-forward pod/broker-1 "${B1_PORT}:6650" >/tmp/om-sc-pf-b1.log 2>&1 &
-  PIDS+=($!)
-  for port in "$PROXY_PORT" "$B0_PORT" "$B1_PORT"; do
-    for _ in $(seq 1 60); do
-      if nc -z 127.0.0.1 "$port" 2>/dev/null; then break; fi
-      sleep 0.25
-    done
-  done
+  start_broker_pfs
+  wait_pf_ports
   sleep 2
 }
 
@@ -124,7 +144,7 @@ smoke_produce() {
   local i rc=1
   for i in 1 2 3 4 5; do
     OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-    OM_OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
+    OM_OWNER_MAP="$(owner_map_env)" \
     OM_AUTH_TOKEN="$AUTH" \
     OM_MSG_COUNT=8 \
     OM_SCENARIO=M-E1 \

@@ -8,8 +8,8 @@ while IFS= read -r -d '' f; do
   rel="${f#"$root/docs/"}"
   case "$rel" in
     en/*) continue ;;
-    # Process artifacts stay local (see .gitignore / STRUCTURE §1.6)
-    implementation-plan.md|roles/*|ops/records/*) continue ;;
+    # Process artifacts stay local (see .gitignore / docs/README.md)
+    zh/usage/ops/records/*|en/usage/ops/records/*) continue ;;
   esac
   en="$root/docs/en/$rel"
   if [[ ! -f "$en" ]]; then

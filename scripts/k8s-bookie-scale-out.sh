@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bookie scale-out drill under multi-topic traffic + newly created topics.
 #
-# Design notes (docs/design/07, docs/design/20 §3.1):
+# Design notes (docs/zh/develop/design/07, docs/zh/develop/design/20 §3.1):
 # - Historical ledger ensembles are not moved on bookie scale-out.
 # - Runtime Create candidates follow OL bookie registry; BOOKIE_ADDRS is seed only.
 # - Default path: scale bookie STS only — no Broker env patch / roll.

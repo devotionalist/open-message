@@ -18,9 +18,9 @@ A compute/storage-separated messaging system built for **very large scale, high 
 | **Failover leaves two divergent log versions** — zombie primary keeps writing beside the new one | Lease + epoch + Fence: **at most one Owner**; isolate old primary, Recover one tail, open a new ledger (seconds-long window, no split-brain) |
 | **Metadata becomes the cluster ceiling** — one coordinator chokes as partitions grow | Business Meta on shardable Oxia; different keys write in parallel; add shards under pressure |
 | **Consumers cannot keep up; adding more does not help** — one subscription, one consumer | Exclusive / Failover / Shared / Key_Shared: Shared or more partitions for throughput; Exclusive / Failover for order |
-| **Integration requires reading the full architecture first** — internal concepts block the first produce | App path: [docs/user](./docs/en/user/README.md) + official SDKs; default **at-least-once**, no exactly-once claims |
+| **Integration requires reading the full architecture first** — internal concepts block the first produce | App path: [docs/user](./docs/en/usage/user/README.md) + official SDKs; default **at-least-once**, no exactly-once claims |
 
-**Capability claims (see [34](./docs/en/design/34-architecture-goals.md) for the contract)**
+**Capability claims (see [34](./docs/en/develop/design/34-architecture-goals.md) for the contract)**
 
 | | |
 |---|---|
@@ -37,7 +37,7 @@ A compute/storage-separated messaging system built for **very large scale, high 
 | LedgerMeta / AR | open-ledger Metadata `/open-ledger/` (isolated from the OM prefix) |
 | Produce entry point | Proxy (`om://host:port`); Brokers are transparent to applications |
 
-**At-least-once** by default; exactly-once across failover is covered in [23](./docs/en/design/23-producer-idempotency.md). **No unbenchmarked QPS claims.**
+**At-least-once** by default; exactly-once across failover is covered in [23](./docs/en/develop/design/23-producer-idempotency.md). **No unbenchmarked QPS claims.**
 
 ---
 
@@ -69,7 +69,7 @@ Concurrency scales approximately linearly with resources: adding nodes raises pa
 
 - Clients handle `NotOwner` / `Timeout` / disconnects with **Lookup → switch backend → bounded backoff retry** (Go / Rust SDK)
 - A single entry point via the Proxy; Broker addresses are transparent to applications
-- Runbooks: [Scale out](./docs/en/ops/runbooks/scale-out.md) · [Scale in](./docs/en/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/en/ops/runbooks/broker-drain-unload.md)
+- Runbooks: [Scale out](./docs/en/usage/ops/runbooks/scale-out.md) · [Scale in](./docs/en/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/en/usage/ops/runbooks/broker-drain-unload.md)
 
 ### 3. Data consistency
 
@@ -88,7 +88,7 @@ Hard prohibitions: reporting a successful write before Recover completes; two Ow
 
 ### 4. Data storage
 
-Semantics align with BookKeeper; the implementation lives in [open-ledger](https://github.com/devotionalist/open-ledger). Details: [01](./docs/en/design/01-ledger.md) · [17](./docs/en/design/17-storage-vs-bookkeeper.md) · [19](./docs/en/design/19-open-ledger-integration.md).
+Semantics align with BookKeeper; the implementation lives in [open-ledger](https://github.com/devotionalist/open-ledger). Details: [01](./docs/en/develop/design/01-ledger.md) · [17](./docs/en/develop/design/17-storage-vs-bookkeeper.md) · [19](./docs/en/develop/design/19-open-ledger-integration.md).
 
 - **Append-only Ledger**: CLOSED is immutable; `MessageID=(ledgerId,entryId)` is unique for its lifetime
 - **ManagedLedger**: the Broker only maintains the topic → ledger id chain; per-ledger Meta / ensemble / fragment are managed by OL
@@ -96,11 +96,11 @@ Semantics align with BookKeeper; the implementation lives in [open-ledger](https
 - **LAC**: only `entryId ≤ LAC` is readable
 - **Ensemble change**: a single disk failure on the write path can switch to a new fragment; writes already confirmed at Qa are not lost
 - **Policies**: `persistence{E,Qw,Qa}`, retention / backlog; durability changes affect only **new** ledgers
-- **Offload (M3)**: only CLOSED ledgers are offloaded to object storage; direct writes from the hot path are forbidden; location lives only in OL ([24](./docs/en/design/24-offload.md))
+- **Offload (M3)**: only CLOSED ledgers are offloaded to object storage; direct writes from the hot path are forbidden; location lives only in OL ([24](./docs/en/develop/design/24-offload.md))
 
 ### 5. Self-recovery from node failures
 
-Common failures stop at **L0–L2 self-healing** ([00 §2](./docs/en/design/00-principles.md)); depending on manual data moves for day-to-day operation is a design failure.
+Common failures stop at **L0–L2 self-healing** ([00 §2](./docs/en/develop/design/00-principles.md)); depending on manual data moves for day-to-day operation is a design failure.
 
 | Failure | Self-healing path | What users see |
 |---|---|---|
@@ -111,7 +111,7 @@ Common failures stop at **L0–L2 self-healing** ([00 §2](./docs/en/design/00-p
 | **Meta shard failover** | ErrRetry / quorum recovery; pretending failover completed is forbidden | Continues once Lookup / lease recovers |
 | **Zombie old primary** | epoch / Fence rejects stale writes | Prevents split-brain divergence |
 
-Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/design/32-operations.md)).
+Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/develop/design/32-operations.md)).
 
 ### Messaging and subscriptions
 
@@ -127,7 +127,7 @@ Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/design/32-operations
 |---|---|
 | `broker` | Oxia Meta + OM protocol + Admin + open-ledger Client |
 | `proxy` | Produce entry point; multi-Broker bootstrap |
-| `om-console` | Operations console (topology + Admin BFF; [25 §6](./docs/en/design/25-admin-api.md)) |
+| `om-console` | Operations console (topology + Admin BFF; [25 §6](./docs/en/develop/design/25-admin-api.md)) |
 | `faultdrill` | Admin Drain drill |
 | `omexample` / `omstress` | Acceptance example / stress test |
 
@@ -189,7 +189,7 @@ Local K8s:
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
 `ServiceURL`: in production use the absolute Proxy address, e.g. `om://proxy.example:6650` (the scheme is stripped on dial → TCP `proxy.example:6650`).  
-One-shot acceptance: `./scripts/sdk-accept-all.sh` ([docs/user/sdk-go.md](./docs/en/user/sdk-go.md)).
+One-shot acceptance: `./scripts/sdk-accept-all.sh` ([docs/zh/usage/user/sdk-go.md](./docs/en/usage/user/sdk-go.md)).
 
 ---
 
@@ -199,7 +199,7 @@ One-shot acceptance: `./scripts/sdk-accept-all.sh` ([docs/user/sdk-go.md](./docs
 |---|---|
 | Authoritative (Chinese) | [docs/README.md](./docs/README.md) |
 | English mirror | [docs/en/README.md](./docs/en/README.md) (the Chinese docs are authoritative for design invariants) |
-| Architecture goals / hard constraints | [34](./docs/en/design/34-architecture-goals.md) · [00](./docs/en/design/00-principles.md) |
+| Architecture goals / hard constraints | [34](./docs/en/develop/design/34-architecture-goals.md) · [00](./docs/en/develop/design/00-principles.md) |
 | Runnable examples | [examples/README.md](./examples/README.md) (Chinese) |
 
 ---
