@@ -204,6 +204,14 @@ One-shot acceptance: `./scripts/sdk-accept-all.sh` ([docs/en/usage/user/sdk-go.m
 
 ---
 
+## Enterprises using open-message
+
+| Enterprise | Notes |
+|---|---|
+| [Jifeng Docs](./docs/en/usage/enterprise/jifeng-docs.md) | Demo account and offline downloads |
+
+---
+
 ## License
 
 Apache License 2.0 — see [LICENSE](./LICENSE).
