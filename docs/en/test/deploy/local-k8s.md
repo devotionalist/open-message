@@ -198,3 +198,7 @@ Single-node kind is enough for M1; M2 quorum / kill Bookie suggests **≥2 worke
 - Bookie/Meta data visible on host `/var/open-message/...`; data remains after Pod delete (Retain/PVC recreate can remount).  
 - Chaos/drills do **not** depend on cloud CSI.  
 - Test-env convention: local K8s + om-hostpath (consistent with this doc).  
+- **Add Bookie replicas** (once visible in registry): **no** `BOOKIE_ADDRS` change / Broker rollout; new Create ensembles may include the new node (design/20 §3.1).  
+- **Add Broker replicas** (once NodeStore Serving): **no** `DEFAULT_BROKER` change / Proxy rollout; Lookup/forward reaches the new Owner (design/14 §6.1).  
+
+

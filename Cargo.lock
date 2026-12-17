@@ -1298,7 +1298,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "om-wire",
+ "oxia-client",
  "parking_lot",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",

@@ -24,6 +24,7 @@
 | R1 | Fence + Recover | §4 | 11、20 |
 | L1 | 正常滚本三步 | §5 | 02 §3.1 |
 | S1–S3 | 扩容 Broker / Bookie / Meta | §6–§8 | 05、02、architecture §6 |
+| BK-pool | **Bookie 候选池热更新**（seed + registry SoT） | §7 + [20 §3.1](./20-broker-openledger-contract.md) | 20、01 |
 | AR | AutoRecovery 补副本 | §9 | 03 |
 | PX | **经 Proxy 生产/消费** | §10 | 14 |
 | ID | **生产幂等 M2/M3** | §11 | 23 |
@@ -477,11 +478,14 @@ sequenceDiagram
 
 ## 7. 扩容：加 Bookie（主存）
 
+权威热更新算法与平滑约束：[20 §3.1](./20-broker-openledger-contract.md)（**BK-pool**）。`BOOKIE_ADDRS` 仅 seed；运行期 SoT = OL Bookie Registry；**无需**滚动 Broker。
+
 ### 7.1 设计图
 
 ```mermaid
 flowchart TD
-  Add[Add Bookie Bn] --> Pool[Ensemble candidate pool]
+  Add[Add Bookie Bn] --> Reg[OL_BookieRegistry]
+  Reg --> Pool[BookiePool_reconcile]
   Pool --> NewL[New ledger Create uses Bn]
   Pool --> Frag[New fragment may use Bn]
   Pool --> AR[AutoRecovery target optional]
@@ -495,13 +499,18 @@ sequenceDiagram
   autonumber
   participant Ops
   participant OLReg as OL_BookieRegistry
+  participant Pool as BookiePool
   participant ML as ManagedLedger
   participant OL as open_ledger_Client
   participant Bn as NewBookie_openledgerd
 
-  Ops->>OLReg: register bookie Bn
+  Ops->>Bn: start
+  Bn->>OLReg: ephemeral register
+  Pool->>OLReg: watch_or_list reconcile
+  Pool->>Bn: dial background
+  Note over Pool: writable includes Bn
   Note over ML: later roll
-  ML->>OL: Create(E,Qw,Qa) 
+  ML->>OL: Create(E,Qw,Qa)
   Note over OL: Client picks ensemble including Bn; writes OL LedgerMeta
   OL->>Bn: createLedger / addEntry...
   ML->>ML: Cas OM LedgerIndex

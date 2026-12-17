@@ -1470,11 +1470,12 @@ impl Broker {
                 continue;
             };
             out.push(json!({
-                "brokerId": id,
-                "addr": rec.value.addr,
-                "status": rec.value.status,
-                "lastHeartbeatAt": rec.value.last_heartbeat_at,
-                "isolationGroups": rec.value.isolation_groups,
+                (crate::keys::stats::BROKER_ID): id,
+                (crate::keys::stats::ADDR): rec.value.addr,
+                (crate::keys::stats::STATUS): rec.value.status,
+                (crate::keys::stats::LAST_HEARTBEAT_AT): rec.value.last_heartbeat_at,
+                (crate::keys::stats::ISOLATION_GROUPS): rec.value.isolation_groups,
+                (crate::keys::stats::ADMIN_HTTP): rec.value.admin_http,
             }));
         }
         Ok(serde_json::to_string(&out)?)

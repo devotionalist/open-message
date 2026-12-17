@@ -198,3 +198,7 @@ kubectl apply -k deploy/k8s/
 - Bookie/Meta 数据在宿主机 `/var/open-message/...` 可见，删 Pod 后数据仍在（Retain/PVC 重建可挂回）。  
 - Chaos/演练 **不**依赖云 CSI。  
 - 测试环境约定：本地 K8s + om-hostpath（与本文一致）。  
+- **加 Bookie 副本**（registry 可见后）：**无需**改 `BOOKIE_ADDRS` / 滚动 Broker，新 Create ensemble 可含新节点（design/20 §3.1）。  
+- **加 Broker 副本**（NodeStore Serving 后）：**无需**改 `DEFAULT_BROKER` / 滚动 Proxy，Lookup/转发可达新 Owner（design/14 §6.1）。  
+
+

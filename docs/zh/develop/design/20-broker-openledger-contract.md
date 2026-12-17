@@ -82,6 +82,70 @@ Client：`open_ledger_client::BookieRegistry::list_alive` / `list_writable`（�
 
 **运维**：scale bookie → registry 可见 → **无需**改 Broker env / 滚动；磁盘满或 `--readonly` → 自动退出新选点池。
 
+#### 时序：扩容 Bookie（用户无感）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Ops
+  participant Bn as NewBookie
+  participant Reg as OL_BookieRegistry
+  participant Watch as Oxia_watch
+  participant Pool as BookiePool_on_Broker
+  participant ML as ManagedLedger
+
+  Ops->>Bn: start openledgerd
+  Bn->>Reg: ephemeral put /bookies/Bn
+  Watch-->>Pool: ping
+  Pool->>Reg: list_alive
+  Pool->>Bn: dial_bookie (background)
+  Note over Pool: writable += Bn
+  ML->>Pool: Create picks ensemble incl Bn
+```
+
+#### 时序：Readonly / 磁盘满
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Bn as Bookie
+  participant Reg as OL_BookieRegistry
+  participant Pool as BookiePool
+
+  Bn->>Reg: state=Readonly (disk watermark)
+  Pool->>Reg: list_alive / watch ping
+  Note over Pool: writable -= Bn; conns keep for OPEN
+  Note over Pool: new Create skips Bn
+```
+
+#### 时序：Registry 短暂空/失败（blip）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Pool as BookiePool
+  participant Reg as OL_BookieRegistry
+
+  Pool->>Reg: list_alive
+  Reg-->>Pool: empty or error
+  Note over Pool: warn; keep prior writable+conns
+  Pool->>Reg: retry (watch or period)
+  Reg-->>Pool: rows
+  Pool->>Pool: reconcile_registry
+```
+
+#### 冷启动与失败面
+
+| 情况 | 行为 |
+|---|---|
+| Seed dial 成功、registry 尚空 | 用 seed 作 writable；registry 出现后扩池 |
+| Seed 不足 E、registry 滞后 | Create → `Unavailable`（退避）；调和后恢复 |
+| Writable &lt; E（隔离组过窄 / 多数 Readonly） | Create → `Unavailable`；不清空已有 conn |
+| Registry list 失败 / 扫空 | **不**清空池；warn + 上一快照 |
+| 已有 OPEN / CLOSED ledger | **不改** fragment；历史不动 |
+
+**禁止**：把 `BOOKIE_ADDRS` 当成全集；扩容靠改 Broker env + 滚动。流程索引见 [13](./13-flows-and-diagrams.md) **BK-pool**。
+
 ## 4. OffloadLocation 挂哪（已定）
 
 | 字段 | 位置 |

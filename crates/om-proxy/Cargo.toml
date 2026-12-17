@@ -11,3 +11,5 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
+reqwest = { workspace = true }
+oxia-client = { workspace = true }

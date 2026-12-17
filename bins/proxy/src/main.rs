@@ -1,9 +1,13 @@
 //! Proxy binary: client ingress that Lookups and forwards to topic Owners.
 //!
 //! Env:
-//!   LISTEN_ADDR       client listen address (default `:6650` → `0.0.0.0:6650`)
-//!   DEFAULT_BROKER    comma-separated bootstrap brokers (default `127.0.0.1:6651`)
-//!   RUST_LOG          tracing filter
+//!   LISTEN_ADDR              client listen address (default `:6650` → `0.0.0.0:6650`)
+//!   DEFAULT_BROKER           comma-separated bootstrap **seed** brokers (design/14 §6.1)
+//!   OM_BROKER_REFRESH_SECS   roster period fallback (default 5; `0` disables refresh)
+//!   OXIA_ADDR / OXIA_PREFIX  OM Meta Oxia for NodeStore **watch** (optional; period-only if unset)
+//!   OM_ADMIN_PORT            Broker Admin port derived from OM advertise (default 8080)
+//!   AUTH_TOKEN / OM_AUTH_TOKEN  Bearer for Admin NodeStore list
+//!   RUST_LOG                 tracing filter
 
 use om_proxy::{Config, Proxy};
 use om_wire::env;
@@ -14,8 +18,8 @@ use std::time::Duration;
 /// Steps:
 /// 1. Init JSON tracing from `RUST_LOG`.
 /// 2. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`).
-/// 3. Parse comma-separated `DEFAULT_BROKER` bootstrap list.
-/// 4. Construct [`Proxy`] with 15s shutdown grace and start accept loop.
+/// 3. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.
+/// 4. Construct [`Proxy`] with 15s shutdown grace and start accept + roster watch/refresh.
 /// 5. Await ctrl-c, then [`Proxy::stop`].
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,10 +40,28 @@ async fn main() -> anyhow::Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let refresh_secs = std::env::var(env::BROKER_REFRESH_SECS)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(5);
+    let admin_port = std::env::var(env::ADMIN_PORT)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(8080);
+    let auth_token = std::env::var(env::AUTH_TOKEN_LEGACY)
+        .or_else(|_| std::env::var(env::AUTH_TOKEN))
+        .unwrap_or_default();
+    let oxia_addr = std::env::var(env::OXIA_ADDR).unwrap_or_default();
+    let oxia_prefix = std::env::var(env::OXIA_PREFIX).unwrap_or_else(|_| "/om/".into());
     let p = Proxy::new(Config {
         listen_addr: listen,
         brokers,
         shutdown_grace: Duration::from_secs(15),
+        broker_refresh: Duration::from_secs(refresh_secs),
+        auth_token,
+        admin_port,
+        oxia_addr,
+        oxia_prefix,
         ..Config::default()
     });
     p.clone().start().await?;

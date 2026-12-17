@@ -1,14 +1,18 @@
 //! Proxy: client ingress, Lookup cache/singleflight, forward to topic Owner (design/14).
 //!
 //! Clients connect here instead of talking to brokers directly. The proxy:
-//! - bootstraps against configured brokers and caches `Lookup` → Owner URLs
+//! - bootstraps against a hot-refreshed Broker roster (design/14 §6.1) and caches `Lookup` → Owner URLs
 //! - opens per-session Owner connections after `Producer` / `Subscribe`
 //! - forwards data frames as raw wire bytes (no re-encode)
 //! - invalidates cache entries on `NotOwner` so clients recover after ownership moves
 
+mod node_watch;
+mod roster;
+
 use om_wire::{
     client_msg, err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame,
 };
+use roster::{spawn_refresh_loop, BrokerRoster, OxiaWatchConfig};
 
 /// Connected `clientVersion` values this proxy sends on outbound Connects.
 mod client_version {
@@ -31,12 +35,23 @@ use tokio::sync::{oneshot, Mutex, Notify};
 pub struct Config {
     /// TCP listen address for client ingress (e.g. `0.0.0.0:6650`).
     pub listen_addr: String,
-    /// Bootstrap broker addresses used for Connect / Lookup.
+    /// Bootstrap broker seed addresses (`DEFAULT_BROKER`; runtime roster may grow).
     pub brokers: Vec<String>,
     /// Max wait for in-flight client sessions during [`Proxy::stop`].
     pub shutdown_grace: Duration,
     /// TTL for cached topic → Owner URL entries.
     pub lookup_ttl: Duration,
+    /// Period for Broker roster refresh from NodeStore Admin (`0` disables).
+    /// When Oxia watch is enabled, watch pings also trigger an immediate refresh.
+    pub broker_refresh: Duration,
+    /// Bearer token for Broker Admin (empty = no auth header).
+    pub auth_token: String,
+    /// Admin HTTP port derived from OM `host:6650` advertise addresses.
+    pub admin_port: u16,
+    /// OM Meta Oxia address for NodeStore watch (empty = period-only).
+    pub oxia_addr: String,
+    /// OM Meta Oxia key prefix (default `/om/`).
+    pub oxia_prefix: String,
 }
 
 impl Default for Config {
@@ -46,6 +61,11 @@ impl Default for Config {
             brokers: vec!["127.0.0.1:6651".into()],
             shutdown_grace: Duration::from_secs(15),
             lookup_ttl: Duration::from_secs(2),
+            broker_refresh: Duration::from_secs(5),
+            auth_token: String::new(),
+            admin_port: 8080,
+            oxia_addr: String::new(),
+            oxia_prefix: "/om/".into(),
         }
     }
 }
@@ -185,28 +205,35 @@ impl SessionMaps {
 /// Client-facing proxy process: accept clients, cache Lookups, forward to Owners.
 pub struct Proxy {
     cfg: Config,
-    stopping: AtomicBool,
+    stopping: Arc<AtomicBool>,
     active: AtomicUsize,
     drained: Notify,
     stop_tx: SyncMutex<Option<oneshot::Sender<()>>>,
     bound: SyncMutex<Option<String>>,
     lookup: LookupCache,
+    roster: Arc<BrokerRoster>,
 }
 
 impl Proxy {
     /// Build a new proxy from `cfg` (not yet listening).
     ///
-    /// Steps: copy lookup TTL → zero active/stopping → empty bound/stop channel → wrap in `Arc`.
+    /// Steps: copy lookup TTL → install seed [`BrokerRoster`] → zero active/stopping → wrap in `Arc`.
     pub fn new(cfg: Config) -> Arc<Self> {
         let ttl = cfg.lookup_ttl;
+        let roster = Arc::new(BrokerRoster::new(
+            cfg.brokers.clone(),
+            cfg.auth_token.clone(),
+            cfg.admin_port,
+        ));
         Arc::new(Self {
             cfg,
-            stopping: AtomicBool::new(false),
+            stopping: Arc::new(AtomicBool::new(false)),
             active: AtomicUsize::new(0),
             drained: Notify::new(),
             stop_tx: SyncMutex::new(None),
             bound: SyncMutex::new(None),
             lookup: LookupCache::new(ttl),
+            roster,
         })
     }
 
@@ -217,18 +244,46 @@ impl Proxy {
         self.bound.lock().clone()
     }
 
+    /// Snapshot of the live Broker bootstrap roster (design/14 §6.1).
+    ///
+    /// Steps: delegate to [`BrokerRoster::snapshot`].
+    pub fn broker_roster(&self) -> Vec<String> {
+        self.roster.snapshot()
+    }
+
     /// Bind the listen socket and accept client connections until [`Self::stop`].
     ///
     /// Steps:
     /// 1. Bind `listen_addr` and record the local address in `bound`.
-    /// 2. Install a oneshot stop channel into `stop_tx`.
-    /// 3. Spawn the accept loop: on stop signal exit; on accept, reject if stopping,
+    /// 2. Spawn Broker roster refresh (design/14 §6.1) unless `broker_refresh` is zero.
+    /// 3. Install a oneshot stop channel into `stop_tx`.
+    /// 4. Spawn the accept loop: on stop signal exit; on accept, reject if stopping,
     ///    else spawn `serve_client` and track `active` / `drained`.
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
         let addr = listener.local_addr()?.to_string();
         *self.bound.lock() = Some(addr.clone());
-        tracing::info!(%addr, brokers=?self.cfg.brokers, "proxy started");
+        tracing::info!(
+            %addr,
+            seeds=?self.cfg.brokers,
+            refresh_secs=self.cfg.broker_refresh.as_secs(),
+            "proxy started"
+        );
+
+        let oxia = if self.cfg.oxia_addr.is_empty() {
+            None
+        } else {
+            Some(OxiaWatchConfig {
+                addr: self.cfg.oxia_addr.clone(),
+                prefix: self.cfg.oxia_prefix.clone(),
+            })
+        };
+        spawn_refresh_loop(
+            Arc::clone(&self.roster),
+            self.cfg.broker_refresh,
+            Arc::clone(&self.stopping),
+            oxia,
+        );
 
         let (tx, mut rx) = oneshot::channel();
         *self.stop_tx.lock() = Some(tx);
@@ -300,22 +355,26 @@ impl Proxy {
         Ok(s)
     }
 
-    /// Round-robin across configured brokers until one accepts.
+    /// Round-robin across the live Broker roster until one accepts.
     ///
     /// Steps:
-    /// 1. Pick a time-based start index into `brokers`.
-    /// 2. Try `dial` on each broker in order from that index.
-    /// 3. Return the first success `(stream, addr)`, or the last error.
+    /// 1. Snapshot [`BrokerRoster`] (seed until first successful refresh).
+    /// 2. Pick a time-based start index into the snapshot.
+    /// 3. Try `dial` on each address; return first success `(stream, addr)`, or last error.
     async fn dial_bootstrap(&self) -> anyhow::Result<(TcpStream, String)> {
-        let n = self.cfg.brokers.len();
+        let brokers = self.roster.snapshot();
+        let n = brokers.len();
+        if n == 0 {
+            return Err(anyhow::anyhow!("no brokers in roster"));
+        }
         let start = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as usize)
-            % n.max(1);
+            % n;
         let mut last = anyhow::anyhow!("no brokers");
         for i in 0..n {
-            let addr = &self.cfg.brokers[(start + i) % n];
+            let addr = &brokers[(start + i) % n];
             match self.dial(addr).await {
                 Ok(s) => return Ok((s, addr.clone())),
                 Err(e) => last = e,

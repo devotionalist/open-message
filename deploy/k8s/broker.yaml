@@ -63,8 +63,11 @@ spec:
               value: "0"
             - name: MIN_BOOKIES
               value: "3"
+            # Seed only (design/20 §3.1); runtime Create pool follows OL bookie registry — do not list every bookie.
             - name: BOOKIE_ADDRS
-              value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181,bookie-3.bookie.open-ledger.svc.cluster.local:3181"
+              value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181"
+            - name: OL_BOOKIE_RECONCILE_SECS
+              value: "5"
           ports:
             - containerPort: 6650
               name: om

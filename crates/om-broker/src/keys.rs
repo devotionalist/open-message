@@ -90,6 +90,12 @@ pub mod env {
 pub mod stats {
     pub const BROKER_ID: &str = "brokerId";
     pub const STATUS: &str = "status";
+    /// NodeStore advertise / OM client address (`host:port`).
+    pub const ADDR: &str = "addr";
+    /// Peer Admin HTTP base URL when present (`http://host:8080`).
+    pub const ADMIN_HTTP: &str = "adminHttp";
+    pub const LAST_HEARTBEAT_AT: &str = "lastHeartbeatAt";
+    pub const ISOLATION_GROUPS: &str = "isolationGroups";
     pub const OWNED: &str = "owned";
     pub const PRODUCE_OK: &str = "produceOk";
     pub const PRODUCE_ERR: &str = "produceErr";

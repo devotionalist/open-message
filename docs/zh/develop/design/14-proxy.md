@@ -100,8 +100,48 @@ sequenceDiagram
 ## 6. 扩容
 
 - **加 Proxy**：无状态复制；LB 加后端。  
-- **加 Broker**：Proxy 侧 Lookup 自然指向新 owner，Client 不改配置。  
+- **加 Broker**：Proxy 侧 Lookup 自然指向新 owner，Client 不改配置；**Broker roster 热更新**见 §6.1（**无需**滚动 Proxy）。  
 - Proxy CPU/带宽是新瓶颈面 → 与 Broker 独立扩。
+
+### 6.1 Broker roster 热更新（已定；同构 Bookie 池）
+
+**问题**：若 bootstrap 冻在进程启动的 `DEFAULT_BROKER` 静态列表，扩容 Broker 必须逐个重启 Proxy。
+
+**选型**：与 [20 §3.1](./20-broker-openledger-contract.md) Bookie 池同构——
+
+| Bookie 池 | Proxy Broker roster |
+|---|---|
+| SoT: OL `/open-ledger/bookies/` | SoT: OM NodeStore `node/broker/{id}`（经任意已知 Broker Admin `GET /admin/v1/brokers`；取 `addr` 且 `status=Serving`） |
+| Seed: `BOOKIE_ADDRS` | Seed: `DEFAULT_BROKER`（K8s 可用 headless `broker...svc:6650` **仅作 seed / DNS 展开**，非权威全集） |
+| Watch + period | **Oxia notifications watch**（前缀 `{OXIA_PREFIX}node/broker/`）+ 周期 list 兜底（`OM_BROKER_REFRESH_SECS`，默认 5）；与 Bookie 同构 |
+| 热路径不 dial 发现 | `dial_bootstrap` / Owner dial 只用 roster 快照；refresh 在后台更新 |
+| 扫空 / 失败不清空 | Admin / DNS 失败 → 保留上一 roster |
+| 摘除平滑 | 非 Serving → 移出 bootstrap 候选；已建 Owner 转发靠 NotOwner + Lookup 自愈 |
+
+**明确不做**：以 headless DNS 为唯一 SoT（无 Serving / Drain / heartbeat 语义）；扩容靠改 Proxy env 后滚动。`OXIA_ADDR` 未配置时退化为仅周期 refresh（开发/单测）。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Ops
+  participant Bnew as NewBroker
+  participant NS as NodeStore_Oxia
+  participant Watch as Proxy_oxia_watch
+  participant Px as Proxy_roster
+  participant C as Client
+
+  Ops->>Bnew: scale STS
+  Bnew->>NS: Register Serving
+  Watch-->>Px: ping
+  Px->>Bnew: GET /admin/v1/brokers
+  Bnew-->>Px: addrs Serving
+  Note over Px: roster publish
+  Note over Px: period list is fallback
+  C->>Px: Lookup topic on Bnew
+  Px->>Bnew: forward
+```
+
+**验收**：`kubectl scale sts/broker` 后 **不重启 Proxy**，新 Owner Lookup/转发可达。
 
 ## 7. 安全
 

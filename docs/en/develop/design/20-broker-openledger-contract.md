@@ -82,6 +82,70 @@ Reconcile: **Oxia notifications watch** on `/open-ledger/bookies/` + periodic li
 
 **Ops**: scale bookie → registry visible → no Broker env/roll; disk full or `--readonly` → leave Create pool automatically.
 
+#### Sequence: bookie scale-out (user-transparent)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Ops
+  participant Bn as NewBookie
+  participant Reg as OL_BookieRegistry
+  participant Watch as Oxia_watch
+  participant Pool as BookiePool_on_Broker
+  participant ML as ManagedLedger
+
+  Ops->>Bn: start openledgerd
+  Bn->>Reg: ephemeral put /bookies/Bn
+  Watch-->>Pool: ping
+  Pool->>Reg: list_alive
+  Pool->>Bn: dial_bookie (background)
+  Note over Pool: writable += Bn
+  ML->>Pool: Create picks ensemble incl Bn
+```
+
+#### Sequence: Readonly / disk full
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Bn as Bookie
+  participant Reg as OL_BookieRegistry
+  participant Pool as BookiePool
+
+  Bn->>Reg: state=Readonly (disk watermark)
+  Pool->>Reg: list_alive / watch ping
+  Note over Pool: writable -= Bn; conns keep for OPEN
+  Note over Pool: new Create skips Bn
+```
+
+#### Sequence: registry empty/fail blip
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Pool as BookiePool
+  participant Reg as OL_BookieRegistry
+
+  Pool->>Reg: list_alive
+  Reg-->>Pool: empty or error
+  Note over Pool: warn; keep prior writable+conns
+  Pool->>Reg: retry (watch or period)
+  Reg-->>Pool: rows
+  Pool->>Pool: reconcile_registry
+```
+
+#### Cold start and failure surface
+
+| Case | Behavior |
+|---|---|
+| Seed dial OK, registry still empty | Serve with seed as writable; grow pool when registry appears |
+| Seed &lt; E, registry lagging | Create → `Unavailable` (backoff); recovers after reconcile |
+| Writable &lt; E (isolation too tight / mostly Readonly) | Create → `Unavailable`; do not clear existing conns |
+| Registry list fail / empty scan | **Do not** clear pool; warn + prior snapshot |
+| Existing OPEN / CLOSED ledgers | **Do not** rewrite fragments; history stays |
+
+**Forbidden**: treat `BOOKIE_ADDRS` as the full set; scale-out via Broker env change + rollout. Flow index: [13](./13-flows-and-diagrams.md) **BK-pool**.
+
 ## 4. Where OffloadLocation hangs (decided)
 
 | Field | Location |

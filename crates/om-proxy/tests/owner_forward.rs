@@ -23,6 +23,8 @@ async fn producer_send_reaches_owner_not_bootstrap() {
         brokers: vec![bootstrap],
         shutdown_grace: Duration::from_millis(200),
         lookup_ttl: Duration::from_secs(30),
+        broker_refresh: Duration::ZERO,
+        ..Config::default()
     });
     proxy.clone().start().await.unwrap();
     let proxy_addr = proxy.listen_addr().unwrap();

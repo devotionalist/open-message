@@ -2,7 +2,7 @@
 
 > Language: [中文](../../../ops/runbooks/bookie-down.md) | **English**
 
-Spec: [32-operations.md](../../../zh/develop/design/32-operations.md) §8.2. Design: [03](../../../zh/develop/design/03-autorecovery.md), [11](../../../zh/develop/design/11-ledger-recovery-deep.md).
+Spec: [32-operations.md](../../../zh/develop/design/32-operations.md) §8.2. Design: [03](../../../zh/develop/design/03-autorecovery.md), [11](../../../zh/develop/design/11-ledger-recovery-deep.md), [20 §3.1](../../../zh/develop/design/20-broker-openledger-contract.md) (hot candidate pool).
 
 ## 1. Symptoms
 
@@ -14,15 +14,15 @@ Writes that cannot meet Qa fail; already-written data needs AR.
 
 ## 3. Immediate isolation
 
-- Remove the failed Bookie from Ensemble candidates (if not automatic).  
+- **Create candidates converge automatically**: process death → registry ephemeral gone; disk full / `--readonly` → `Readonly`. Broker reconcile drops it from `writable` (conns may remain for OPEN ledgers). **Do not** hand-edit `BOOKIE_ADDRS` or roll Brokers.  
 - **When Qa is unmet, forbid hard-continuing writes** (let clients retry / roll ledger).
 
 ## 4. Steps
 
-1. Confirm node and disk.  
+1. Confirm node and disk; confirm registry / Broker `bookieWritable` no longer lists the failed node.  
 2. Trigger / wait for AutoRecovery.  
 3. Watch underreplicated → 0.  
-4. If permanently offline, follow Bookie scale-in runbook (guardrails).
+4. If permanently offline, follow Bookie scale-in runbook (guardrails); humans handle AR / scale-in only — not Broker seed env.
 
 ## 5. Verification
 

@@ -86,7 +86,7 @@ Broker **只**调用 `Client.Recover(ledgerId)`（及随后 Create + Cas LedgerI
 
 | 动作 | 行为 |
 |---|---|
-| 加 bookie | 进入池；**新 ledger / 新 fragment** 可用；历史 CLOSED 不动 |
+| 加 bookie | 注册 OL registry 后 Broker **热更新**候选池（[20 §3.1](./20-broker-openledger-contract.md)）；**新 ledger / 新 fragment** 可用；历史 CLOSED 不动；**无需**滚 Broker |
 | 单 ledger 写满盘 | Close + 新 ledger 选新 bookie |
 | 提高耐久 | namespace 调大 Qa/Qw（影响**新** ledger；旧账本不变） |
 

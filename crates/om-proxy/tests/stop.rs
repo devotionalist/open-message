@@ -10,6 +10,7 @@ async fn stop_closes_listener() {
         listen_addr: "127.0.0.1:0".into(),
         brokers: vec!["127.0.0.1:1".into()],
         shutdown_grace: Duration::from_millis(200),
+        broker_refresh: Duration::ZERO,
         ..Config::default()
     });
     p.clone().start().await.unwrap();

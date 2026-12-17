@@ -21,8 +21,19 @@ spec:
           env:
             - name: LISTEN_ADDR
               value: ":6650"
+            # Seed only (design/14 §6.1); runtime roster = NodeStore watch + Admin list (same shape as Bookie).
             - name: DEFAULT_BROKER
-              value: "broker-0.broker.open-message.svc.cluster.local:6650,broker-1.broker.open-message.svc.cluster.local:6650"
+              value: "broker.open-message.svc.cluster.local:6650"
+            - name: OM_BROKER_REFRESH_SECS
+              value: "5"
+            - name: OXIA_ADDR
+              value: "oxia.open-ledger.svc.cluster.local:6648"
+            - name: OXIA_PREFIX
+              value: "/om/"
+            - name: OM_ADMIN_PORT
+              value: "8080"
+            - name: AUTH_TOKEN
+              value: "dev-token"
           ports:
             - containerPort: 6650
               name: om

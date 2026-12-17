@@ -86,7 +86,7 @@ Conceptual result: OPEN/IN_RECOVERY → CLOSED + unique `lastEntryId`; concurren
 
 | Action | Behavior |
 |---|---|
-| Add bookie | joins pool; **new ledger / new fragment** can use it; historical CLOSED unchanged |
+| Add bookie | after OL registry registration, Broker **hot-refreshes** the candidate pool ([20 §3.1](./20-broker-openledger-contract.md)); **new ledger / new fragment** can use it; historical CLOSED unchanged; **no** Broker rollout |
 | Single ledger disk full | Close + new ledger picks new bookies |
 | Raise durability | namespace raises Qa/Qw (affects **new** ledgers; old ledgers unchanged) |
 

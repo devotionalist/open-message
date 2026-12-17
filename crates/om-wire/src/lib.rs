@@ -67,6 +67,17 @@ pub mod env {
     pub const SEND_PIPELINE: &str = "OM_SEND_PIPELINE";
     pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
     pub const DEFAULT_BROKER: &str = "DEFAULT_BROKER";
+    /// Seconds between Proxy Broker-roster refresh passes (design/14 §6.1; default 5).
+    /// Watch pings still trigger immediate refresh when Oxia is configured.
+    pub const BROKER_REFRESH_SECS: &str = "OM_BROKER_REFRESH_SECS";
+    /// Broker Admin HTTP port when deriving from OM advertise `host:6650` (default 8080).
+    pub const ADMIN_PORT: &str = "OM_ADMIN_PORT";
+    /// Shared Bearer token for Broker Admin (same value as Broker `AUTH_TOKEN`).
+    pub const AUTH_TOKEN_LEGACY: &str = "AUTH_TOKEN";
+    /// OM Meta Oxia address for NodeStore watch (design/14 §6.1; optional).
+    pub const OXIA_ADDR: &str = "OXIA_ADDR";
+    /// OM Meta Oxia key prefix (default `/om/`).
+    pub const OXIA_PREFIX: &str = "OXIA_PREFIX";
 }
 
 /// Subscribe `mode` string values (design 18 / 21).

@@ -100,8 +100,48 @@ To Client: **always only sees Proxy address**; failover digested by Proxy (or re
 ## 6. Scale-out
 
 - **Add Proxy**: stateless replicas; LB adds backends.  
-- **Add Broker**: Proxy Lookup naturally points to new owner; Client config unchanged.  
+- **Add Broker**: Proxy Lookup naturally points to new owner; Client config unchanged; **Broker roster hot-refresh** in §6.1 (**no** Proxy rollout).  
 - Proxy CPU/bandwidth is a new bottleneck plane → scale independently of Broker.
+
+### 6.1 Broker roster hot-refresh (decided; isomorphic to Bookie pool)
+
+**Problem**: Freezing bootstrap at process-start static `DEFAULT_BROKER` forces a Proxy restart on every Broker scale-out.
+
+**Choice**: Same shape as [20 §3.1](./20-broker-openledger-contract.md) Bookie pool —
+
+| Bookie pool | Proxy Broker roster |
+|---|---|
+| SoT: OL `/open-ledger/bookies/` | SoT: OM NodeStore `node/broker/{id}` (via any known Broker Admin `GET /admin/v1/brokers`; take `addr` with `status=Serving`) |
+| Seed: `BOOKIE_ADDRS` | Seed: `DEFAULT_BROKER` (K8s may use headless `broker...svc:6650` as **seed / DNS expand only**, not authoritative full set) |
+| Watch + period | **Oxia notifications watch** (prefix `{OXIA_PREFIX}node/broker/`) + periodic list fallback (`OM_BROKER_REFRESH_SECS`, default 5); same shape as Bookie |
+| No discovery dial on hot path | `dial_bootstrap` / Owner dial use roster snapshot; refresh updates in background |
+| Empty / failed scan keeps prior | Admin / DNS failure → keep prior roster |
+| Smooth remove | Non-Serving → drop from bootstrap candidates; established Owner forwards heal via NotOwner + Lookup |
+
+**Forbidden**: headless DNS as sole SoT (no Serving / Drain / heartbeat semantics); scale-out via Proxy env change + rollout. If `OXIA_ADDR` is unset, fall back to period-only refresh (dev/tests).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Ops
+  participant Bnew as NewBroker
+  participant NS as NodeStore_Oxia
+  participant Watch as Proxy_oxia_watch
+  participant Px as Proxy_roster
+  participant C as Client
+
+  Ops->>Bnew: scale STS
+  Bnew->>NS: Register Serving
+  Watch-->>Px: ping
+  Px->>Bnew: GET /admin/v1/brokers
+  Bnew-->>Px: addrs Serving
+  Note over Px: roster publish
+  Note over Px: period list is fallback
+  C->>Px: Lookup topic on Bnew
+  Px->>Bnew: forward
+```
+
+**Acceptance**: after `kubectl scale sts/broker`, **without** restarting Proxy, Lookup/forward to the new Owner succeeds.
 
 ## 7. Security
 
