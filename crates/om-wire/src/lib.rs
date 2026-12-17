@@ -4,6 +4,8 @@
 //! `magic(u16) | version(u8) | total_len(u32) | header_len(u16) | header_json | payload`.
 //! `total_len` covers `header_len` + header JSON + payload (not the 7-byte prefix).
 
+pub mod runtime;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;

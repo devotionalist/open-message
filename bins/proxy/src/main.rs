@@ -11,18 +11,24 @@
 
 use om_proxy::{Config, Proxy};
 use om_wire::env;
+use om_wire::runtime;
 use std::time::Duration;
 
 /// Purpose: Run the OM proxy process until SIGINT/SIGTERM-style ctrl-c.
 ///
 /// Steps:
-/// 1. Init JSON tracing from `RUST_LOG`.
-/// 2. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`).
-/// 3. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.
-/// 4. Construct [`Proxy`] with 15s shutdown grace and start accept + roster watch/refresh.
-/// 5. Await ctrl-c, then [`Proxy::stop`].
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
+/// 2. Init JSON tracing from `RUST_LOG`.
+/// 3. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`).
+/// 4. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.
+/// 5. Construct [`Proxy`] with 15s shutdown grace and start accept + roster watch/refresh.
+/// 6. Await ctrl-c, then [`Proxy::stop`].
+fn main() -> anyhow::Result<()> {
+    let rt = runtime::build_capped();
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .json()

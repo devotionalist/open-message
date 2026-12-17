@@ -171,9 +171,9 @@ Orphan：Create 未挂链 → [22-orphan-gc.md](./22-orphan-gc.md)。
 
 Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Receipt。  
 **可读性**：Qa Receipt 不要求本端已等齐连续 LAC；Writer 侧仍推进 contiguous LAC，消费读到 LAC 追上即可（空洞填平后可见，对齐 pipeline）。  
-**Qa 早返回**：`append_entry` 在 Qa 个 journal ack 到达后即可返回，**不必 join 写集中剩余慢副本**；未完成的 Qw RPC 在后台继续，并用 `OPENLEDGER_QW_TAIL`（默认与 pipe workers 同量级：`max(128, 4×CPU)`）限制仍在飞行的 fanout 数，避免早返回打爆 Bookie。Recover / fence 路径仍 join 全员。
+**Qa 早返回**：`append_entry_async`（及 sync `append_entry`）在 Qa 个 journal ack 到达后即可返回，**不必 join 写集中剩余慢副本**；未完成的 Qw RPC 在后台继续，并用 `OPENLEDGER_QW_TAIL`（默认 `max(128, 4×CPU)`，**信号量 permits**，不是 OS 线程）限制仍在飞行的 fanout 数，避免早返回打爆 Bookie。Recover / fence 路径仍 join 全员。
 
-**阻塞 I/O 线程池（open-ledger-client）**：sync gRPC 必须离开 Tokio worker。入口编排走 **pipe** 池（`OPENLEDGER_PIPE_WORKERS`，默认 `max(128, 4×CPU)`）；写集内每 Bookie 的 AddEntry 走独立 **rpc** 池（`OPENLEDGER_RPC_WORKERS`，默认 `max(256, 8×CPU)`）。池大小是 **RTT 在途槽位**（吞吐≈`pipe_workers/Qa延迟`），不是 CPU 核数。两池不可合并：pipe worker 在等 Qa 时若与 RPC 共用同一池，饱和时子任务无法调度会死锁。
+**Produce 并发模型（open-ledger-client）**：Broker 热路径 `RemoteOl::append` → `append_entry_async`，在 **调用方 Tokio runtime** 上 `await` Bookie gRPC（无 `Handle::block_on`、无 mega OS pipe/rpc 池）。并发上限由既有 `OM_SEND_PIPELINE` × 连接数 + Produce `AsyncPool` 承载。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` 仅服务 sync 桥（`PipelineWriter` / 测试），**默认与硬上限均为 `2×CPU`**（策略：专用 OS 池不超过 CPU 两倍）；本地 K8s **不再**设置这两项。Broker/proxy 进程 Tokio：`worker_threads=1×CPU`，`max_blocking_threads=2×CPU`（限制 `spawn_blocking` 膨胀）。`OPENLEDGER_QW_TAIL` 是信号量 permits（可按压测量级如 `512`），不是 OS 线程。
 
 ## 6. 进程与端口（部署）
 

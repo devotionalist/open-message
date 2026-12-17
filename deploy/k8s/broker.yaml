@@ -68,13 +68,10 @@ spec:
               value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181"
             - name: OL_BOOKIE_RECONCILE_SECS
               value: "5"
-            # OL blocking pools = RTT wait slots (design/20); match stress conc×pipeline headroom.
-            - name: OPENLEDGER_PIPE_WORKERS
-              value: "128"
-            - name: OPENLEDGER_RPC_WORKERS
-              value: "256"
+            # Produce uses append_entry_async on Tokio; Qw-tail is a semaphore (not OS threads).
+            # PIPE/RPC env left unset → tiny sync bridge defaults only (recover/tests).
             - name: OPENLEDGER_QW_TAIL
-              value: "128"
+              value: "512"
           ports:
             - containerPort: 6650
               name: om

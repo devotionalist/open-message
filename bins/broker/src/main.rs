@@ -18,18 +18,23 @@
 use om_broker::{env_config, Broker, BrokerDeps};
 use om_metadata::open_from_env;
 use om_ol::open_from_env as open_ol_from_env;
+use om_wire::runtime;
 use std::sync::Arc;
 
 /// Purpose: Run one broker process until SIGINT/SIGTERM.
 ///
 /// Steps:
-/// 1. Init JSON tracing from `RUST_LOG`.
-/// 2. Build [`Config`] via [`env_config`].
-/// 3. Open metadata + OL clients from env.
+/// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
+/// 2. Init JSON tracing from `RUST_LOG`.
+/// 3. Build [`Config`] via [`env_config`]; open metadata + OL from env.
 /// 4. Construct [`Broker`], [`Broker::start`] (wire + renew + admin).
 /// 5. Await shutdown signal, then [`Broker::stop`].
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let rt = runtime::build_capped();
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .json()

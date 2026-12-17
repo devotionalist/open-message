@@ -124,6 +124,7 @@ dependencies = [
  "om-broker",
  "om-metadata",
  "om-ol",
+ "om-wire",
  "tokio",
  "tracing",
  "tracing-subscriber",

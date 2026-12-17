@@ -170,7 +170,7 @@ cargo test
 | `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | Remote OL (required; there is no in-memory backend) |
 | `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Cursor Meta coalescing: interval ms (50) / backlog threshold (256) / concurrent CAS across subscriptions (16) |
 | `OM_SEND_PIPELINE` / `OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` | Produce path: per-conn in-flight (64) / Tokio produce pool (default `pipeline×conn_budget`) / queue (`workers×2`) / sizing budget (16) |
-| `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` / `OPENLEDGER_QW_TAIL` | OL client blocking pools (RTT wait slots): entry orchestration (`max(128,4×CPU)`) / per-bookie RPC (`max(256,8×CPU)`) / Qw fanout gate (default = pipe workers) |
+| `OPENLEDGER_QW_TAIL` | Async Qw-tail semaphore permits after Qa return (K8s: `512`; default `max(128,4×CPU)`). `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` sync-bridge OS pools default/cap **`2×CPU`**; produce uses Tokio `append_entry_async`. Broker/proxy Tokio: workers=`1×CPU`, `max_blocking_threads`=`2×CPU` |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum (K8s default 3/2/2) |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker listen addresses and Admin |
 

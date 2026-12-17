@@ -1,12 +1,9 @@
 //! Remote open-ledger via [open-ledger-client](https://github.com/devotionalist/open-ledger-client-rust)
 //! `GrpcBookie` + Oxia LedgerMeta (`OXIA_ADDR`, prefix `/open-ledger/`).
 //!
-//! Hot path mirrors [`PipelineWriter`](open_ledger_client::PipelineWriter):
-//! cached [`LedgerMeta`], background write-set append, Qa durable Receipt.
-//!
-//! `GrpcBookie::dial` must run off the Tokio runtime (nested runtime). Other
-//! blocking bookie/meta calls use dedicated threads or `spawn_blocking` so
-//! workers are not stalled on gRPC I/O.
+//! Hot path: cached [`LedgerMeta`] + [`append_entry_async`] on the broker Tokio
+//! runtime (true await AddEntry); Qa durable Receipt. Dial / recover / fence stay
+//! on blocking edges (`spawn_blocking` / dedicated threads).
 
 use crate::bookie_pool::{spawn_reconcile_loop, BookiePool, BookiePoolStats};
 use crate::oxia_meta::OxiaLedgerMetaStore;
@@ -14,9 +11,8 @@ use crate::oxia_registry::OxiaBookieRegistry;
 use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
 use open_ledger_client::BookieRegistry;
 use open_ledger_client::{
-    advance_lac, append_entry, bookie_refs, close_ledger, create_open_ledger, read_entry,
-    recover_ledger, schedule_pipe_job, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore,
-    Quorum,
+    advance_lac, append_entry_async, bookie_refs, close_ledger, create_open_ledger, read_entry,
+    recover_ledger, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore, Quorum,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashSet};
@@ -286,17 +282,17 @@ impl RemoteOl {
     ///
     /// Steps:
     /// 1. Under writers lock: require open slot; assign `entry_id`, insert into `pending`,
-    ///    `schedule_pipe_job` → `append_entry`; result via oneshot.
-    /// 2. Await oneshot (Qa); on Err remove pending and notify.
-    /// 3. Move id to `completed`, `advance_lac`, prune, notify waiters; **return entry_id**
-    ///    immediately (design/20 Qa Receipt). Visibility catches up as LAC contiguous.
+    ///    snapshot meta/LAC/bookie map; drop the lock.
+    /// 2. `await append_entry_async` on this Tokio runtime (true gRPC await; no OS pipe pool).
+    /// 3. On Err remove pending and notify; on Ok move id to `completed`, `advance_lac`,
+    ///    prune, notify waiters; **return entry_id** (design/20 Qa Receipt).
     ///
-    /// Failure: sealed / missing writer; entry id overflow; pool closed; append errors.
+    /// Failure: sealed / missing writer; entry id overflow; append errors.
     /// Invariant: LAC only advances through contiguous completed entry ids.
     pub async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
         let t0 = std::time::Instant::now();
         let inner = Arc::clone(&self.inner);
-        let (entry_id, rx) = {
+        let (entry_id, meta, lac, bookies) = {
             let mut writers = inner.writers.lock();
             let slot = writers
                 .get_mut(&ledger_id)
@@ -313,24 +309,14 @@ impl RemoteOl {
             let lac = slot.lac;
             // Snapshot Arc: stays valid if reconcile publishes a newer map.
             let bookies = inner.pool.conns_arc();
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            // Shared pipe pool: caps OS threads while keeping bookie gRPC off Tokio.
-            if !schedule_pipe_job(move || {
-                let res =
-                    append_entry(bookies.as_ref(), &meta, entry_id, lac, &payload).map_err(map_err);
-                let _ = tx.send(res);
-            }) {
-                slot.pending.remove(&entry_id);
-                return Err(Error::Other("pipeline worker pool closed".into()));
-            }
-            (entry_id, rx)
+            (entry_id, meta, lac, bookies)
         };
         let queued_us = t0.elapsed().as_micros();
 
         let t_qa = std::time::Instant::now();
-        if let Err(e) = rx
+        if let Err(e) = append_entry_async(bookies.as_ref(), &meta, entry_id, lac, &payload)
             .await
-            .unwrap_or_else(|_| Err(Error::Other("append worker dropped".into())))
+            .map_err(map_err)
         {
             let mut writers = inner.writers.lock();
             if let Some(slot) = writers.get_mut(&ledger_id) {
