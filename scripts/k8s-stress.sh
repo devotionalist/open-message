@@ -40,6 +40,7 @@ run_incluster() {
 
 run_portforward() {
   echo "==> build omstress (release)"
+  unset RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER || true
   cargo build --release -p omstress
   local PROXY_PORT="${OM_PROXY_PORT:-16650}"
   local B0_PORT="${OM_B0_PORT:-16651}"

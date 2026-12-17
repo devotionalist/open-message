@@ -144,7 +144,7 @@ Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 | AuthFailed | No | |
 | TopicNotFound | No | |
 | InvalidFrame / UnsupportedVersion | No | Upgrade or disconnect |
-| ProducerBusy / ConsumerBusy | Yes (duplicate id on same connection); Exclusive also has subscription conflict | Pick another id or mode; Dispatcher keys by per-connection Consumer object — **not** cluster-unique consumerId |
+| ProducerBusy / ConsumerBusy | Exclusive subscription conflict: **retryable** (sticky reconnect after prior consumer releases); same-connection duplicate id: pick another id | Dispatcher keys by per-connection Consumer object — **not** cluster-unique consumerId |
 | ProducerFenced | No / reconnect | Same-name idempotent Producer replaced (if enabled) |
 | ChecksumError | No | payload checksum failed |
 

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Run subscription-mode matrix (omscenario) + node fault/recovery checks.
 # Writes a markdown report under tmp/ops-records/.
+#
+# Env:
+#   OM_MATRIX_SECTION=all|modes|fault  (default all)
+#     modes — omscenario only (used by client-api gate S/O smokes)
+#     fault — section 2 node kills only
+#     all   — both
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NS_OM=open-message
 NS_OL=open-ledger
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
+SECTION="${OM_MATRIX_SECTION:-all}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${OM_OUT_DIR:-$ROOT/tmp/ops-records}"
 REPORT="$OUT_DIR/scenario-matrix-${STAMP}.md"
@@ -28,6 +35,8 @@ echo "# Scenario matrix ${STAMP}" >"$REPORT"
 echo >>"$REPORT"
 
 echo "==> build omscenario (release)"
+# Host build must not inherit musl linker flags from OL image builds.
+unset RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER || true
 cargo build --release -p omscenario
 
 echo "==> port-forward proxy/brokers"
@@ -45,28 +54,44 @@ for port in "$PROXY_PORT" "$B0_PORT" "$B1_PORT"; do
 done
 sleep 3
 
-echo "==> section 1: subscription modes (omscenario)"
-log_line "## 1. Multi-client subscription modes"
-log_line ""
-set +e
-OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-OM_OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
-OM_AUTH_TOKEN="$AUTH" \
-OM_MSG_COUNT="${OM_MSG_COUNT:-40}" \
-OM_SCENARIO="${OM_SCENARIO:-all}" \
-  ./target/release/omscenario 2>&1 | tee /tmp/omscenario.out
-MODE_RC=${PIPESTATUS[0]}
-set -e
-log_line '```'
-log_line "$(cat /tmp/omscenario.out)"
-log_line '```'
-log_line ""
-while read -r line; do
-  case "$line" in
-    *" PASS "*|\[PASS\]*) pass=$((pass + 1)) ;;
-    *" FAIL "*|\[FAIL\]*) fail=$((fail + 1)) ;;
-  esac
-done < <(grep -E '^\[(PASS|FAIL)\]' /tmp/omscenario.out || true)
+MODE_RC=0
+if [[ "$SECTION" == "all" || "$SECTION" == "modes" ]]; then
+  echo "==> section 1: subscription modes (omscenario)"
+  log_line "## 1. Multi-client subscription modes"
+  log_line ""
+  set +e
+  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+  OM_OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
+  OM_AUTH_TOKEN="$AUTH" \
+  OM_MSG_COUNT="${OM_MSG_COUNT:-40}" \
+  OM_SCENARIO="${OM_SCENARIO:-all}" \
+    ./target/release/omscenario 2>&1 | tee /tmp/omscenario.out
+  MODE_RC=${PIPESTATUS[0]}
+  set -e
+  log_line '```'
+  log_line "$(cat /tmp/omscenario.out)"
+  log_line '```'
+  log_line ""
+  while read -r line; do
+    case "$line" in
+      *" PASS "*|\[PASS\]*) pass=$((pass + 1)) ;;
+      *" FAIL "*|\[FAIL\]*) fail=$((fail + 1)) ;;
+    esac
+  done < <(grep -E '^\[(PASS|FAIL)\]' /tmp/omscenario.out || true)
+fi
+
+if [[ "$SECTION" == "modes" ]]; then
+  log_line ""
+  log_line "## Summary (modes only)"
+  log_line ""
+  log_line "pass=$pass fail=$fail skip=$skip mode_rc=$MODE_RC"
+  echo "report: $REPORT"
+  echo "summary: pass=$pass fail=$fail skip=$skip (modes-only)"
+  if [[ "$fail" -gt 0 || "$MODE_RC" -ne 0 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
 
 echo "==> section 2: node fault / recovery"
 log_line "## 2. Node fault then recovery"

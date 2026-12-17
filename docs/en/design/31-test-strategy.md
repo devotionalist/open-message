@@ -189,6 +189,39 @@ Regression: same topology vs baseline degradation beyond threshold (e.g. p99 +50
 
 ---
 
+## 6A. Client API under-traffic gate (mandatory)
+
+**Decision**: Every **client-facing wire API** (`om_wire::types`: Connect / Lookup / Producer / Send / Subscribe / Flow / Message / Ack* / Nack and success/error frames; four subscription modes) must pass three **under-traffic** validations in fixed order before labeling “customer-ready”:
+
+| Order | Class | What it proves | Entry |
+|---|---|---|---|
+| 1 | **Stress** S-* | Correctness + latency/error baseline under load; produce **and** consume | `scripts/k8s-stress.sh` (`OM_CONSUME=1`) + `scripts/k8s-scenario-matrix.sh` (modes/Nack) |
+| 2 | **Fault** C-* | Under sustained traffic, kill Broker/Bookie → safety (Receipt ⊆ readable) + liveness | `scripts/k8s-fault-drill.sh` (`faultdrill` dual path) |
+| 3 | **Scale** O-* | Under traffic, Broker/Bookie scale-out; clients unaffected or recover; new capacity takes traffic | `scripts/k8s-broker-scale-lb.sh` + `scripts/k8s-bookie-scale-out.sh` |
+
+**One-shot orchestrator**: `scripts/k8s-client-api-gate.sh` (runs the table in order; report `tmp/ops-records/client-api-gate-*.json`).
+
+### 6A.1 Why this is reasonable
+
+1. **Problem**: Smoke/unit green alone does not prove the customer path under load, faults, or capacity change.  
+2. **Order**: Stress first (correctness/ceiling); then fault (recovery); scale last (ops must not break the customer plane; prior conclusions stay valid if scale fails).  
+3. **Rejected**: Produce-only gates — consume frames are customer-facing and share this gate.  
+4. **Cost**: local K8s hostPath ≠ multi-failure-domain durability; reports must state the limit (§5).  
+5. **Acceptance**: orchestrator verdict PASS; each stage has no hard produce failure (or recovers inside the fault window) and post-scale new nodes see traffic.
+
+### 6A.2 API → coverage map (minimum)
+
+| Client surface | Stress | Fault | Scale |
+|---|---|---|---|
+| Connect / Lookup / Producer / Send / Receipt | omstress | faultdrill | bookie/broker scale waves |
+| Subscribe / Flow / Message / AckCumulative | omstress `OM_CONSUME=1` | faultdrill consume | post-scale consume sample (in gate) |
+| Exclusive / Failover / Shared / Key_Shared / Nack | omscenario (matrix) | post-fault matrix smoke (in gate) | post-scale matrix smoke (in gate) |
+| Ping/Pong | long-lived sessions (stress/fault) | same | same |
+
+Admin HTTP is **not** the SDK customer plane; out of this gate (O* / Admin drills).
+
+---
+
 ## 7. Scenario ID naming and mapping
 
 ```text
@@ -198,6 +231,7 @@ I-*   Integration
 C-*   Fault (unified with this doc / test/chaos)
 S-*   Stress
 O-*   Ops drill (ops role primary sign-off; test may automate spot checks)
+G-API Client API under-traffic gate (§6A; orchestrates S→C→O)
 ```
 
 Each design acceptance item must map to at least one ID; maintain the table (e.g. `test/README` or plan appendix).

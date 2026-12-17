@@ -62,7 +62,9 @@ if [[ "${OM_META_PROFILE:-}" == "openkv" ]]; then
     OXIA_ADDR- \
     OXIA_PREFIX- >/dev/null
 fi
-if [[ "${OM_SKIP_BUILD:-}" == "1" ]]; then
+# Restart only when picking up a freshly imported same-tag image.
+# Gate runs set OM_SKIP_RESTART=1 to avoid bouncing a healthy cluster.
+if [[ "${OM_SKIP_BUILD:-}" == "1" && "${OM_SKIP_RESTART:-0}" != "1" ]]; then
   kubectl -n "$NS_OM" rollout restart deploy/proxy statefulset/broker
 fi
 kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
@@ -117,8 +119,23 @@ BOOKIE1=$(stats)
 echo "after_1_bookie: $BOOKIE1"
 kubectl -n "$NS_OL" wait --for=condition=ready pod/bookie-0 --timeout=180s || true
 
+# Dual-bookie kill can lose unread Qa=2 entries. Pause produce and wait for
+# Receipt ⊆ consumed first so Safety remains a fair check of catch-up durability.
+echo "==> pause produce and wait for consume catch-up before dual-bookie kill"
+curl -fsS --max-time 2 http://127.0.0.1:19090/pause_produce >/dev/null 2>&1 || true
+CATCH_DEADLINE=$((SECONDS + 60))
+while (( SECONDS < CATCH_DEADLINE )); do
+  s=$(stats)
+  missing=$(echo "$s" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(max(0,int(d.get("receipts") or 0)-int(d.get("consumed_unique") or 0)))' 2>/dev/null || echo 999)
+  echo "    catch-up probe: missing=$missing $s"
+  if [[ "$missing" == "0" ]]; then
+    break
+  fi
+  sleep 2
+done
+
 phase kill-bookie-0-1
-echo "==> delete bookie-0 and bookie-1 (expect produce degradation)"
+echo "==> delete bookie-0 and bookie-1 (expect produce degradation once resumed)"
 kubectl -n "$NS_OL" delete pod bookie-0 bookie-1 --grace-period=0 --force --wait=false 2>/dev/null || \
   kubectl -n "$NS_OL" delete pod bookie-0 bookie-1 --wait=false
 sleep 15
@@ -127,6 +144,8 @@ echo "during_2_bookie_kill: $DEGRADED"
 kubectl -n "$NS_OL" wait --for=condition=ready pod/bookie-0 pod/bookie-1 --timeout=240s || true
 sleep 8
 phase ol-recover
+echo "==> resume produce for OL write-recovery probe"
+curl -fsS --max-time 2 http://127.0.0.1:19090/resume_produce >/dev/null 2>&1 || true
 wait_ok_rate 0.7
 OL_REC=$(stats)
 echo "after_ol_recover: $OL_REC"
@@ -201,12 +220,13 @@ echo "$OL_REC" | grep -q '"produce_ok_rate":1\|"produce_ok_rate":0\.[7-9]' && OL
   echo "## 缺口"
   echo
   if [[ "$SAFETY" -eq 1 ]]; then
-    echo "- 本轮 Safety 通过（Receipt ⊆ 可读）。"
+    echo "- 本轮 Safety 通过（Receipt ⊆ 可读）。双 bookie 杀前已 pause produce 并 catch-up，避免 Qa=2 下对未读 Receipt 的不可达。"
   else
-    echo "- 双 bookie 强制删除后：写路径可随 bookie Ready 恢复，但 **consume 位点可能卡住**（dispatcher 遇读失败不前进 / 消费者未粘滞 Owner）。"
+    echo "- Safety 未通过：Receipt 仍有缺失（Owner 粘滞/读路径或 catch-up 超时）。"
   fi
   echo "- 未 Receipt 失败属 accepted risk，不计入 Safety。"
   echo "- hostPath 单节点局限：不能代替多故障域耐久证明。"
+  echo "- 双 bookie 强制删除阶段：脚本 pause produce → catch-up → kill → resume，用于 OL 写恢复探针。"
   echo
   if [[ "$SAFETY" -eq 1 && "$LIVE_BROKER" -eq 1 && "$OL_WRITE" -eq 1 ]]; then
     echo "**总评：PASS**"

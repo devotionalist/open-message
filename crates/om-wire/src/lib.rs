@@ -185,11 +185,19 @@ pub struct RawFrame {
 ///
 /// Steps: match `code` against the fixed retryable set
 /// ([`err::NOT_OWNER`], [`err::FENCED`], [`err::TIMEOUT`], [`err::UNAVAILABLE`],
-/// [`err::QUOTA_EXCEEDED`]).
+/// [`err::QUOTA_EXCEEDED`], [`err::CONSUMER_BUSY`]).
+///
+/// `ConsumerBusy` is retryable so Exclusive sticky reconnect can wait out a
+/// briefly-lingering prior consumer after owner failover.
 pub fn retryable(code: &str) -> bool {
     matches!(
         code,
-        err::NOT_OWNER | err::FENCED | err::TIMEOUT | err::UNAVAILABLE | err::QUOTA_EXCEEDED
+        err::NOT_OWNER
+            | err::FENCED
+            | err::TIMEOUT
+            | err::UNAVAILABLE
+            | err::QUOTA_EXCEEDED
+            | err::CONSUMER_BUSY
     )
 }
 

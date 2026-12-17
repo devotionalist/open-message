@@ -9,7 +9,8 @@
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh
-./scripts/k8s-fault-drill.sh   # 持续流量 + 杀 broker/bookie
+# 客户端接口门禁：压力 → 带流量故障 → 带流量扩容（design/31 §6A）
+./scripts/k8s-client-api-gate.sh
 ```
 
 **Metadata 默认 Oxia**（复用 `open-ledger` 命名空间已有 `oxia` Service）：

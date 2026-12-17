@@ -136,8 +136,24 @@ print(json.dumps(out))
 }
 
 owned_summary() {
-  # Read JSON from stdin into an env var so python -c does not need a heredoc on stdin.
-  OM_LB_ROWS="$(cat)" python3 -c "import json,os; rows=json.loads(os.environ['OM_LB_ROWS']); parts=[f\"{r.get('brokerId')} owned={r.get('owned')} topics={r.get('topics')} status={r.get('status')}\" for r in rows]; print(' | '.join(parts)); owns=[int(r.get('owned') or 0) for r in rows]; print('owned_list=' + ','.join(map(str,owns)) + f' sum={sum(owns)} min={min(owns) if owns else 0} max={max(owns) if owns else 0}')"
+  # Read JSON from stdin into an env var (avoid nested f-string quoting in bash -c).
+  OM_LB_ROWS="$(cat)" python3 - <<'PY'
+import json, os
+rows = json.loads(os.environ["OM_LB_ROWS"])
+parts = [
+    "%s owned=%s topics=%s status=%s"
+    % (r.get("brokerId"), r.get("owned"), r.get("topics"), r.get("status"))
+    for r in rows
+]
+print(" | ".join(parts))
+owns = [int(r.get("owned") or 0) for r in rows]
+print(
+    "owned_list="
+    + ",".join(map(str, owns))
+    + " sum=%d min=%d max=%d"
+    % (sum(owns), min(owns) if owns else 0, max(owns) if owns else 0)
+)
+PY
 }
 
 is_balanced() {
@@ -208,9 +224,16 @@ run_seed_topics() {
   i=0
   for t in "${BUNDLE_SEED_TOPICS[@]}"; do
     local pod="om-lb-seed-${wave}-${i}"
-    kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$pod" --timeout=180s >/dev/null 2>&1 \
-      || kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Failed "pod/$pod" --timeout=30s >/dev/null 2>&1 \
-      || true
+    # Prefer terminal phases without waiting 180s on Succeeded when already Failed.
+    local deadline=$((SECONDS + 180))
+    while (( SECONDS < deadline )); do
+      local phase
+      phase="$(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || echo Missing)"
+      case "$phase" in
+        Succeeded|Failed|Missing) break ;;
+      esac
+      sleep 2
+    done
     i=$((i + 1))
   done
 }

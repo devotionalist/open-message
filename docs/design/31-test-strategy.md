@@ -189,6 +189,39 @@ cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tes
 
 ---
 
+## 6A. 客户端接口带流量门禁（强制）
+
+**已定**：凡 **暴露给客户端的 wire 接口**（`om_wire::types`：Connect / Lookup / Producer / Send / Subscribe / Flow / Message / Ack* / Nack 及对应成功/错误帧；订阅四模式），标「客户可用」前必须按固定顺序跑通三类**带流量**验证，缺一类不得冻结：
+
+| 顺序 | 类别 | 验什么 | 脚本入口 |
+|---|---|---|---|
+| 1 | **压力** S-* | 高并发吞吐下接口正确 + 延迟/错误率基线；含 produce **与** consume | `scripts/k8s-stress.sh`（`OM_CONSUME=1`）+ `scripts/k8s-scenario-matrix.sh`（模式/Nack） |
+| 2 | **故障** C-* | 持续流量下杀 Broker/Bookie 后 safety（Receipt ⊆ 可读）+ liveness | `scripts/k8s-fault-drill.sh`（`faultdrill` 双路径） |
+| 3 | **扩容** O-* | 持续流量下 Broker / Bookie 扩容，客户端无感或可恢复；新容量吃到流量 | `scripts/k8s-broker-scale-lb.sh` + `scripts/k8s-bookie-scale-out.sh` |
+
+**一键编排**：`scripts/k8s-client-api-gate.sh`（顺序执行上表；报告 `tmp/ops-records/client-api-gate-*.json`）。
+
+### 6A.1 为何合理
+
+1. **问题**：仅冒烟或仅单测绿，无法证明客户路径在负载、故障、容量变化下仍可用。  
+2. **顺序**：先压力暴露正确性/天花板；再故障验证恢复；最后扩容验证运维动作不打断客户面（扩容失败时压力/故障结论仍有效）。  
+3. **放弃**：放弃「只测 Produce」——消费帧（Subscribe/Flow/Ack/Nack）同属客户面，必须同门禁。  
+4. **代价**：本地 K8s hostPath 不能代替多故障域；报告须注明局限（同 §5）。  
+5. **验收**：门禁脚本总评 PASS；各阶段 produce_fail=0（或故障窗内可恢复）且扩容后新节点有流量。
+
+### 6A.2 接口 → 覆盖映射（最低）
+
+| 客户面 | 压力 | 故障 | 扩容 |
+|---|---|---|---|
+| Connect / Lookup / Producer / Send / Receipt | omstress | faultdrill | bookie/broker scale 流量波 |
+| Subscribe / Flow / Message / AckCumulative | omstress `OM_CONSUME=1` | faultdrill consume | 扩容后 consume 抽检（gate 内） |
+| Exclusive / Failover / Shared / Key_Shared / Nack | omscenario（matrix） | 矩阵冒烟（gate 内 post-fault） | 矩阵冒烟（gate 内 post-scale） |
+| Ping/Pong | 长连接保活（stress/fault 会话） | 同左 | 同左 |
+
+Admin HTTP **不是**客户 SDK 面；不纳入本门禁（走 O* / Admin 演练）。
+
+---
+
 ## 7. 场景 ID 命名与映射
 
 ```text
@@ -198,6 +231,7 @@ I-*   集成
 C-*   故障（与本文 / test/chaos 统一）
 S-*   压力
 O-*   运维演练（运维角主签；测试可自动化抽检）
+G-API 客户端接口带流量门禁（§6A；编排 S→C→O）
 ```
 
 每条设计验收项须映射到至少一 ID；维护表（可放 `test/README` 或 plan 附录）。

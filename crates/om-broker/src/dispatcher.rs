@@ -362,6 +362,7 @@ impl Dispatcher {
             let payload = match self.ml.read_entry(lid, eid).await {
                 Ok(p) => p,
                 Err(_) => {
+                    // Past sealed tip → next ledger. Open tip / under-replicated → wait.
                     let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
                     let past = last >= 0 && (eid as i64) > last;
                     if !past {
@@ -371,6 +372,7 @@ impl Dispatcher {
                         return false;
                     };
                     if i + 1 >= ids.len() {
+                        // Last ledger in chain: eid > LAC means catch-up tip, not rollover.
                         return false;
                     }
                     lid = ids[i + 1];

@@ -1509,38 +1509,57 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Parse the topic name and metadata-lookup the bundle lease.
-    /// 2. If a non-empty owner exists and the lease has not expired, return `broker_addr` (or local advertise if addr empty).
+    /// 2. If a non-empty owner exists, the lease has not expired, **and** the owner
+    ///    node is still Serving with a fresh heartbeat, return `broker_addr`
+    ///    (or local advertise if addr empty). Stale/crashed owners are skipped so
+    ///    clients do not hang connecting to a dead advertise address after kill.
     /// 3. Otherwise attempt [`Self::ensure_owner`]; on success return this broker's advertise address.
     /// 4. If acquire fails with `"not preferred:id:addr"`, return that preferred advertise address (lazy placement).
     /// 5. Other acquire failures → `"unavailable"`.
     pub async fn lookup(&self, topic: &str) -> anyhow::Result<String> {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         let bundle_id = tn.bundle_id(self.cfg.num_bundles);
-        match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
-            Ok(rec)
-                if !rec.broker_id.is_empty()
-                    && self.meta.clock.now_unix_milli() <= rec.lease_expire_at =>
-            {
-                if rec.broker_addr.is_empty() {
-                    Ok(self.cfg.advertise.clone())
+        let now = self.meta.clock.now_unix_milli();
+        let hb_grace_ms = (self.cfg.lease_ttl.as_millis() as i64).saturating_mul(2);
+        let live_owner = match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
+            Ok(rec) if !rec.broker_id.is_empty() && now <= rec.lease_expire_at => {
+                let node_ok = match self.meta.get_node(&rec.broker_id).await {
+                    Ok(n)
+                        if n.value.status == status::SERVING
+                            && now.saturating_sub(n.value.last_heartbeat_at) <= hb_grace_ms =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if node_ok {
+                    Some(if rec.broker_addr.is_empty() {
+                        self.cfg.advertise.clone()
+                    } else {
+                        rec.broker_addr
+                    })
                 } else {
-                    Ok(rec.broker_addr)
+                    None
                 }
             }
-            _ => match self.ensure_owner(&tn).await {
-                Ok(_) => Ok(self.cfg.advertise.clone()),
-                Err(e) => {
-                    let msg = e.to_string();
-                    if let Some(rest) = msg.strip_prefix(&format!("{}:", fail::NOT_PREFERRED)) {
-                        let mut parts = rest.splitn(2, ':');
-                        let _id = parts.next();
-                        if let Some(addr) = parts.next().filter(|s| !s.is_empty()) {
-                            return Ok(addr.to_string());
-                        }
+            _ => None,
+        };
+        if let Some(addr) = live_owner {
+            return Ok(addr);
+        }
+        match self.ensure_owner(&tn).await {
+            Ok(_) => Ok(self.cfg.advertise.clone()),
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(rest) = msg.strip_prefix(&format!("{}:", fail::NOT_PREFERRED)) {
+                    let mut parts = rest.splitn(2, ':');
+                    let _id = parts.next();
+                    if let Some(addr) = parts.next().filter(|s| !s.is_empty()) {
+                        return Ok(addr.to_string());
                     }
-                    anyhow::bail!("{}", fail::UNAVAILABLE)
                 }
-            },
+                anyhow::bail!("{}", fail::UNAVAILABLE)
+            }
         }
     }
 

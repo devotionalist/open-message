@@ -34,7 +34,21 @@ use tokio::net::TcpStream;
 const ENV_DRILL_DURATION: &str = "DRILL_DURATION";
 const ENV_PRODUCE_EVERY: &str = "PRODUCE_EVERY";
 const ENV_STATS_ADDR: &str = "STATS_ADDR";
+/// Bound TCP connect so Lookup→dead Owner after kill cannot hang the produce loop.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+/// TCP connect with a hard timeout (dead Owner after kill must not block forever).
+///
+/// Steps: `timeout(CONNECT_TIMEOUT, TcpStream::connect)` → set nodelay → return stream.
+async fn connect_tcp(addr: &str) -> anyhow::Result<TcpStream> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow!("connect timeout {addr}"))?
+        .with_context(|| format!("connect {addr}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
 
 /// Ledger/entry identity used for receipt ⊆ consumed safety checks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -142,6 +156,8 @@ struct Drill {
     consumed: DashSet<String>,
     /// Stop new produces (set first).
     stop_produce: AtomicBool,
+    /// Soft-pause produces (dual-bookie window) without ending the drill.
+    pause_produce: AtomicBool,
     /// Stop consume sessions (set after drain).
     stop_consume: AtomicBool,
     /// Signaled by HTTP `/stop` to end the duration select early.
@@ -175,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
         receipts: DashSet::new(),
         consumed: DashSet::new(),
         stop_produce: AtomicBool::new(false),
+        pause_produce: AtomicBool::new(false),
         stop_consume: AtomicBool::new(false),
         stop_tx: Mutex::new(Some(tx)),
     });
@@ -261,7 +278,7 @@ fn verify_safety(d: &Drill) -> String {
     }
 }
 
-/// Serve `/stats`, `/phase`, and `/stop` for the k8s fault-drill script.
+/// Serve `/stats`, `/phase`, `/pause_produce`, `/resume_produce`, and `/stop`.
 ///
 /// Steps:
 /// 1. Normalize `:port` listen forms to `0.0.0.0:port`.
@@ -276,6 +293,8 @@ async fn spawn_http(drill: Arc<Drill>, addr: &str) -> anyhow::Result<tokio::task
     let app = Router::new()
         .route("/stats", get(stats_handler))
         .route("/phase", get(phase_handler))
+        .route("/pause_produce", get(pause_produce_handler))
+        .route("/resume_produce", get(resume_produce_handler))
         .route("/stop", get(stop_handler))
         .with_state(drill);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -305,10 +324,26 @@ async fn phase_handler(State(d): State<Arc<Drill>>, Query(q): Query<PhaseQ>) -> 
     Json(json!({"ok": true, "phase": name}))
 }
 
+/// HTTP `/pause_produce`: soft-pause Sends (keep consume running for catch-up).
+///
+/// Purpose: Before under-replicated bookie faults, stop minting new receipts that
+/// may become unreadable so Safety (Receipt ⊆ consumed) stays meaningful.
+async fn pause_produce_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
+    d.pause_produce.store(true, Ordering::SeqCst);
+    Json(json!({"ok": true, "pause_produce": true}))
+}
+
+/// HTTP `/resume_produce`: clear soft-pause so OL write-recovery probes can run.
+async fn resume_produce_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
+    d.pause_produce.store(false, Ordering::SeqCst);
+    Json(json!({"ok": true, "pause_produce": false}))
+}
+
 /// HTTP `/stop`: halt produce and wake the duration select early.
 ///
 /// Steps: set `stop_produce` → fire oneshot `stop_tx` if present → ack JSON.
 async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
+    d.pause_produce.store(false, Ordering::SeqCst);
     d.stop_produce.store(true, Ordering::SeqCst);
     if let Some(tx) = d.stop_tx.lock().take() {
         let _ = tx.send(());
@@ -319,12 +354,17 @@ async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
 /// Sustained produce until `stop_produce`; record receipts and window counters.
 ///
 /// Steps:
-/// 1. Loop while produce is allowed: call `produce_one` with the next sequence.
-/// 2. On receipt: insert key, bump produce_ok, advance seq; on transient/hard fail bump err.
-/// 3. Sleep `produce_every` between attempts (plus extra backoff on hard errors).
+/// 1. Loop while produce is allowed; when `pause_produce`, sleep without Sending.
+/// 2. Call `produce_one` with the next sequence.
+/// 3. On receipt: insert key, bump produce_ok, advance seq; on transient/hard fail bump err.
+/// 4. Sleep `produce_every` between attempts (plus extra backoff on hard errors).
 async fn produce_loop(d: Arc<Drill>) {
     let mut seq = 1u64;
     while !d.stop_produce.load(Ordering::Relaxed) {
+        if d.pause_produce.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
         match produce_one(&d, seq).await {
             Ok(Some(id)) => {
                 d.receipts.insert(id.key());
@@ -352,7 +392,7 @@ async fn produce_loop(d: Arc<Drill>) {
 /// 3. Map `SendReceipt` → `MsgId`; treat `SendError` / retryable as `None`.
 async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
     let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
-    let stream = TcpStream::connect(&owner)
+    let stream = connect_tcp(&owner)
         .await
         .with_context(|| format!("connect owner {owner}"))?;
     let (r, mut w) = stream.into_split();
@@ -441,10 +481,13 @@ async fn consume_loop(d: Arc<Drill>) {
 /// Steps:
 /// 1. Lookup Owner, Connect, Subscribe Exclusive, grant initial Flow permits.
 /// 2. Spawn a Flow refresher every 250ms.
-/// 3. Read Messages (2s timeout): record id, bump consume_ok, Ack cumulative; exit on stop/retryable.
+/// 3. Read Messages (2s timeout): record id, bump consume_ok, Ack cumulative.
+/// 4. Exit (so the outer loop re-Lookups) on stop, retryable broker signals, IO
+///    errors, Flow writer death, or sustained idle while receipts are still missing
+///    (half-open TCP after owner kill must not stall catch-up forever).
 async fn consume_session(d: &Drill) -> anyhow::Result<()> {
     let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
-    let stream = TcpStream::connect(&owner)
+    let stream = connect_tcp(&owner)
         .await
         .with_context(|| format!("connect owner {owner}"))?;
     let (r, w) = stream.into_split();
@@ -463,9 +506,10 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                 broker_err: None,
                 body: Some(json!({
                     (fields::TOPIC): d.topic,
-                    (fields::SUBSCRIPTION): "faultdrill-sub",
+                    (fields::SUBSCRIPTION): format!("faultdrill-sub-{}", std::process::id()),
                     (fields::CONSUMER_ID): 1,
                     (fields::MODE): modes::EXCLUSIVE,
+                    (fields::INITIAL_POSITION): om_wire::initial_position::EARLIEST,
                 })),
             },
             &[],
@@ -473,6 +517,15 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         .await?;
     }
     let sub = read_frame(&mut r).await?;
+    if sub.header.type_ != types::SUBSCRIBE_SUCCESS {
+        if let Some(code) = sub.header.broker_err.as_deref() {
+            if retryable(code) {
+                bail!("subscribe retryable: {code}");
+            }
+            bail!("subscribe failed: {code}");
+        }
+        bail!("expected SubscribeSuccess, got {}", sub.header.type_);
+    }
     if let Some(code) = sub.header.broker_err.as_deref() {
         if code != err::OK && !code.is_empty() {
             if retryable(code) {
@@ -528,10 +581,20 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         }
     });
 
+    // ~6s idle while behind → re-Lookup; ~20s idle always → unstick half-open sockets.
+    const IDLE_BEHIND: u32 = 3;
+    const IDLE_ALWAYS: u32 = 10;
+    let mut idle_timeouts = 0u32;
+
     while !d.stop_consume.load(Ordering::Relaxed) {
+        if flow.is_finished() {
+            stop_consume.store(true, Ordering::Relaxed);
+            bail!("flow writer ended; reconnect");
+        }
         let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
         match wait {
             Ok(Ok(fr)) if fr.header.type_ == types::MESSAGE => {
+                idle_timeouts = 0;
                 if let Some(id) = MsgId::from_body(fr.header.body.as_ref()) {
                     d.consumed.insert(id.key());
                     d.window.consume_ok.fetch_add(1, Ordering::Relaxed);
@@ -557,6 +620,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                 }
             }
             Ok(Ok(fr)) => {
+                idle_timeouts = 0;
                 if let Some(code) = fr.header.broker_err.as_deref() {
                     if retryable(code) {
                         stop_consume.store(true, Ordering::Relaxed);
@@ -570,7 +634,17 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                 flow.abort();
                 return Err(anyhow!(e));
             }
-            Err(_) => {}
+            Err(_) => {
+                idle_timeouts = idle_timeouts.saturating_add(1);
+                let behind = d.receipts.iter().any(|r| !d.consumed.contains(r.key()));
+                if (behind && idle_timeouts >= IDLE_BEHIND) || idle_timeouts >= IDLE_ALWAYS {
+                    stop_consume.store(true, Ordering::Relaxed);
+                    flow.abort();
+                    bail!(
+                        "idle reconnect after {idle_timeouts} timeouts (behind={behind})"
+                    );
+                }
+            }
         }
     }
     stop_consume.store(true, Ordering::Relaxed);
@@ -617,7 +691,7 @@ async fn connect<W: AsyncWriteExt + Unpin>(
 /// 2. Send `Lookup` for `topic` and reject non-OK broker errors.
 /// 3. Extract non-empty `brokerUrl` from the response body.
 async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<String> {
-    let stream = TcpStream::connect(addr)
+    let stream = connect_tcp(addr)
         .await
         .with_context(|| format!("connect bootstrap {addr}"))?;
     let (r, mut w) = stream.into_split();

@@ -145,7 +145,7 @@ Position { ledger_id, entry_id, batch_index? }
 | AuthFailed | 否 | |
 | TopicNotFound | 否 | |
 | InvalidFrame / UnsupportedVersion | 否 | 升级或断开 |
-| ProducerBusy / ConsumerBusy | 是（同连接重复 id）；Exclusive 另有订阅冲突 | 换 id 或模式；Dispatcher 按连接内 Consumer 对象区分，**不**要求 consumerId 集群唯一 |
+| ProducerBusy / ConsumerBusy | Exclusive 订阅冲突：**可重试**（等旧连接释放后 sticky reconnect）；同连接重复 id：换 id | Dispatcher 按连接内 Consumer 对象区分，**不**要求 consumerId 集群唯一 |
 | ProducerFenced | 否/重连 | 同名幂等 Producer 被顶替（若启用） |
 | ChecksumError | 否 | payload 校验失败 |
 

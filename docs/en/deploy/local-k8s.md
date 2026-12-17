@@ -9,7 +9,8 @@ One-shot deploy and acceptance:
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh
-./scripts/k8s-fault-drill.sh   # continuous traffic + kill broker/bookie
+# Client API gate: stress → under-traffic fault → under-traffic scale (design/31 §6A)
+./scripts/k8s-client-api-gate.sh
 ```
 
 **Metadata defaults to Oxia** (reuses the existing `oxia` Service in the `open-ledger` namespace):

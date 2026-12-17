@@ -15,7 +15,9 @@
 
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
-use om_wire::{client_msg, env, err, fields, modes, read_frame, types, write_frame, Header};
+use om_wire::{
+    client_msg, env, err, fields, modes, read_frame, retryable, types, write_frame, Header,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -104,9 +106,9 @@ async fn main() -> anyhow::Result<()> {
     let report = std::env::var(ENV_REPORT).ok().map(PathBuf::from);
     let owner_map = parse_owner_map(std::env::var(ENV_OWNER_MAP).unwrap_or_default());
 
-    let owner = lookup_owner(&bootstrap, &auth, &topic).await?;
-    let target = rewrite_owner(&owner, &owner_map);
-    println!("lookup owner={owner} target={target}");
+    let initial_owner = lookup_owner(&bootstrap, &auth, &topic).await?;
+    let initial_target = rewrite_owner(&initial_owner, &owner_map);
+    println!("lookup owner={initial_owner} target={initial_target}");
 
     let payload = vec![b'x'; msg_bytes];
     let per = msg_count / concurrency as u64;
@@ -120,12 +122,23 @@ async fn main() -> anyhow::Result<()> {
     let mut handles = Vec::with_capacity(concurrency);
     for i in 0..concurrency {
         let n = per + if (i as u64) < rem { 1 } else { 0 };
-        let target = target.clone();
+        let bootstrap = bootstrap.clone();
+        let owner_map = owner_map.clone();
         let topic = topic.clone();
         let auth = auth.clone();
         let payload = payload.clone();
         handles.push(tokio::spawn(async move {
-            produce_worker(&target, &topic, &auth, i as u64, n, &payload, pipeline).await
+            produce_worker(
+                &bootstrap,
+                &owner_map,
+                &topic,
+                &auth,
+                i as u64,
+                n,
+                &payload,
+                pipeline,
+            )
+            .await
         }));
     }
     let results = join_all(handles).await;
@@ -154,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
     let mut consume_qps = 0.0f64;
     if do_consume {
         let t1 = Instant::now();
-        consume_ok = consume_all(&target, &topic, &auth, ok).await?;
+        consume_ok = consume_all(&bootstrap, &owner_map, &topic, &auth, ok).await?;
         consume_secs = t1.elapsed().as_secs_f64().max(1e-9);
         consume_qps = consume_ok as f64 / consume_secs;
         println!("consume ok={consume_ok} secs={consume_secs:.3} qps={consume_qps:.1}");
@@ -170,8 +183,8 @@ async fn main() -> anyhow::Result<()> {
         let body = json!({
             "stamp": chrono_like(),
             "bootstrap": bootstrap,
-            "owner": owner,
-            "target": target,
+            "owner": initial_owner,
+            "target": initial_target,
             "topic": topic,
             "msgCount": msg_count,
             "msgBytes": msg_bytes,
@@ -328,15 +341,17 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     Ok(url)
 }
 
-/// Pipelined Sends on one Owner connection; return ok/err and latency hist.
+/// Pipelined Sends with Owner re-Lookup on failover / Unavailable.
 ///
 /// Steps:
 /// 1. Early-return empty stats when `count == 0`.
-/// 2. Connect + Producer handshake for this worker's producer id.
-/// 3. Fill the pipeline with Sends, then drain receipts/errors until all done;
-///    record per-request latency into the histogram.
+/// 2. Until `ok == count`: Lookup Owner → connect → Producer → pipeline Sends.
+/// 3. On IO / retryable broker errors, drop the session, sleep briefly, re-Lookup,
+///    and resend sequences that did not get a receipt (do not count those as hard err).
+/// 4. Non-retryable `SendError` increments `err` and advances past that sequence.
 async fn produce_worker(
-    addr: &str,
+    bootstrap: &str,
+    owner_map: &HashMap<String, String>,
     topic: &str,
     auth: &str,
     worker_id: u64,
@@ -347,24 +362,84 @@ async fn produce_worker(
     if count == 0 {
         return Ok(WorkerStats::default());
     }
+    let mut stats = WorkerStats::default();
+    // Sequences still needing a receipt (1..=count).
+    let mut pending: Vec<u64> = (1..=count).collect();
+    let mut session_failures = 0u32;
+    const MAX_SESSION_FAILURES: u32 = 64;
+
+    while !pending.is_empty() {
+        let owner = lookup_owner(bootstrap, auth, topic).await?;
+        let addr = rewrite_owner(&owner, owner_map);
+        match produce_session(
+            &addr,
+            topic,
+            auth,
+            worker_id,
+            payload,
+            pipeline,
+            &mut pending,
+            &mut stats,
+        )
+        .await
+        {
+            Ok(()) => session_failures = 0,
+            Err(e) => {
+                session_failures += 1;
+                tracing::warn!(
+                    error=%e,
+                    remaining=pending.len(),
+                    session_failures,
+                    "produce session ended; re-lookup"
+                );
+                if session_failures >= MAX_SESSION_FAILURES {
+                    return Err(e).context("produce session retries exhausted");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// One Owner connection: pipeline `pending` sequences until drained or retryable failure.
+///
+/// Steps:
+/// 1. Connect + Producer handshake.
+/// 2. Fill pipeline from the front of `pending`; map request_id → sequence.
+/// 3. On `SendReceipt`, remove sequence from `pending` and bump ok.
+/// 4. On retryable `SendError` / IO error, return Err so caller re-Lookups (sequences stay).
+/// 5. On hard `SendError`, remove sequence, bump err, continue.
+async fn produce_session(
+    addr: &str,
+    topic: &str,
+    auth: &str,
+    worker_id: u64,
+    payload: &[u8],
+    pipeline: usize,
+    pending: &mut Vec<u64>,
+    stats: &mut WorkerStats,
+) -> anyhow::Result<()> {
     let stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect {addr}"))?;
+    let _ = stream.set_nodelay(true);
     let (r, w) = stream.into_split();
     let mut r = BufReader::new(r);
     let w = Arc::new(Mutex::new(w));
 
     connect_and_producer(w.clone(), &mut r, auth, topic, worker_id + 1).await?;
 
-    let mut stats = WorkerStats::default();
-    let mut next_seq = 1u64;
-    let mut in_flight: HashMap<u64, Instant> = HashMap::new();
+    // request_id → (sequence, start)
+    let mut in_flight: HashMap<u64, (u64, Instant)> = HashMap::new();
     let mut req = 10u64;
+    // Index into pending for the next sequence not yet in flight this session.
+    let mut send_idx = 0usize;
 
-    while stats.ok + stats.err < count || !in_flight.is_empty() {
-        while in_flight.len() < pipeline && next_seq <= count {
-            let seq = next_seq;
-            next_seq += 1;
+    while send_idx < pending.len() || !in_flight.is_empty() {
+        while in_flight.len() < pipeline && send_idx < pending.len() {
+            let seq = pending[send_idx];
+            send_idx += 1;
             req += 1;
             let t = Instant::now();
             {
@@ -383,32 +458,58 @@ async fn produce_worker(
                     },
                     payload,
                 )
-                .await?;
+                .await
+                .context("write Send")?;
             }
-            in_flight.insert(req, t);
+            in_flight.insert(req, (seq, t));
         }
         if in_flight.is_empty() {
             break;
         }
-        let fr = read_frame(&mut r).await?;
-        let Some(started) = in_flight.remove(&fr.header.request_id) else {
+        let fr = read_frame(&mut r).await.context("read produce response")?;
+        let Some((seq, started)) = in_flight.remove(&fr.header.request_id) else {
             tracing::warn!(req=fr.header.request_id, ty=%fr.header.type_, "orphan response");
             continue;
         };
         stats.hist.record(started.elapsed().as_micros() as u64);
         match fr.header.type_.as_str() {
-            types::SEND_RECEIPT => stats.ok += 1,
+            types::SEND_RECEIPT => {
+                if let Some(i) = pending.iter().position(|s| *s == seq) {
+                    pending.remove(i);
+                    if send_idx > i {
+                        send_idx -= 1;
+                    }
+                }
+                stats.ok += 1;
+            }
             types::SEND_ERROR => {
+                let code = fr.header.broker_err.as_deref().unwrap_or("");
+                if retryable(code) {
+                    // Put unacked in-flight sequences back; caller will re-Lookup.
+                    return Err(anyhow!("retryable send error: {code}"));
+                }
+                if let Some(i) = pending.iter().position(|s| *s == seq) {
+                    pending.remove(i);
+                    if send_idx > i {
+                        send_idx -= 1;
+                    }
+                }
                 stats.err += 1;
                 tracing::warn!(body=?fr.header.body, err=?fr.header.broker_err, "send error");
             }
             other => {
+                if let Some(i) = pending.iter().position(|s| *s == seq) {
+                    pending.remove(i);
+                    if send_idx > i {
+                        send_idx -= 1;
+                    }
+                }
                 stats.err += 1;
                 tracing::warn!(%other, "unexpected frame");
             }
         }
     }
-    Ok(stats)
+    Ok(())
 }
 
 /// Connect + Producer handshake for a stress worker connection.
@@ -473,6 +574,9 @@ where
     let prod = read_frame(r).await?;
     if let Some(code) = prod.header.broker_err.as_deref() {
         if code != err::OK && !code.is_empty() {
+            if retryable(code) {
+                bail!("producer retryable: {code}");
+            }
             bail!("producer failed: {code}");
         }
     }
@@ -482,11 +586,67 @@ where
 /// Exclusive subscribe drain until `expect` messages or a timeout; return count.
 ///
 /// Steps:
-/// 1. Connect + Subscribe Exclusive with a unique subscription name.
+/// 1. Lookup Owner (re-Lookup on session failure) and Subscribe Exclusive.
 /// 2. Grant Flow permits and spawn a refresher every 200ms.
-/// 3. Read Messages up to `expect` or 300s: Ack cumulative each, return got count.
-async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow::Result<u64> {
-    let stream = TcpStream::connect(addr).await?;
+/// 3. Read Messages up to `expect` or 300s: Ack cumulative each.
+/// 4. On IO / retryable signals / sustained idle, end the session and re-Lookup.
+async fn consume_all(
+    bootstrap: &str,
+    owner_map: &HashMap<String, String>,
+    topic: &str,
+    auth: &str,
+    expect: u64,
+) -> anyhow::Result<u64> {
+    let got = Arc::new(AtomicU64::new(0));
+    let sub_name = format!("stress-sub-{}", chrono_like());
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut session_failures = 0u32;
+
+    while got.load(Ordering::Relaxed) < expect {
+        if Instant::now() > deadline {
+            break;
+        }
+        let owner = lookup_owner(bootstrap, auth, topic).await?;
+        let addr = rewrite_owner(&owner, owner_map);
+        match consume_session(
+            &addr,
+            topic,
+            auth,
+            &sub_name,
+            expect,
+            deadline,
+            Arc::clone(&got),
+        )
+        .await
+        {
+            Ok(()) => session_failures = 0,
+            Err(e) => {
+                session_failures += 1;
+                tracing::warn!(error=%e, got=got.load(Ordering::Relaxed), "consume session ended; re-lookup");
+                if session_failures >= 64 {
+                    return Err(e).context("consume session retries exhausted");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    Ok(got.load(Ordering::Relaxed))
+}
+
+/// One Exclusive consume session until expect/deadline/idle/error.
+async fn consume_session(
+    addr: &str,
+    topic: &str,
+    auth: &str,
+    sub_name: &str,
+    expect: u64,
+    deadline: Instant,
+    got: Arc<AtomicU64>,
+) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect {addr}"))?;
+    let _ = stream.set_nodelay(true);
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
 
@@ -517,9 +677,10 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
             broker_err: None,
             body: Some(json!({
                 (fields::TOPIC): topic,
-                (fields::SUBSCRIPTION): format!("stress-sub-{}", chrono_like()),
+                (fields::SUBSCRIPTION): sub_name,
                 (fields::CONSUMER_ID): 1,
                 (fields::MODE): modes::EXCLUSIVE,
+                (fields::INITIAL_POSITION): om_wire::initial_position::EARLIEST,
             })),
         },
         &[],
@@ -528,11 +689,13 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
     let sub = read_frame(&mut r).await?;
     if let Some(code) = sub.header.broker_err.as_deref() {
         if code != err::OK && !code.is_empty() {
+            if retryable(code) {
+                bail!("subscribe retryable: {code}");
+            }
             bail!("subscribe failed: {code}");
         }
     }
 
-    let got = Arc::new(AtomicU64::new(0));
     let w = Arc::new(Mutex::new(w));
     {
         let mut wg = w.lock().await;
@@ -550,7 +713,7 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
         .await?;
     }
     let flow_w = Arc::clone(&w);
-    tokio::spawn(async move {
+    let flow = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tick.tick().await;
@@ -574,14 +737,19 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut idle_timeouts = 0u32;
     while got.load(Ordering::Relaxed) < expect {
         if Instant::now() > deadline {
             break;
         }
+        if flow.is_finished() {
+            flow.abort();
+            bail!("flow writer ended; reconnect");
+        }
         let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
         match wait {
             Ok(Ok(fr)) if fr.header.type_ == types::MESSAGE => {
+                idle_timeouts = 0;
                 let n = got.fetch_add(1, Ordering::Relaxed) + 1;
                 let lid = fr
                     .header
@@ -620,10 +788,28 @@ async fn consume_all(addr: &str, topic: &str, auth: &str, expect: u64) -> anyhow
                     tracing::info!(n, expect, "consume progress");
                 }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(anyhow!(e)),
-            Err(_) => {}
+            Ok(Ok(fr)) => {
+                idle_timeouts = 0;
+                if let Some(code) = fr.header.broker_err.as_deref() {
+                    if retryable(code) {
+                        flow.abort();
+                        bail!("broker signal {code}");
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                flow.abort();
+                return Err(anyhow!(e));
+            }
+            Err(_) => {
+                idle_timeouts = idle_timeouts.saturating_add(1);
+                if idle_timeouts >= 5 {
+                    flow.abort();
+                    bail!("idle reconnect after {idle_timeouts} timeouts");
+                }
+            }
         }
     }
-    Ok(got.load(Ordering::Relaxed))
+    flow.abort();
+    Ok(())
 }

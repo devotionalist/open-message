@@ -94,13 +94,14 @@ L4 **does not invent** L1/L2 invariants; it only defines how to accept or reject
 
 ---
 
-## L5 · How-to (ops / user / deploy)
+## L5 · How-to (ops / user / deploy / enterprise)
 
 | Doc | Purpose |
 |---|---|
 | [ops/README.md](./ops/README.md) | Runbooks / observability |
 | [user/README.md](./user/README.md) | Customer usage |
 | [deploy/local-k8s.md](./deploy/local-k8s.md) | Local test topology (not production-equivalent) |
+| [enterprise/README.md](./enterprise/README.md) | Enterprise collaboration docs (Jifeng Docs, etc.) |
 
 Dependent repo: **open-ledger** (storage implementation and OL design).
 
@@ -116,4 +117,5 @@ Dependent repo: **open-ledger** (storage implementation and OL design).
 | Write tests | [31](./design/31-test-strategy.md) → `test/chaos` / `test/opsdrill` / `test/stress` |
 | On-call | [32](./design/32-operations.md) → [ops](./ops/README.md) |
 | Write an app | [user](./user/README.md) |
+| Enterprise collaboration (Jifeng) | [enterprise/jifeng-docs](./enterprise/jifeng-docs.md) |
 | Claim production-grade | [36](./design/36-production-grade-bar.md) |
