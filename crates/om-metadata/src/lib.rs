@@ -1,11 +1,10 @@
 //! OM metadata facade: CAS [`RawStore`] plus typed Ownership / Index / Cursor / Idem APIs.
 //!
-//! Backends: in-memory (tests), Oxia (default), optional OpenKV HTTP.
+//! Backends: Oxia (production default) and in-memory (tests). OpenKV is not supported.
 
 mod bundle;
 mod constants;
 mod cursor;
-mod http_store;
 mod idem;
 mod index;
 mod memory;
@@ -22,11 +21,10 @@ pub use bundle::{
     FULL_RANGE_BUNDLE,
 };
 pub use constants::{
-    backend, defaults as meta_defaults, env as meta_env, http as meta_http, kv as meta_kv, open_hint,
+    backend, defaults as meta_defaults, env as meta_env, kv as meta_kv, open_hint,
 };
 
 pub use cursor::*;
-pub use http_store::HttpStore;
 pub use idem::*;
 pub use index::*;
 pub use memory::MemoryStore;
@@ -225,9 +223,11 @@ pub async fn cas_json<T: Serialize>(
 ///
 /// Steps:
 /// 1. Read `METADATA_BACKEND` (default `oxia`).
-/// 2. `memory` → [`MemoryStore`]; `oxia` → [`OxiaStore`] from `OXIA_ADDR`/`OXIA_PREFIX`;
-///    `openkv` → [`HttpStore`] from `OPENKV_HTTP`.
+/// 2. `memory` → [`MemoryStore`]; `oxia` (or empty) → [`OxiaStore`] from
+///    `OXIA_ADDR` / `OXIA_PREFIX`.
 /// 3. Wrap in [`Store`] with [`SystemClock`].
+///
+/// Failure: unknown backend name (including removed `openkv`) → `Error::Other`.
 pub async fn open_from_env() -> Result<Store> {
     let backend = std::env::var(meta_env::METADATA_BACKEND)
         .unwrap_or_else(|_| backend::OXIA.into())
@@ -241,15 +241,9 @@ pub async fn open_from_env() -> Result<Store> {
                 .unwrap_or_else(|_| meta_defaults::OXIA_PREFIX.into());
             Arc::new(OxiaStore::connect(&addr, &prefix)?)
         }
-        backend::OPENKV => {
-            let url = std::env::var(meta_env::OPENKV_HTTP)
-                .unwrap_or_else(|_| meta_defaults::OPENKV_HTTP.into());
-            tracing::warn!(%url, "METADATA_BACKEND=openkv using HTTP CAS");
-            Arc::new(HttpStore::new(url))
-        }
         other => {
             return Err(Error::Other(anyhow::anyhow!(
-                "unknown METADATA_BACKEND={other}"
+                "unknown METADATA_BACKEND={other} (supported: oxia, memory)"
             )))
         }
     };

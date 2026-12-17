@@ -24,7 +24,7 @@ flowchart TB
     Br[Broker]
   end
   subgraph ommeta [OM_Metadata]
-    Ox[(Oxia_or_OpenKV_OM_prefix)]
+    Ox[(Oxia_OM_prefix)]
   end
   subgraph storage [Storage_OL]
     OLc[open_ledger_Client]
@@ -144,7 +144,7 @@ flowchart TB
 
 ## 4. open-message Metadata 角色
 
-后端：Oxia（默认）或 OpenKV；**前缀** `/om/`（与 OL LedgerMeta `/open-ledger/` 隔离）。API：分片 KV + Cas。
+后端：Oxia（生产唯一；单测可用 memory）；**前缀** `/om/`（与 OL LedgerMeta `/open-ledger/` 隔离）。API：分片 KV + Cas。**OpenKV 已拒绝**。
 
 | Store / 角色 | 职能 | 谁写 | 不做 |
 |---|---|---|---|

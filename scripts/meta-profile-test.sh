@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Run OM+OL unit/chaos + K8s accept/fault under a meta profile: oxia | openkv
+# Run OM+OL unit/chaos + K8s accept/fault with Oxia Meta (sole production backend).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OL_ROOT="$(cd "$ROOT/../open-ledger" && pwd)"
-PROFILE="${1:?usage: $0 oxia|openkv}"
+PROFILE="${1:-oxia}"
+if [[ "$PROFILE" != "oxia" ]]; then
+  echo "usage: $0 [oxia]  (OpenKV profile removed; Meta is Oxia-only)" >&2
+  exit 2
+fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="${META_PROFILE_OUT:-$ROOT/tmp/ops-records}/meta-profile-${PROFILE}-${STAMP}"
+OUT_DIR="${META_PROFILE_OUT:-$ROOT/tmp/ops-records}/meta-profile-oxia-${STAMP}"
 mkdir -p "$OUT_DIR"
 NS_OM=open-message
 NS_OL=open-ledger
@@ -22,14 +26,6 @@ apply_ol_oxia() {
   kubectl -n "$NS_OL" rollout status deploy/openledger-admin --timeout=180s
 }
 
-apply_ol_openkv() {
-  log "OL coord → OpenKV overlay"
-  kubectl apply -k "$OL_ROOT/deploy/overlays/openkv" >/dev/null
-  kubectl -n "$NS_OL" rollout restart sts/bookie deploy/openledger-admin
-  kubectl -n "$NS_OL" rollout status sts/bookie --timeout=600s
-  kubectl -n "$NS_OL" rollout status deploy/openledger-admin --timeout=180s
-}
-
 apply_om_oxia() {
   log "OM Meta → Oxia"
   kubectl -n "$NS_OM" set env sts/broker \
@@ -37,26 +33,16 @@ apply_om_oxia() {
     OXIA_ADDR=oxia-0.oxia.open-ledger.svc.cluster.local:6648 \
     OXIA_PREFIX=/om/ \
     OPENKV_GATEWAY- \
-    OPENKV_PREFIX-
-  kubectl -n "$NS_OM" rollout status sts/broker --timeout=180s
-}
-
-apply_om_openkv() {
-  log "OM Meta → OpenKV"
-  kubectl -n "$NS_OM" set env sts/broker \
-    METADATA_BACKEND=openkv \
-    OPENKV_GATEWAY=gateway.openkv.svc.cluster.local:19000 \
-    OPENKV_PREFIX=/om/ \
-    OXIA_ADDR- \
-    OXIA_PREFIX-
+    OPENKV_PREFIX- \
+    OPENKV_HTTP-
   kubectl -n "$NS_OM" rollout status sts/broker --timeout=180s
 }
 
 verify_profile() {
-  log "verify profile=$PROFILE"
+  log "verify profile=oxia"
   {
     echo "### OM broker env"
-    kubectl -n "$NS_OM" get sts broker -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | rg 'META|OXIA|OPENKV|OL_META|BOOKIE' || true
+    kubectl -n "$NS_OM" get sts broker -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' | rg 'META|OXIA|OL_META|BOOKIE' || true
     echo "### OL autorecovery args"
     kubectl -n "$NS_OL" get sts bookie -o jsonpath='{.spec.template.spec.containers[?(@.name=="autorecovery")].args}'
     echo
@@ -96,34 +82,20 @@ run_fault() {
   set +e
   (
     cd "$ROOT"
-    # Preserve OM Meta backend across fault-drill's kubectl apply -k (yaml defaults to oxia).
-    OM_META_PROFILE="$PROFILE" DRILL_DURATION=10m ./scripts/k8s-fault-drill.sh
+    DRILL_DURATION=10m ./scripts/k8s-fault-drill.sh
   ) >"$OUT_DIR/fault.txt" 2>&1
   local rc=$?
   set -e
   echo "fault_exit=$rc" | tee -a "$OUT_DIR/summary.txt"
-  if [[ "$PROFILE" == "oxia" ]]; then apply_om_oxia; else apply_om_openkv; fi
+  apply_om_oxia
   return $rc
 }
 
-echo "profile=$PROFILE stamp=$STAMP" >"$OUT_DIR/summary.txt"
-echo "note=OM business Meta per profile; OL LedgerMeta on Oxia prefix /open-ledger/" >>"$OUT_DIR/summary.txt"
+echo "profile=oxia stamp=$STAMP" >"$OUT_DIR/summary.txt"
+echo "note=OM business Meta + OL LedgerMeta on Oxia (OpenKV unsupported)" >>"$OUT_DIR/summary.txt"
 
-case "$PROFILE" in
-  oxia)
-    apply_ol_oxia
-    apply_om_oxia
-    ;;
-  openkv)
-    apply_ol_openkv
-    apply_om_openkv
-    ;;
-  *)
-    echo "unknown profile $PROFILE" >&2
-    exit 2
-    ;;
-esac
-
+apply_ol_oxia
+apply_om_oxia
 verify_profile
 
 UNIT_RC=0

@@ -113,7 +113,7 @@
 
 | 分层 | 职责 | 禁止依赖 |
 |---|---|---|
-| `crates/om-metadata` | Store 接口；Oxia（默认）/ OpenKV / memory 适配 | Bookie、业务 Dispatcher |
+| `crates/om-metadata` | Store 接口；Oxia（生产）/ memory（单测）适配；**无 OpenKV** | Bookie、业务 Dispatcher |
 | `crates/om-ol` | **仅** OL Client 适配 + 错误映射 | 自实现 quorum/AR |
 | `crates/om-broker`（managed） | ManagedLedger 编排（滚本、Index Cas） | 直连拼装 ensemble |
 | `crates/om-broker` | Ownership、Lookup、Dispatcher | 持久消息 WAL |
@@ -126,7 +126,7 @@
 ### 4.3 验收
 
 - 内存 Fake Meta / Fake OL Client 可跑通 Produce-Consume 单测。  
-- 切换 `METADATA_BACKEND` 不改 topic 包。  
+- 切换 `METADATA_BACKEND`（`oxia` / `memory`）不改 topic 包。  
 - 无本仓 `led/` LedgerMeta 键、无 `cmd/bookie`。
 
 ---

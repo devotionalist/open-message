@@ -113,7 +113,7 @@ This file defines: **how implementation must guarantee the four qualities**; vio
 
 | Layer | Duty | Forbidden deps |
 |---|---|---|
-| `crates/om-metadata` | Store interface; Oxia (default) / OpenKV / memory adapters | Bookie, business Dispatcher |
+| `crates/om-metadata` | Store interface; Oxia (prod) / memory (tests) adapters; **no OpenKV** | Bookie, business Dispatcher |
 | `crates/om-ol` | **Only** OL Client adapt + error map | Home-grown quorum/AR |
 | `crates/om-broker` (managed) | ManagedLedger orchestration (rollover, Index Cas) | Directly assemble ensemble |
 | `crates/om-broker` | Ownership, Lookup, Dispatcher | Persistent message WAL |
@@ -126,7 +126,7 @@ Config and policy (E/Qw/Qa, flush interval) externalized; defaults safe (correct
 ### 4.3 Acceptance
 
 - In-memory Fake Meta / Fake OL Client can run Produce-Consume unit tests.  
-- Switching `METADATA_BACKEND` does not change topic packages.  
+- Switching `METADATA_BACKEND` (`oxia` / `memory`) does not change topic packages.  
 - No in-repo `led/` LedgerMeta keys, no `cmd/bookie`.
 
 ---

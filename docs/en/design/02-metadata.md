@@ -10,7 +10,8 @@ Parent doc: §5, §13. Principles: [00-principles.md](./00-principles.md).
 - Authoritative state externalized → Broker is stateless and movable.  
 - **Shard by key** → scale-out raises **cross-key concurrency**.  
 - **LedgerIndex stores only the ledgerId chain** (small value); ledger details live in open-ledger, avoiding dual-write with storage Meta.  
-- Lookup/cursor decoupled from message QPS → business Meta is not blown up first.
+- Lookup/cursor decoupled from message QPS → business Meta is not blown up first.  
+- **Production Meta is Oxia only** (`memory` for unit tests): **OpenKV abandoned** to avoid dual Meta gRPC stacks; Oxia is the sole production backend.
 
 ## 2. Subsystems and sharding
 
@@ -338,13 +339,13 @@ Meaning: this subscription has confirmed through markDelete inclusive; next push
 ## 9. Backend storage choice (decided)
 
 Metadata **externally** is always sharded KV + `Cas(version)`.  
-**Internally two production backends are supported (decided)**, switched via one adapter interface:
+**Internally the sole production backend is Oxia (decided)**; unit tests may use in-process `memory`. **OpenKV is rejected** (avoid dual Meta gRPC stacks).
 
 | Backend | Config | Status |
 |---|---|---|
-| **Apache Oxia** | `METADATA_BACKEND=oxia` | **Default**; land first |
-| **OpenKV** | `METADATA_BACKEND=openkv` | **First-class**; same-ecosystem option (`/Users/.../amydemo/openkv` or deploy address) |
+| **Apache Oxia** | `METADATA_BACKEND=oxia` | **Default / sole production backend** |
 | `memory` | `METADATA_BACKEND=memory` | **Unit tests only** |
+| **OpenKV** | — | **Rejected**; no longer supported |
 
 Homegrown Pebble/Raft Meta is no longer the primary path.
 
@@ -357,16 +358,16 @@ Broker / Proxy
 Metadata adapter (this repo · same Store interface)
     │
     ├── oxia   → Apache Oxia client（version / compare-and-put）
-    └── openkv → OpenKV Gateway gRPC（PutCAS / Get.revision / DeleteCAS）
+    └── memory → in-process map + per-key version（unit tests only）
 ```
 
 | We own | Backend owns |
 |---|---|
 | key encoding, Store semantics, multi-step roll compensation | sharding, durability, replica HA |
 | Ownership lease (`leaseExpireAt` in value + Cas; TTL assist only) | provide Cas + Get |
-| `METADATA_BACKEND` switch; forbid mixing two backends on one logical cluster | Watch (wire Standby if available) |
+| `METADATA_BACKEND=oxia\|memory`; production forbids `memory` | Watch (wire Standby if available) |
 
-Both backends must pass:
+Production backend (Oxia) must pass:
 
 | Capability | Use |
 |---|---|
@@ -375,45 +376,35 @@ Both backends must pass:
 | Low-latency Get; read-your-writes after Cas | Lookup / Fence |
 | Durable + HA | authoritative Meta |
 
-### 9.2 Oxia (default)
+### 9.2 Oxia (sole production)
 
 | Item | Convention |
 |---|---|
-| Why default | designed for large-scale meta; aligned with Pulsar metadata evolution |
+| Why sole production | designed for large-scale meta; aligned with Pulsar metadata evolution; **OpenKV abandoned** to avoid dual Meta gRPC stacks |
 | Client | official / community Oxia client |
 | Extras | Watch, session/TTL (Acquire authority still Cas + epoch) |
 
-### 9.3 OpenKV (first-class)
-
-| Item | Convention |
-|---|---|
-| Project | [OpenKV](../../../../amydemo/openkv/) (Range Region + Multi-Raft + RocksDB; Gateway gRPC) |
-| Mapping | `Cas` → `PutCAS(expected_revision)`; conflict → `cas_failed` + `current_revision`; `expected=0` = create-only |
-| revision | use only **Gateway MVCC plane** (`Get.revision` / commit_ts); do not mix with plain Propose apply-index |
-| Sharding | Range; Cursor co-locate Region via `cur/.../topic/` prefix; Ownership may scatter with hash prefix |
-| Lease | primary path still value + Cas; `ttl_ms` optional assist for key expiry delete |
-| Why support | self-controlled, integrated with local ecosystem; CAS already landed (see OpenKV `docs/flows/13-version-cas.md`) |
-
-### 9.4 Local deploy
+### 9.3 Local deploy
 
 - Default profile: deploy **Oxia**; `METADATA_BACKEND=oxia`.  
-- Optional profile: deploy **OpenKV** (Gateway + Meta + Storage); `METADATA_BACKEND=openkv` + Gateway address.  
-- Data disks follow the chosen backend nodes (hostPath / PVC). Details: [deploy/local-k8s.md](../deploy/local-k8s.md).
+- Unit tests: `METADATA_BACKEND=memory` (do not deploy a Meta cluster).  
+- Data disks follow Oxia nodes (hostPath / PVC). Details: [deploy/local-k8s.md](../deploy/local-k8s.md).
 
-### 9.5 Not primary path / not end state
+### 9.4 Not primary path / not end state
 
 | Engine | Status |
 |---|---|
+| **OpenKV** | **Rejected** (avoid dual Meta gRPC stacks) |
 | Homegrown Pebble + per-shard Raft Meta | **not primary path** |
 | In-process map | **unit tests only** |
 | ZK / single etcd holding all business meta | not end state |
 | MySQL / Redis Cluster as authoritative Meta | not end state |
 | open-ledger / Bookie | **message bodies**, not Meta |
 
-**Bookie Journal ≠ Meta**: messages in open-ledger; Meta only small KV (Oxia or OpenKV).
+**Bookie Journal ≠ Meta**: messages in open-ledger; Meta only small KV (production = Oxia; unit tests = memory).
 
 ## 10. Phases
 
-- **M0**: Metadata API + `memory`; **Oxia and OpenKV adapter skeletons**.  
-- **M1**: default **Oxia**; this repo Cas: **Ownership / LedgerIndex / Cursor / BrokerNode** (**no** LedgerMeta); OpenKV switchable for same cases.  
-- **M2+**: shard scale-out on both backends; Watch wired to Standby (see F3.7); same milestone as Warm Standby.
+- **M0**: Metadata API + `memory`; **Oxia adapter skeleton**.  
+- **M1**: default **Oxia**; this repo Cas: **Ownership / LedgerIndex / Cursor / BrokerNode** (**no** LedgerMeta).  
+- **M2+**: Oxia shard scale-out; Watch wired to Standby (see F3.7); same milestone as Warm Standby.

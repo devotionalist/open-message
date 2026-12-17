@@ -104,5 +104,5 @@ Policy: over quota Unload heaviest; forbid back-and-forth moves without cool-dow
 | Unowned placement | **Done**: least owned among Serving (tie → smallest broker id) may `try_acquire`; Lookup returns preferred advertise otherwise |
 | Density alerts | **Done**: topic density + semi-auto unload alerts |
 | Semi-auto Unload | **Done**: renew loop unloads one bundle when over `MAX_BUNDLES_PER_BROKER` or `local > cluster_min+1` (with cool-down) |
-| LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); dedicated gRPC can harden later |
+| LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); **no** dedicated gRPC |
 | Console hop | Least `owned` from topology + retry on 409 `preferredBroker` |

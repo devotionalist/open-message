@@ -41,7 +41,7 @@
 | 已确认消息丢失 | Qa 耐久 + Journal fsync | Receipt 仅 Qa 后；AR 补副本；二次丢 ≥Qa 为已接受风险 | 00、10、03、12 |
 | Topic 要逻辑日志又可滚本 | ManagedLedger = **id 链** | OM `LedgerIndex` 只管链；单本详情在 OL | 01、02、19 |
 | OM Meta 与 OL Meta 无法原子 | 禁止跨系统单 CAS | **三步滚本** + MarkOrphan + GC | 02 §3.1、22 |
-| Meta 成为全局瓶颈 | 分片 KV + 每 key CAS | Oxia/OpenKV；异 key 并行；cursor 合并刷 | 02、architecture §5 |
+| Meta 成为全局瓶颈 | 分片 KV + 每 key CAS | Oxia；异 key 并行；cursor 合并刷 | 02、architecture §5 |
 | 客户端怕 Broker 地址风暴 | Proxy 默认入口 | Lookup/转发；重试消化切主 | 14、21、08 |
 | 崩溃有不可用窗口 | 承认 + 压缩；「无感≠零错误」 | Drain/重试/幂等/租约/滚本 → Warm Standby；用户文档诚实 | 15、16、34、33 |
 | 四目标口号无验收 | 34 合同分对象 | HA/并发/一致/无感各有机制地图与禁令 | 34 |
@@ -65,7 +65,7 @@
 | **Apache Pulsar** | 存算分离、Bundle Ownership、ManagedLedger、四订阅、Proxy、Cursor 外置 | 控制面自研；主存不绑官方 BK |
 | **Apache BookKeeper** | Ledger、E/Qw/Qa、LAC、Fence/Recover、AutoRecovery、存储侧 Meta | **open-ledger**（Rust）；**不要求 BK 协议兼容** |
 | **Kafka**（对照） | 分区单 leader、耐久直觉 | **不**以 broker 本地 log 为权威；扩容默认不搬历史消息体 |
-| **Oxia / 分片 Meta** | 替代 ZK 单 ensemble 扛全量元数据 | 业务 Meta 默 Oxia，可切 OpenKV |
+| **Oxia / 分片 Meta** | 替代 ZK 单 ensemble 扛全量元数据 | 业务 Meta 生产仅 Oxia（单测 memory；**已放弃 OpenKV**） |
 | **Pulsar Tiered Storage** | seal 后 offload | 字段与路径在 OL；状态机见 24 |
 
 **一句话**：语义规格 ≈ Pulsar 计算面 + BookKeeper 存储面；工程规格 = 双仓（open-message + open-ledger）+ 自研线协议 `OM`。

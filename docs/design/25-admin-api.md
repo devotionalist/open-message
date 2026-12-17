@@ -9,8 +9,8 @@
 | 问 | 答 |
 |---|---|
 | 问题 | 运维/CI 需要受控 Unload、建 topic；不能靠 SSH 改 Meta |
-| 选型 | 独立 HTTP Admin + M2 LoadManager gRPC；鉴权独立 |
-| 放弃 | Admin 走 Client 热路径帧；只改本地图假迁主 |
+| 选型 | 独立 **HTTP Admin**；LoadManager↔Broker 用 Admin HTTP 转发（与 [05](./05-routing-bundle.md) 一致）；鉴权独立 |
+| 放弃 | Admin 走 Client 热路径帧；只改本地图假迁主；**专用 LoadManager gRPC** |
 | 代价 | 多一套 API 面 |
 | 验收 | Unload 后旧主拒写；无 token 拒绝 |
 
@@ -18,10 +18,10 @@
 
 | 通道 | 用途 |
 |---|---|
-| HTTP Admin（Broker 或独立 admin） | 运维、CI、控制台 |
-| 内部 gRPC（**M2 必做**） | LoadManager ↔ Broker（[05](./05-routing-bundle.md) §6） |
+| HTTP Admin（Broker 或独立 admin） | 运维、CI、控制台、Load 转发 |
+| Client / Bookie 热路径 | **不**走 Admin；见 [21](./21-wire-protocol.md)、OL `bookie-wire` |
 
-**不**走 Client 二进制热路径帧（[21](./21-wire-protocol.md)）；Admin 鉴权独立（mTLS / token）。
+**不**走 Client 二进制热路径帧（[21](./21-wire-protocol.md)）；Admin 鉴权独立（mTLS / token）。Meta（Oxia）协议 **不动**。
 
 ## 2. 资源面（最小集）
 
@@ -52,7 +52,7 @@ Unload/Load **必须**走 Ownership CAS + epoch；Admin 不得「只改本地图
 | 阶段 | 交付 |
 |---|---|
 | M1 | unload/load、topic CRUD 最小 HTTP |
-| M2 | stats、配额、orphan/MarkOrphan、**bundle 密度**、LoadManager RPC |
+| M2 | stats、配额、orphan/MarkOrphan、**bundle 密度**、LoadManager HTTP 转发 |
 | M3 | offload 触发、Standby assign/promote 查询 |
 
 ## 5. 验收

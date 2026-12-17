@@ -24,7 +24,7 @@ flowchart TB
     Br[Broker]
   end
   subgraph ommeta [OM_Metadata]
-    Ox[(Oxia_or_OpenKV_OM_prefix)]
+    Ox[(Oxia_OM_prefix)]
   end
   subgraph storage [Storage_OL]
     OLc[open_ledger_Client]
@@ -144,7 +144,7 @@ All below live **inside the Broker process**; authoritative durability remains e
 
 ## 4. open-message Metadata roles
 
-Backend: Oxia (default) or OpenKV; **prefix** `/om/` (isolated from OL LedgerMeta `/open-ledger/`). API: sharded KV + Cas.
+Backend: Oxia (sole production; memory for tests); **prefix** `/om/` (isolated from OL LedgerMeta `/open-ledger/`). API: sharded KV + Cas. **OpenKV rejected**.
 
 | Store / role | Function | Who writes | Does not |
 |---|---|---|---|

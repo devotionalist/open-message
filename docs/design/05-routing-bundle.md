@@ -104,5 +104,5 @@ RTO：秒～数十秒级（Recover 链尾 ledger + 加载热 topic）。
 | 无主选主 | **已实现**：Serving 节点中 **owned 最少**（并列取 id 字典序最小）才可 `try_acquire`；Lookup 对非优选返回其 advertise |
 | 密度告警 | **已实现**：topic 密度 + 半自动 unload 告警 |
 | 半自动 Unload | **已实现**：renew 环内若超 `MAX_BUNDLES_PER_BROKER` 或 `local > cluster_min+1`（带冷却）Unload 一个 bundle |
-| LoadManager↔Broker 控制面 | **已做（Admin HTTP 转发）**：`POST .../load?broker=` → 查 NodeStore `admin_http` → 对端本地 `/load`（`X-OM-Load-Forwarded` 防环）；专用 gRPC 仍可后续硬化 |
+| LoadManager↔Broker 控制面 | **已做（Admin HTTP 转发）**：`POST .../load?broker=` → 查 NodeStore `admin_http` → 对端本地 `/load`（`X-OM-Load-Forwarded` 防环）；**不**引入专用 gRPC |
 | Console hop | 按拓扑 `owned` 选最闲 + 409 `preferredBroker` 重试 |

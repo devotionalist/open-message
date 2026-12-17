@@ -10,7 +10,8 @@
 - 权威状态外置 → Broker 无状态可迁。  
 - **按 key 分片** → 扩容提升**异 key 并发**。  
 - **LedgerIndex 只存 ledgerId 链**（小 value）；账本详情在 open-ledger，避免与存储 Meta 双写。  
-- Lookup/cursor 与消息 QPS 解耦 → 业务 Meta 不先被打爆。
+- Lookup/cursor 与消息 QPS 解耦 → 业务 Meta 不先被打爆。  
+- **生产 Meta 仅 Oxia**（单测可用 `memory`）：**放弃 OpenKV**，避免同时维护两套 Meta gRPC 栈；Oxia 为唯一生产后端。
 
 ## 2. 子系统与分片
 
@@ -346,13 +347,13 @@ value:            { markDelete: { ledgerId, entryId }, version, ... }
 ## 9. 底层存储选型（已定）
 
 Metadata **对外**永远是分片 KV + `Cas(version)`。  
-**对内支持两套生产后端（已定）**，同一适配接口切换：
+**对内生产后端仅 Oxia（已定）**；单测可用进程内 `memory`。**OpenKV 已放弃**（避免双 Meta gRPC 栈）。
 
 | 后端 | 配置 | 地位 |
 |---|---|---|
-| **Apache Oxia** | `METADATA_BACKEND=oxia` | **默认**；优先落地 |
-| **OpenKV** | `METADATA_BACKEND=openkv` | **一等支持**；同仓生态可选（`/Users/.../amydemo/openkv` 或部署地址） |
+| **Apache Oxia** | `METADATA_BACKEND=oxia` | **默认 / 唯一生产后端** |
 | `memory` | `METADATA_BACKEND=memory` | **仅单测** |
+| **OpenKV** | — | **已拒绝**；不再支持 |
 
 不再以自研 Pebble/Raft Meta 为主路径。
 
@@ -365,16 +366,16 @@ Broker / Proxy
 Metadata 适配层（本仓 · 同一 Store 接口）
     │
     ├── oxia   → Apache Oxia client（version / compare-and-put）
-    └── openkv → OpenKV Gateway gRPC（PutCAS / Get.revision / DeleteCAS）
+    └── memory → 进程内 map + per-key version（仅单测）
 ```
 
 | 我们负责 | 后端负责 |
 |---|---|
 | key 编码、各 Store 语义、滚本多步补偿 | 分片、持久、副本 HA |
 | Ownership 租约（value 内 `leaseExpireAt` + Cas；TTL 仅辅助） | 提供 Cas + Get |
-| `METADATA_BACKEND` 切换；禁止混用两后端写同一逻辑集群 | Watch（有则接 Standby） |
+| `METADATA_BACKEND=oxia\|memory`；生产禁止 `memory` | Watch（有则接 Standby） |
 
-两端均须验收：
+生产后端（Oxia）须验收：
 
 | 能力 | 用途 |
 |---|---|
@@ -383,45 +384,35 @@ Metadata 适配层（本仓 · 同一 Store 接口）
 | 低延迟 Get；Cas 后可读自己的写 | Lookup / Fence |
 | 持久 + HA | 权威 Meta |
 
-### 9.2 Oxia（默认）
+### 9.2 Oxia（唯一生产）
 
 | 项 | 约定 |
 |---|---|
-| 为何默认 | 为大规模 meta 设计；与 Pulsar 元数据演进同向 |
+| 为何唯一生产 | 为大规模 meta 设计；与 Pulsar 元数据演进同向；**放弃 OpenKV** 以免双 Meta gRPC 栈 |
 | 客户端 | 官方 / 社区 Oxia client |
 | 加分 | Watch、session/TTL（抢主权威仍 Cas + epoch） |
 
-### 9.3 OpenKV（一等支持）
-
-| 项 | 约定 |
-|---|---|
-| 项目 | [OpenKV](../../../amydemo/openkv/)（Range Region + Multi-Raft + RocksDB；Gateway gRPC） |
-| 映射 | `Cas` → `PutCAS(expected_revision)`；冲突 → `cas_failed` + `current_revision`；`expected=0` = create-only |
-| revision | 只用 **Gateway MVCC 平面**（`Get.revision` / commit_ts）；勿与 plain Propose apply-index 混用 |
-| 分片 | Range；Cursor 用 `cur/.../topic/` 前缀共 Region；Ownership 可用 hash 前缀打散 |
-| 租约 | 主路径仍 value + Cas；`ttl_ms` 可选辅助过期删 key |
-| 为何支持 | 自研可控、与本地生态一体；CAS 已落地（见 OpenKV `docs/flows/13-version-cas.md`） |
-
-### 9.4 本地部署
+### 9.3 本地部署
 
 - 默认 profile：部署 **Oxia**；`METADATA_BACKEND=oxia`。  
-- 可选 profile：部署 **OpenKV**（Gateway + Meta + Storage）；`METADATA_BACKEND=openkv` + Gateway 地址。  
-- 数据盘跟所选后端节点走（hostPath / PVC）。细则见 [deploy/local-k8s.md](../deploy/local-k8s.md)。
+- 单测：`METADATA_BACKEND=memory`（不部署 Meta 集群）。  
+- 数据盘跟 Oxia 节点走（hostPath / PVC）。细则见 [deploy/local-k8s.md](../deploy/local-k8s.md)。
 
-### 9.5 不选作主路径 / 终态
+### 9.4 不选作主路径 / 终态
 
 | 引擎 | 地位 |
 |---|---|
+| **OpenKV** | **已拒绝**（避免双 Meta gRPC 栈） |
 | 自研 Pebble + 每分片 Raft Meta | **不作为主路径** |
 | 进程内 map | **仅单测** |
 | ZK / 单 etcd 堆全量业务 meta | 不作终态 |
 | MySQL / Redis Cluster 当权威 Meta | 不作终态 |
 | open-ledger / Bookie | **消息体**，不是 Meta |
 
-**Bookie Journal ≠ Meta**：消息在 open-ledger；Meta 只存小 KV（Oxia 或 OpenKV）。
+**Bookie Journal ≠ Meta**：消息在 open-ledger；Meta 只存小 KV（生产 = Oxia；单测 = memory）。
 
 ## 10. 阶段
 
-- **M0**：Metadata 接口 + `memory`；**Oxia 与 OpenKV 适配骨架**。  
-- **M1**：默认 **Oxia**；本仓 Cas：**Ownership / LedgerIndex / Cursor / BrokerNode**（**无** LedgerMeta）；OpenKV 可切换同用例。  
-- **M2+**：两后端分片扩容；Watch 接 Standby（见 F3.7）；与 Warm Standby 同里程碑。
+- **M0**：Metadata 接口 + `memory`；**Oxia 适配骨架**。  
+- **M1**：默认 **Oxia**；本仓 Cas：**Ownership / LedgerIndex / Cursor / BrokerNode**（**无** LedgerMeta）。  
+- **M2+**：Oxia 分片扩容；Watch 接 Standby（见 F3.7）；与 Warm Standby 同里程碑。

@@ -20,7 +20,7 @@ Lookup/租约/游标 CAS 失败；`om_meta_*` 探活失败；大量 Unavailable�
 ## 4. 步骤
 
 1. 确认是客户端超时还是 Meta 真宕（探活/日志）。  
-2. 按 Meta 产品手册恢复（Oxia/OpenKV）。  
+2. 按 Meta 产品手册恢复（Oxia）。  
 3. Broker 侧观察租约恢复与 ErrRetry 消退。  
 4. 必要时触发受控 Unload 清理半开状态（仅在 Meta 已稳）。
 

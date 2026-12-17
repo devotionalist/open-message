@@ -9,8 +9,8 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 | Q | A |
 |---|---|
 | Problem | Ops/CI need controlled Unload and topic create; cannot SSH-edit Meta |
-| Choice | Separate HTTP Admin + M2 LoadManager gRPC; auth independent |
-| Rejected | Admin on Client hot-path frames; only change local map pretending ownership moved |
+| Choice | Separate **HTTP Admin**; LoadManager↔Broker uses Admin HTTP forward (aligned with [05](./05-routing-bundle.md)); auth independent |
+| Rejected | Admin on Client hot-path frames; only change local map pretending ownership moved; **dedicated LoadManager gRPC** |
 | Cost | Extra API surface |
 | Acceptance | After Unload old owner rejects writes; no token → reject |
 
@@ -18,10 +18,10 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 
 | Channel | Use |
 |---|---|
-| HTTP Admin (Broker or standalone admin) | Ops, CI, console |
-| Internal gRPC (**M2 must do**) | LoadManager ↔ Broker ([05](./05-routing-bundle.md) §6) |
+| HTTP Admin (Broker or standalone admin) | Ops, CI, console, load forward |
+| Client / Bookie hot path | **Not** Admin; see [21](./21-wire-protocol.md), OL `bookie-wire` |
 
-**Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token).
+**Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token). Meta (Oxia) protocols are unchanged.
 
 ## 2. Resource surface (minimal set)
 

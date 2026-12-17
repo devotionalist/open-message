@@ -27,7 +27,7 @@
 5. **生产接入默认经 Proxy**：Client 只连统一入口；Proxy 无持久消息状态，转发到 bundle owner（见 [design/14-proxy.md](./design/14-proxy.md)）。
 6. **可用性双阶段均交付**：阶段一（优雅切主、重试、幂等、租约、滚本）+ 阶段二 **Warm Standby**（[15](./design/15-availability-failover-window.md) / [16](./design/16-warm-standby.md)）；顺序上先阶段一达标再开热备，**不是砍掉热备**。
 7. **常规消费分发全做**：多订阅 pub-sub + Exclusive / Failover / Shared / Key_Shared（[18](./design/18-dispatch-modes.md)）。
-8. **耐久闭环全做**：多副本写 + **open-ledger AutoRecovery**；业务 **Metadata 默认 Oxia，并支持 OpenKV**（[design/02 §9](./design/02-metadata.md)）；账本 Meta 不进 Broker（[design/19](./design/19-open-ledger-integration.md)）。
+8. **耐久闭环全做**：多副本写 + **open-ledger AutoRecovery**；业务 **Metadata 生产仅 Oxia**（单测 `memory`；**已放弃 OpenKV**）（[design/02 §9](./design/02-metadata.md)）；账本 Meta 不进 Broker（[design/19](./design/19-open-ledger-integration.md)）。
 
 ### 1.2 交付原则（已定）
 
@@ -456,9 +456,9 @@ Broker **不得**在本地磁盘维护权威 Ownership / LedgerIndex / Cursor；
 
 | 阶段 | Metadata 形态 | 仍必须遵守 |
 |---|---|---|
-| 单测 | 进程内 map + per-key version | 全 API 带 partition key；无全表 Lookup |
-| **默认（已定）** | **Apache Oxia** + 本仓适配层 | Cas；加分片抬异 key 并发；Lookup 缓存 |
-| **可选（已定）** | **OpenKV** + 同适配层 | `METADATA_BACKEND=openkv`；PutCAS ↔ Cas |
+| 单测 | 进程内 map + per-key version（`METADATA_BACKEND=memory`） | 全 API 带 partition key；无全表 Lookup |
+| **生产（已定）** | **Apache Oxia** + 本仓适配层 | Cas；加分片抬异 key 并发；Lookup 缓存 |
+| **已拒绝** | **OpenKV** | 避免双 Meta gRPC 栈；不再支持 |
 | 不做 | ZK 单 ensemble 作为终态容量方案 | — |
 
 ---
@@ -550,7 +550,7 @@ flowchart TB
 | **EntryCache** | tailing 加速 | 当权威 | 可丢 |
 | **Owner / Standby** | 单写 / 热备预热 | 双主成功写；跳过 Fence | 见 [35](./design/35-component-roles.md) §2 |
 | **Bookie / AR** | 存字节 / 补副本 | 解释 topic；写 OM Meta | OL |
-| **MetadataStore** | 分片 KV；Oxia/OpenKV；异 key Cas | 存消息；全表扫描 Lookup | Oxia 或 OpenKV |
+| **MetadataStore** | 分片 KV；Oxia（生产）/ memory（单测）；异 key Cas | 存消息；全表扫描 Lookup | Oxia |
 | **Admin / LoadManager** | Unload、策略、半自动迁主 | 绕过 CAS 假迁主；搬历史消息体 | 见 25 / 05 / 35 §6 |
 
 产品边界外 / 远期另章：Functions、IO、SQL、跨 topic 事务、Geo。  
@@ -920,7 +920,7 @@ Tenant → Namespace → Topic / Bundle
 
 ### 19.1 通道模型（已定）
 
-- **数据面**：自定义二进制帧（magic `OM` + Protobuf header + payload），长连接；**帧格式见 [design/21](./design/21-wire-protocol.md)**。  
+- **数据面**：自定义二进制帧（magic `OM` + 紧凑二进制 header + payload），长连接；**帧格式见 [design/21](./design/21-wire-protocol.md)**。Bookie 侧为独立 `OL` 帧（无 gRPC）。  
 - **管理/Lookup**：同连接 Lookup 命令（可另加 HTTP Admin，M2）。  
 - M1 可用进程内 API；M2 必须落真实帧。
 
@@ -988,7 +988,7 @@ Tenant → Namespace → Topic / Bundle
 |---|---|
 | [design/00-principles.md](./design/00-principles.md) | **通则**：自愈分层、故障模型、扩容/自愈检查清单 |
 | [design/01-ledger.md](./design/01-ledger.md) | 账本模型、Recover、扩容、不变量 |
-| [design/02-metadata.md](./design/02-metadata.md) | 业务 Meta（无 LedgerMeta）；Oxia/OpenKV |
+| [design/02-metadata.md](./design/02-metadata.md) | 业务 Meta（无 LedgerMeta）；Oxia（+ memory 单测） |
 | [design/03-autorecovery.md](./design/03-autorecovery.md) | AR 归属 open-ledger；本仓只集成验收 |
 | [design/04-cursor-subscription.md](./design/04-cursor-subscription.md) | 订阅演进、cursor 自愈、trim |
 | [design/05-routing-bundle.md](./design/05-routing-bundle.md) | Bundle/Partition、Lookup、split |
