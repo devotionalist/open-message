@@ -94,14 +94,13 @@ L4 **does not invent** L1/L2 invariants; it only defines how to accept or reject
 
 ---
 
-## L5 · How-to (ops / user / deploy / enterprise)
+## L5 · How-to (ops / user / deploy)
 
 | Doc | Purpose |
 |---|---|
 | [ops/README.md](./ops/README.md) | Runbooks / observability |
 | [user/README.md](./user/README.md) | Customer usage |
 | [deploy/local-k8s.md](./deploy/local-k8s.md) | Local test topology (not production-equivalent) |
-| [enterprise/README.md](./enterprise/README.md) | Enterprise collaboration docs (Jifeng Docs, etc.) |
 
 Dependent repo: **open-ledger** (storage implementation and OL design).
 

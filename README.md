@@ -189,6 +189,21 @@ cargo test
 
 ---
 
+## 企业文档
+
+企业协作使用 **极风文档**；离线编辑用 **极风 Office**。
+
+| 项 | 值 |
+|---|---|
+| 演示站 | [https://demodocs.zzss.fun/](https://demodocs.zzss.fun/) |
+| 账号 | `demo` |
+| 密码 | `Demo-BvM1I4MH` |
+| 离线版下载 | [macOS / Windows / Android](https://demodocs.zzss.fun/docview/static/download/index.html) |
+
+演示环境凭据，仅用于试用；勿写入业务配置或镜像。
+
+---
+
 ## License
 
 Apache License 2.0 — see [LICENSE](./LICENSE).

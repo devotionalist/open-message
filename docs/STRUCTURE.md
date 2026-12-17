@@ -56,7 +56,7 @@ L5  说明           运维手册、用户文档、部署说明
 | `docs/design/13`、`29`、`35` | L2 | 流程总册、规格目录、组件角色 |
 | `docs/design/01`–`27` | L3 | 领域细章（按域，见 design/README） |
 | `docs/design/28`–`33`、`36` | L4 | 审计与各角工程规格 |
-| `docs/ops/`、`docs/user/`、`docs/deploy/`、`docs/enterprise/` | L5 | 运维手册、用户说明、测试拓扑、企业协作文档 |
+| `docs/ops/`、`docs/user/`、`docs/deploy/` | L5 | 运维手册、用户说明、测试拓扑 |
 
 `docs/design/README.md` = **L1–L4 在 design/ 内的分层目录**（不是第二入口抢戏；总入口仍是 `docs/README.md`）。
 
