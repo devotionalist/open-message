@@ -186,7 +186,14 @@ cargo test
 | English mirror | [docs/en/README.md](./docs/en/README.md)（中文为设计不变量权威） |
 | 架构目标 / 硬约束 | [34](./docs/design/34-architecture-goals.md) · [00](./docs/design/00-principles.md) |
 | 可跑示例 | [examples/README.md](./examples/README.md) |
-| 企业文档（极风） | [docs/enterprise/jifeng-docs.md](./docs/enterprise/jifeng-docs.md) |
+
+---
+
+## 使用的企业
+
+| 企业 | 说明 |
+|---|---|
+| [极风文档](./docs/enterprise/jifeng-docs.md) | 演示账号与离线版下载 |
 
 ---
 
