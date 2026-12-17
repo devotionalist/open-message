@@ -7,6 +7,8 @@
 
 A compute/storage-separated messaging system built for **very large scale, high concurrency, high availability, and high throughput** (Rust · Apache-2.0).
 
+Please 🌟 star the project if you like it.
+
 ## Problems It Solves
 
 | Pain | Approach |
