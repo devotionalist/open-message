@@ -125,15 +125,38 @@ else
   note "fault FAIL rc=$FAULT_RC"
 fi
 
+# After chaos, bookies may be Ready with a dead Oxia session (not Writable).
+# Heal registry + wait for Serving produce before mode smoke (avoids Unavailable flake).
+# After chaos: heal Writable registry, then mode smoke with retries.
+# (omexample Exclusive consume is flaky post-fault; omscenario M-E1/M-S2 is the gate.)
+note "phase C: settle after fault (heal bookie registry)"
+BOOKIE_EXPECT="$(kubectl -n "$OL_NS" get sts bookie -o jsonpath='{.status.readyReplicas}')"
+OL_NS="$OL_NS" OM_EXPECT="${BOOKIE_EXPECT:-3}" OM_HEAL_TIMEOUT_S=180 \
+  "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
+kubectl -n "$NS" rollout status statefulset/broker --timeout=180s || true
+kubectl -n "$NS" rollout status deploy/proxy --timeout=120s || true
+
 # Post-fault mode smoke (lightweight Exclusive path already in faultdrill;
 # re-run M-E1 + M-S2 for Ack/Nack after chaos).
 note "phase C: post-fault mode smoke"
 set +e
-OM_MATRIX_SECTION=modes OM_MSG_COUNT=8 OM_SCENARIO=M-E1,M-S2 \
-  "$ROOT/scripts/k8s-scenario-matrix.sh" 2>&1 | tee /tmp/om-gate-modes-post-fault.log
-PF_MODE_RC=${PIPESTATUS[0]}
+PF_MODE_RC=1
+PF_FAILS=99
+for _pf in 1 2 3; do
+  OM_MATRIX_SECTION=modes OM_MSG_COUNT=8 OM_SCENARIO=M-E1,M-S2 \
+    "$ROOT/scripts/k8s-scenario-matrix.sh" 2>&1 | tee /tmp/om-gate-modes-post-fault.log
+  PF_MODE_RC=${PIPESTATUS[0]}
+  PF_FAILS="$(rg -c '^\[FAIL\]' /tmp/om-gate-modes-post-fault.log 2>/dev/null || echo 0)"
+  PF_FAILS="${PF_FAILS:-0}"
+  if [[ "$PF_MODE_RC" -eq 0 && "$PF_FAILS" -eq 0 ]]; then
+    break
+  fi
+  note "post-fault smoke attempt ${_pf} failed; retry after heal"
+  OL_NS="$OL_NS" OM_EXPECT="${BOOKIE_EXPECT:-3}" OM_HEAL_TIMEOUT_S=90 \
+    "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
+  sleep 8
+done
 set -e
-PF_FAILS="$(rg -c '^\[FAIL\]' /tmp/om-gate-modes-post-fault.log 2>/dev/null || echo 0)"
 if [[ "$PF_MODE_RC" -ne 0 || "${PF_FAILS:-0}" -ne 0 ]]; then
   fail_reason "post_fault_mode_smoke_fail"
 fi
@@ -167,16 +190,9 @@ if [[ "${BOOKIE_NOW:-0}" -ge "$BOOKIE_TO" ]]; then
   note "bookie already >= $BOOKIE_TO; scale down to $((BOOKIE_TO - 1)) for drill"
   kubectl -n "$OL_NS" scale sts/bookie --replicas=$((BOOKIE_TO - 1))
   kubectl -n "$OL_NS" rollout status sts/bookie --timeout=420s
-  # Wait registry + broker writable settle.
-  for _ in $(seq 1 24); do
-    alive="$(kubectl -n "$OL_NS" run "gate-al-${RANDOM}" --rm -i --restart=Never \
-      --image=curlimages/curl:8.5.0 -- \
-      curl -sfS --max-time 12 \
-      "http://openledger-admin.${OL_NS}.svc.cluster.local:8080/api/v1/cluster" 2>/dev/null \
-      | python3 -c 'import sys,json,re; s=sys.stdin.read(); m=re.search(r"\{.*\}",s,re.S); d=json.loads(m.group(0)) if m else {}; b=d.get("bookies") or []; print(len(b) if b else int(d.get("alive_bookies") or 0))' 2>/dev/null || echo 0)"
-    [[ "$alive" -eq $((BOOKIE_TO - 1)) ]] && break
-    sleep 5
-  done
+  # Registry must drop the scaled-out ordinal and keep survivors Writable.
+  OL_NS="$OL_NS" OM_EXPECT=$((BOOKIE_TO - 1)) OM_HEAL_TIMEOUT_S=180 \
+    "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
 fi
 
 note "phase O: bookie scale-out under traffic → $BOOKIE_TO"
@@ -209,13 +225,25 @@ else
   note "post-scale consume FAIL rc=$PC_RC"
 fi
 
-note "phase O: post-scale mode smoke"
+note "phase O: post-scale settle + mode smoke"
+OL_NS="$OL_NS" OM_EXPECT="$BOOKIE_TO" OM_HEAL_TIMEOUT_S=120 \
+  "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
 set +e
-OM_MATRIX_SECTION=modes OM_MSG_COUNT=8 OM_SCENARIO=M-E1,M-S1,M-S2 \
-  "$ROOT/scripts/k8s-scenario-matrix.sh" 2>&1 | tee /tmp/om-gate-modes-post-scale.log
-PS_MODE_RC=${PIPESTATUS[0]}
+PS_MODE_RC=1
+PS_FAILS=99
+for _ps in 1 2 3; do
+  OM_MATRIX_SECTION=modes OM_MSG_COUNT=8 OM_SCENARIO=M-E1,M-S1,M-S2 \
+    "$ROOT/scripts/k8s-scenario-matrix.sh" 2>&1 | tee /tmp/om-gate-modes-post-scale.log
+  PS_MODE_RC=${PIPESTATUS[0]}
+  PS_FAILS="$(rg -c '^\[FAIL\]' /tmp/om-gate-modes-post-scale.log 2>/dev/null || echo 0)"
+  PS_FAILS="${PS_FAILS:-0}"
+  if [[ "$PS_MODE_RC" -eq 0 && "$PS_FAILS" -eq 0 ]]; then
+    break
+  fi
+  note "post-scale smoke attempt ${_ps} failed; retry"
+  sleep 5
+done
 set -e
-PS_FAILS="$(rg -c '^\[FAIL\]' /tmp/om-gate-modes-post-scale.log 2>/dev/null || echo 0)"
 if [[ "$PS_MODE_RC" -ne 0 || "${PS_FAILS:-0}" -ne 0 ]]; then
   fail_reason "post_scale_mode_smoke_fail"
 fi

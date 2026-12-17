@@ -304,6 +304,9 @@ set +e
 kubectl -n "$NS_OL" delete pod oxia-0 --wait=false
 kubectl -n "$NS_OL" wait --for=condition=ready pod/oxia-0 --timeout=180s
 sleep 5
+# Oxia recycle drops bookie sessions; Ready pods may stop refreshing Writable registry.
+OL_NS="$NS_OL" OM_HEAL_TIMEOUT_S=180 \
+  "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
 smoke_produce after-oxia
 AFTER_M=$?
 set -e

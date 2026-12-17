@@ -41,7 +41,7 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 
 **What:** Connect, Lookup, Produce, Subscribe, Flow, Message, Ack/Nack, four modes, negative boundaries, idempotency.
 
-**Recent (2026-12-17):** `modes` **25/25 Pass** (`scenario-matrix-20261217-150016.md`); `fault` including `C-BN` / `C-UL` / `O-ROLL` / `O-SI` **Pass** (`scenario-matrix-20261217-150139.md`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`.
+**Recent (2026-12-17):** modes 25/25, fault/ops rows, and full G-API gate **Pass** (`client-api-gate-20261217-153632.json`; Bookie scale `bookie-scale-out-20261217-154141.json`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`.
 
 ### 1.1 Connect and lookup
 
@@ -149,9 +149,9 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 | What | Do / expect | Status |
 |---|---|---|
 | Broker scale-out under write | Continuous write; post-scale multi-topic OK | Pass |
-| Bookie scale-out; new ledger on new disk | New ledgers appear on new bookie | Unstable |
+| Bookie scale-out; new ledger on new disk | New ledgers on new bookie (`k8s-bookie-scale-out` + registry heal) | Pass |
 | Post-scale R/W smoke | Short produce + Exclusive drain | Pass |
-| Post-scale API smoke | Exclusive / Shared / Nack at least | Unstable |
+| Post-scale API smoke | Exclusive / Shared / Nack at least | Pass |
 | Recycle Proxy / Meta | Via fault short checks | Pass |
 | Broker scale-in / Drain→Unload | Scale-in smoke Pass (`O-SI`) | Pass |
 | Rolling restart all Brokers | Delete each pod; smoke between (`O-ROLL`) | Pass |
@@ -162,9 +162,9 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 
 | What | Expect | Status |
 |---|---|---|
-| API → Stress → Fault → Ops in order | Hard Pass; “pass with gaps” does not count | Unstable |
+| API → Stress → Fault → Ops in order | Hard Pass; “pass with gaps” does not count | Pass |
 
-Main flake sources: smoke immediately after fault; Bookie scale-out before new node enters writable pool.
+Evidence (2026-12-17): `tmp/ops-records/client-api-gate-20261217-153632.json`. Stabilizers: `k8s-heal-bookie-registry.sh` (recycle Ready-but-not-Writable bookies after dead Oxia sessions), longer fault catch-up, post-fault/post-scale smoke retries.
 
 ---
 

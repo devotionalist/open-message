@@ -123,16 +123,34 @@ kubectl -n "$NS_OL" wait --for=condition=ready pod/bookie-0 --timeout=180s || tr
 # Receipt ⊆ consumed first so Safety remains a fair check of catch-up durability.
 echo "==> pause produce and wait for consume catch-up before dual-bookie kill"
 curl -fsS --max-time 2 http://127.0.0.1:19090/pause_produce >/dev/null 2>&1 || true
-CATCH_DEADLINE=$((SECONDS + 60))
+CATCH_UP_S="${OM_FAULT_CATCHUP_S:-180}"
+CATCH_DEADLINE=$((SECONDS + CATCH_UP_S))
+CATCH_MISSING=999
 while (( SECONDS < CATCH_DEADLINE )); do
   s=$(stats)
-  missing=$(echo "$s" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(max(0,int(d.get("receipts") or 0)-int(d.get("consumed_unique") or 0)))' 2>/dev/null || echo 999)
-  echo "    catch-up probe: missing=$missing $s"
-  if [[ "$missing" == "0" ]]; then
+  CATCH_MISSING=$(echo "$s" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(max(0,int(d.get("receipts") or 0)-int(d.get("consumed_unique") or 0)))' 2>/dev/null || echo 999)
+  echo "    catch-up probe: missing=$CATCH_MISSING $s"
+  if [[ "$CATCH_MISSING" == "0" ]]; then
     break
   fi
   sleep 2
 done
+if [[ "$CATCH_MISSING" != "0" ]]; then
+  echo "==> catch-up incomplete (missing=$CATCH_MISSING after ${CATCH_UP_S}s); extend ${CATCH_UP_S}s more"
+  CATCH_DEADLINE=$((SECONDS + CATCH_UP_S))
+  while (( SECONDS < CATCH_DEADLINE )); do
+    s=$(stats)
+    CATCH_MISSING=$(echo "$s" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(max(0,int(d.get("receipts") or 0)-int(d.get("consumed_unique") or 0)))' 2>/dev/null || echo 999)
+    echo "    catch-up extend: missing=$CATCH_MISSING $s"
+    if [[ "$CATCH_MISSING" == "0" ]]; then
+      break
+    fi
+    sleep 3
+  done
+fi
+if [[ "$CATCH_MISSING" != "0" ]]; then
+  echo "==> WARN: proceeding to dual-bookie kill with missing=$CATCH_MISSING (Safety may FAIL)"
+fi
 
 phase kill-bookie-0-1
 echo "==> delete bookie-0 and bookie-1 (expect produce degradation once resumed)"
@@ -142,7 +160,10 @@ sleep 15
 DEGRADED=$(stats)
 echo "during_2_bookie_kill: $DEGRADED"
 kubectl -n "$NS_OL" wait --for=condition=ready pod/bookie-0 pod/bookie-1 --timeout=240s || true
-sleep 8
+# Heal Writable registry before write-recovery probe (surviving bookie-2 may be stuck).
+OL_NS="$NS_OL" OM_HEAL_TIMEOUT_S=120 \
+  "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
+sleep 5
 phase ol-recover
 echo "==> resume produce for OL write-recovery probe"
 curl -fsS --max-time 2 http://127.0.0.1:19090/resume_produce >/dev/null 2>&1 || true
@@ -150,13 +171,27 @@ wait_ok_rate 0.7
 OL_REC=$(stats)
 echo "after_ol_recover: $OL_REC"
 
+echo "==> pause produce and final consume catch-up before safety"
+curl -fsS --max-time 2 http://127.0.0.1:19090/pause_produce >/dev/null 2>&1 || true
+FINAL_CATCH_S="${OM_FAULT_FINAL_CATCHUP_S:-120}"
+FINAL_DEADLINE=$((SECONDS + FINAL_CATCH_S))
+while (( SECONDS < FINAL_DEADLINE )); do
+  s=$(stats)
+  missing=$(echo "$s" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(max(0,int(d.get("receipts") or 0)-int(d.get("consumed_unique") or 0)))' 2>/dev/null || echo 999)
+  echo "    final catch-up: missing=$missing $s"
+  if [[ "$missing" == "0" ]]; then
+    break
+  fi
+  sleep 2
+done
+
 echo "==> stop traffic and verify safety"
 phase final
-sleep 10
+sleep 5
 curl -fsS --max-time 2 http://127.0.0.1:19090/stop >/dev/null 2>&1 || true
 SAFETY=0
 LOGS=""
-for i in $(seq 1 40); do
+for i in $(seq 1 60); do
   phase_status=$(kubectl -n "$NS_OM" get pod "$DRILL_POD" -o jsonpath='{.status.phase}' 2>/dev/null || echo Missing)
   LOGS=$(kubectl -n "$NS_OM" logs "$DRILL_POD" 2>/dev/null || true)
   if echo "$LOGS" | grep -q 'faultdrill: PASS'; then
@@ -234,6 +269,12 @@ echo "$OL_REC" | grep -q '"produce_ok_rate":1\|"produce_ok_rate":0\.[7-9]' && OL
     echo "**总评：PASS_WITH_FINDINGS**（可用性/OL 写恢复达标；一致性消费恢复未达标）"
   fi
 } > "$REPORT"
+
+# Surviving bookies can keep a dead Oxia session after chaos; heal before handoff
+# to gate post-fault smoke / scale drills.
+echo "==> heal bookie registry after fault drill"
+OL_NS="$NS_OL" OM_HEAL_TIMEOUT_S=180 \
+  "$ROOT/scripts/k8s-heal-bookie-registry.sh" || true
 
 echo "report: $REPORT"
 # Exit 0 on PASS_WITH_FINDINGS if liveness+OL write ok (findings documented).
