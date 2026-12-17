@@ -94,13 +94,14 @@ L4 **不发明** L1/L2 不变量；只规定如何验收与否决。
 
 ---
 
-## L5 · 说明（运维 / 用户 / 部署）
+## L5 · 说明（运维 / 用户 / 部署 / 企业协作）
 
 | 文档 | 用途 |
 |---|---|
 | [ops/README.md](./ops/README.md) | Runbook / 可观测性 |
 | [user/README.md](./user/README.md) | 客户使用说明 |
 | [deploy/local-k8s.md](./deploy/local-k8s.md) | 本地测试拓扑（非生产等价） |
+| [enterprise/README.md](./enterprise/README.md) | 企业协作文档（极风文档等） |
 
 依赖仓：**open-ledger**（存储实现与 OL 设计）。
 
@@ -116,4 +117,5 @@ L4 **不发明** L1/L2 不变量；只规定如何验收与否决。
 | 我要写测试 | [31](./design/31-test-strategy.md) → `test/chaos` / `test/opsdrill` / `test/stress` |
 | 我要值班 | [32](./design/32-operations.md) → [ops](./ops/README.md) |
 | 我要写应用 | [user](./user/README.md) |
+| 企业协作文档（极风） | [enterprise/jifeng-docs](./enterprise/jifeng-docs.md) |
 | 生产级宣称 | [36](./design/36-production-grade-bar.md) |

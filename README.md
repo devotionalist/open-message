@@ -186,21 +186,7 @@ cargo test
 | English mirror | [docs/en/README.md](./docs/en/README.md)（中文为设计不变量权威） |
 | 架构目标 / 硬约束 | [34](./docs/design/34-architecture-goals.md) · [00](./docs/design/00-principles.md) |
 | 可跑示例 | [examples/README.md](./examples/README.md) |
-
----
-
-## 企业文档
-
-企业协作使用 **极风文档**；离线编辑用 **极风 Office**。
-
-| 项 | 值 |
-|---|---|
-| 演示站 | [https://demodocs.zzss.fun/](https://demodocs.zzss.fun/) |
-| 账号 | `demo` |
-| 密码 | `Demo-BvM1I4MH` |
-| 离线版下载 | [macOS / Windows / Android](https://demodocs.zzss.fun/docview/static/download/index.html) |
-
-演示环境凭据，仅用于试用；勿写入业务配置或镜像。
+| 企业文档（极风） | [docs/enterprise/jifeng-docs.md](./docs/enterprise/jifeng-docs.md) |
 
 ---
 

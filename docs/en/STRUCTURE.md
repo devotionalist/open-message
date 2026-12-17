@@ -57,7 +57,7 @@ L5  How-to            Ops runbooks, user docs, deploy notes
 | `docs/design/13`, `29`, `35` | L2 | Flows catalog, spec catalog, component roles |
 | `docs/design/01`–`27` | L3 | Domain chapters (see design/README) |
 | `docs/design/28`–`33`, `36` | L4 | Audit and engineering specs |
-| `docs/ops/`, `docs/user/`, `docs/deploy/` | L5 | Ops, user, local deploy topology |
+| `docs/ops/`, `docs/user/`, `docs/deploy/`, `docs/enterprise/` | L5 | Ops, user, local deploy topology, enterprise collaboration docs |
 
 `docs/design/README.md` / `docs/en/design/README.md` = layered index for L1–L4 inside `design/` (not a second hub; the hub remains `docs/README.md` / `docs/en/README.md`).
 
