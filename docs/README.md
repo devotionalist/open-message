@@ -1,28 +1,26 @@
-# open-message 文档 / Docs
+# open-message docs
 
-中文与英文**同级目录**：
-
-| 语言 | 入口 |
+| Language | Entry |
 |---|---|
+| **English** (default) | [en/README.md](./en/README.md) |
 | **中文** | [zh/README.md](./zh/README.md) |
-| **English** | [en/README.md](./en/README.md) |
 
 ```text
 docs/
-  README.md          # 本页：语言选择与组织约定
-  zh/                # 中文（权威）
+  README.md          # this page: language picker
+  en/                # English (default entry)
     develop/ test/ usage/
-  en/                # English（镜像）
+  zh/                # Chinese
     develop/ test/ usage/
 ```
 
-两类语言下各自再分：`develop/`（开发）、`test/`（测试）、`usage/`（使用）。文件名中的数字只是历史标签，不是阅读顺序。
+Under each language: `develop/` (development), `test/` (testing), `usage/` (usage). Numbers in filenames are historical labels, not reading order.
 
-| 规则 | 说明 |
+| Rule | Note |
 |---|---|
-| 权威 | 中文 `docs/zh/` |
-| 镜像 | `docs/en/` 相同相对路径 |
-| 冲突 | 以中文为准 |
-| 同步 | 改中文尽量同 PR 改英文 |
+| Default entry | English `docs/en/` |
+| Chinese | `docs/zh/` at the same relative paths |
+| Conflict on design invariants | Prefer Chinese until the EN mirror is updated |
+| Sync | Prefer updating both languages in the same PR |
 
-改文检查：落在 `zh`/`en` 对称路径 → 再落入 `develop`/`test`/`usage` → 语言切换链接指向对方同级路径 → 过程产物不要进 `docs/`（见 `.gitignore`）。
+Edit checklist: land under symmetric `zh`/`en` paths → then `develop`/`test`/`usage` → language switch links point at the peer path → do not put process artifacts under `docs/` (see `.gitignore`).

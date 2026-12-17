@@ -3,7 +3,7 @@
 > Language: [中文](../zh/README.md) | **English**
 
 Language picker: [../README.md](../README.md). Repo overview: [../../../README.md](../../../README.md).  
-Chinese is authoritative at peer [`../zh/`](../zh/README.md); this tree mirrors it.
+English is the default entry. Chinese peer: [`../zh/`](../zh/README.md).
 
 Docs are split **by directory**:
 
