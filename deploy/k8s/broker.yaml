@@ -54,6 +54,9 @@ spec:
               value: "2"
             - name: PERSIST_IDEM
               value: "true"
+            # Fault inject off by default; set true only for under-traffic chaos (design 12 / 27).
+            - name: OM_FAULT_INJECT
+              value: "false"
             - name: MIN_BROKERS
               value: "1"
             - name: ROLL_EVERY

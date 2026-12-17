@@ -23,6 +23,14 @@ pub mod fail {
     pub const MODE_MISMATCH: &str = "mode mismatch";
     /// This broker is not the least-loaded candidate for an unowned bundle.
     pub const NOT_PREFERRED: &str = "not preferred";
+    /// Debug fault inject called while `OM_FAULT_INJECT` is off.
+    pub const INJECT_DISABLED: &str = "fault inject disabled";
+    /// Injected Index CAS failure after OL Create (design 12 §3).
+    pub const INJECT_INDEX_CAS: &str = "injected index cas fail after create";
+    /// Injected OM Metadata unavailable (design 27 §3).
+    pub const INJECT_OM_META: &str = "injected om meta unavailable";
+    /// Injected OL unavailable (design 27 §3).
+    pub const INJECT_OL: &str = "injected ol unavailable";
 }
 
 /// Topic / bundle defaults.
@@ -51,6 +59,8 @@ pub mod env {
     pub const MIN_BOOKIES: &str = "MIN_BOOKIES";
     pub const MIN_BROKERS: &str = "MIN_BROKERS";
     pub const PERSIST_IDEM: &str = "PERSIST_IDEM";
+    /// When `1`/`true`, honor admin `/admin/v1/debug/fault` arms (design 12 / 27 chaos).
+    pub const FAULT_INJECT: &str = "OM_FAULT_INJECT";
     /// Fixed namespace bundle count for topic→ownership routing (design/05).
     pub const NUM_BUNDLES: &str = "NUM_BUNDLES";
     /// Soft density cap; over this LoadManager semi-auto unloads (design/05).
@@ -125,6 +135,8 @@ pub mod paths {
     pub const TOPIC_FORCE_SUFFIX: &str = "/force";
     /// Topic admin path suffix for SchemaStore register/get.
     pub const TOPIC_SCHEMA_SUFFIX: &str = "/schema";
+    /// Debug fault inject (gated by `OM_FAULT_INJECT`).
+    pub const DEBUG_FAULT: &str = "/admin/v1/debug/fault";
 }
 
 /// Topic `/stats` and `/internalStats` JSON field names (Admin).
@@ -204,6 +216,17 @@ pub mod admin {
     pub const PREFERRED_ADDR: &str = "preferredAddr";
     pub const NOT_PREFERRED_MSG: &str = "not preferred for placement";
     pub const OWNED_BUNDLES: &str = "ownedBundles";
+    /// Debug fault inject JSON fields.
+    pub const ACTION: &str = "action";
+    pub const KIND: &str = "kind";
+    pub const TIMES: &str = "times";
+    pub const ENABLED: &str = "enabled";
+    pub const INDEX_CAS_FAIL: &str = "indexCasFail";
+    pub const OM_META_DOWN: &str = "omMetaDown";
+    pub const OL_DOWN: &str = "olDown";
+    pub const ACTION_ARM: &str = "arm";
+    pub const ACTION_CLEAR: &str = "clear";
+    pub const ACTION_STATUS: &str = "status";
 }
 
 /// Namespace policy JSON field names (Admin PUT body; PascalCase).

@@ -43,7 +43,7 @@
 
 **在测什么**：客户端经 Proxy（或直连）连上集群后，建连、查找 Owner、生产、订阅、授信、收消息、确认/拒绝、四种订阅模式、负面边界与幂等是否符合设计。
 
-**最近结论（2026-12-17）**：`modes` 25/25、fault 运维项、以及总门禁 G-API **已通过**（`client-api-gate-20261217-153632.json`；Bookie 扩容 `bookie-scale-out-20261217-154141.json`）。Broker 已启用 `OM_ACK_TIMEOUT_MS=3000`。
+**最近结论（2026-12-17）**：`modes` 25/25、fault 运维项、以及总门禁 G-API **已通过**（`client-api-gate-20261217-153632.json`；Bookie 扩容 `bookie-scale-out-20261217-154141.json`）。M3 / 半写 / 分面注入专项 **已通过**（`inject-verify-20261217-173057.md`：`C-M3X`/`C-Combo`/`C-Roll`/`C-Facet-OM`/`C-Facet-OL`）。Broker 已启用 `OM_ACK_TIMEOUT_MS=3000`、`PERSIST_IDEM`；`OM_FAULT_INJECT` 默认关闭，跑半写/分面注入前由矩阵脚本临时打开。
 
 ### 1.1 建连与查找
 
@@ -131,12 +131,12 @@
 | 成功回执都能被消费到 | 整场累计：成功回执集合 ⊆ 最终消费集合 | 已通过 |
 | 故障中客户端重连 | 不断重试后最终恢复，不永久卡死 | 已通过 |
 | 专杀非 Owner Broker 对照 | 杀非 Owner；流量基本无感（`C-BN`） | 已通过 |
-| 切主后已确认前缀不丢 | Owner 切换后已 Ack 前缀仍可读；未确认允许重复 | 未做 |
-| Owner 杀后 M2 重发允许重复 | 跨 Owner 重发同 seq 允许新 MessageID（设计 23 M2 #2） | 未做 |
-| Owner 杀后 M3 重发不重复 | 更强语义（设计 23 M3） | 未做（里程碑） |
-| 半写崩溃、滚本中途打断 | Index 补偿 + MarkOrphan；无假成功（设计 12） | 未做（需注入） |
-| Broker Meta / 账本 Meta 分面故障 | 分面不可用时语义符合 27 / 12 | 未做（需注入） |
-| Warm Standby 升主带流量 | 探测成立后升主；旧主停写 | 未做 |
+| 切主后已确认前缀不丢 | Owner 杀后已 Ack 前缀不回退；历史仍可读（`C-AP`） | 已通过 |
+| Owner 杀后 M2 重发允许重复 | 跨 Owner 重发同 seq 允许新 MessageID（`C-M2X`，设计 23 M2） | 已通过 |
+| Owner 杀后 M3 重发不重复 | 跨 Owner 同 seq 必须同一 MessageID（`C-M3X`，`PERSIST_IDEM`） | 已通过 |
+| 半写崩溃、滚本中途打断 | Index CAS 失败注入 → MarkOrphan、无假成功（`C-Combo` / `C-Roll`） | 已通过 |
+| Broker Meta / 账本 Meta 分面故障 | OM/OL 分面不可用注入后拒写，恢复可写（`C-Facet-OM` / `C-Facet-OL`） | 已通过 |
+| Warm Standby 升主带流量 | AssignStandby → Promote 后冒烟通过（`C-WS`） | 已通过 |
 | Unload / Drain 后客户端恢复 | Admin drain/unload 后冒烟通过（`C-UL`） | 已通过 |
 
 ### 3.2 杀节点后短流量检查
@@ -182,11 +182,7 @@
 
 | 项 | 依赖 |
 |---|---|
-| 半写崩溃 / Index CAS 打断（`C-Combo` / `C-Roll`） | 可控注入器（设计 12） |
-| 不可写路径假成功防护 | Bookie/仲裁注入 |
-| Meta 分面故障 | 双 Meta / 分面注入（设计 27） |
-| M3 跨 Owner 恰好一次 | 里程碑语义 + 持久幂等窗 |
-| Warm Standby 升主 | Standby 拓扑与探测就绪 |
+| 不可写路径假成功防护（Bookie/仲裁） | Bookie/仲裁级注入（异于 Index CAS） |
 | DLQ 雏形 | 设计 18 M2 产品化后再测 |
 
 ---

@@ -4,6 +4,7 @@
 //! creates a new open fragment. Appends roll on fence/seal/unavailable; unload
 //! closes the open ledger and clears the index open pointer.
 
+use crate::inject::FaultInject;
 use om_metadata::Store;
 use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
@@ -19,6 +20,9 @@ pub struct ManagedLedger {
     meta: Arc<Store>,
     ol: Arc<RemoteOl>,
     policy: QuorumPolicy,
+    inject: Arc<FaultInject>,
+    /// Shared with Broker so MarkOrphan inject path bumps `orphan_marked`.
+    orphan_marked: Arc<std::sync::atomic::AtomicU64>,
     inner: Mutex<Inner>,
 }
 
@@ -43,6 +47,8 @@ impl ManagedLedger {
         meta: Arc<Store>,
         ol: Arc<RemoteOl>,
         policy: QuorumPolicy,
+        inject: Arc<FaultInject>,
+        orphan_marked: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             tenant: tenant.into(),
@@ -51,6 +57,8 @@ impl ManagedLedger {
             meta,
             ol,
             policy,
+            inject,
+            orphan_marked,
             inner: Mutex::new(Inner {
                 ready: false,
                 open_id: None,
@@ -121,7 +129,24 @@ impl ManagedLedger {
     /// 2. Metadata `append_open_ledger` to link the new id into the index.
     /// 3. Store `open_id`, set `ready=true`, clear `fenced`.
     async fn open_new(&self) -> anyhow::Result<()> {
+        if self.inject.take_ol_down() {
+            anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
+        }
         let id = self.ol.create(self.policy).await?;
+        // Design 12 §3: OL Create succeeded but Index CAS permanently fails → MarkOrphan(L').
+        if self.inject.take_index_cas_fail() {
+            let _ = self.ol.mark_orphan(id).await;
+            self.orphan_marked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("{}", crate::keys::fail::INJECT_INDEX_CAS);
+        }
+        if self.inject.take_om_meta_down() {
+            // Leave L' unlinked; MarkOrphan so GC can reclaim (same as permanent CAS abandon).
+            let _ = self.ol.mark_orphan(id).await;
+            self.orphan_marked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("{}", crate::keys::fail::INJECT_OM_META);
+        }
         self.meta
             .append_open_ledger(&self.tenant, &self.namespace, &self.topic, id)
             .await?;
@@ -174,6 +199,9 @@ impl ManagedLedger {
             g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?
         };
 
+        if self.inject.take_ol_down() {
+            anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
+        }
         // 追加消息
         match self.ol.append(open_id, payload.to_vec()).await {
             Ok(eid) => Ok((open_id, eid)),

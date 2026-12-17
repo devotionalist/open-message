@@ -394,8 +394,389 @@ else
   fi
 fi
 
-record "C-Combo" "SKIP" "needs controlled half-write crash inject (design 12 §1); not automated here"
-record "C-Roll" "SKIP" "needs Index Cas interrupt inject (design 12 §3); not automated here"
+# Helper: PRE scenario → kill Owner Pod from INJECT_KILL_POD → Ready → refresh PF → POST.
+run_owner_kill_pair() {
+  local pre="$1"
+  local post="$2"
+  local topic="$3"
+  local pre_out="/tmp/om-sc-${pre}.out"
+  local post_out="/tmp/om-sc-${post}.out"
+  set +e
+  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+  OM_OWNER_MAP="$(owner_map_env)" \
+  OM_AUTH_TOKEN="$AUTH" \
+  OM_MSG_COUNT="${OM_MSG_COUNT:-16}" \
+  OM_TOPIC="$topic" \
+  OM_SCENARIO="$pre" \
+    ./target/release/omscenario >"$pre_out" 2>&1
+  local pre_rc=$?
+  set -e
+  cat "$pre_out"
+  local pod
+  pod="$(rg -o 'INJECT_KILL_POD=[^[:space:]]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+  if [[ -z "$pod" ]]; then
+    echo "    no INJECT_KILL_POD from $pre"
+    return 1
+  fi
+  echo "    inject: delete pod $pod then wait Ready + refresh PF"
+  kubectl -n "$NS_OM" delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s >/dev/null 2>&1 || true
+  sleep 3
+  refresh_pfs
+  # Export markers printed by PRE for POST.
+  local half n fl fe
+  half="$(rg -o 'C_AP_HALF=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+  n="$(rg -o 'C_AP_N=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+  fl="$(rg -o 'C_M2X_FIRST_LEDGER=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+  fe="$(rg -o 'C_M2X_FIRST_ENTRY=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+  set +e
+  C_AP_HALF="${half:-}" C_AP_N="${n:-}" \
+  C_M2X_FIRST_LEDGER="${fl:-}" C_M2X_FIRST_ENTRY="${fe:-}" \
+  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+  OM_OWNER_MAP="$(owner_map_env)" \
+  OM_AUTH_TOKEN="$AUTH" \
+  OM_MSG_COUNT="${OM_MSG_COUNT:-16}" \
+  OM_TOPIC="$topic" \
+  OM_SCENARIO="$post" \
+    ./target/release/omscenario >"$post_out" 2>&1
+  local post_rc=$?
+  set -e
+  cat "$post_out"
+  [[ "$pre_rc" -eq 0 && "$post_rc" -eq 0 ]]
+}
+
+# C-AP: acked subscription prefix survives Owner kill (no cursor rewind).
+echo "==> C-AP acked prefix after Owner kill"
+set +e
+CAP_TOPIC="public/default/c-ap-${STAMP}"
+run_owner_kill_pair C-AP-PRE C-AP-POST "$CAP_TOPIC"
+CAP_RC=$?
+set -e
+if [[ $CAP_RC -eq 0 ]] && rg -q '^\[PASS\] C-AP-POST' /tmp/om-sc-C-AP-POST.out; then
+  record "C-AP" "PASS" "$(rg '^\[PASS\] C-AP-POST' /tmp/om-sc-C-AP-POST.out | tail -1)"
+else
+  record "C-AP" "FAIL" "$(rg '^\[(PASS|FAIL)\] C-AP' /tmp/om-sc-C-AP-PRE.out /tmp/om-sc-C-AP-POST.out 2>/dev/null | tail -4 | tr '\n' ' ')"
+fi
+
+# C-M2X: after Owner kill, M2 same-seq re-Send may duplicate (design 23 §6.2).
+echo "==> C-M2X cross-Owner M2 re-Send may duplicate"
+set +e
+CM2_TOPIC="public/default/c-m2x-${STAMP}"
+run_owner_kill_pair C-M2X-PRE C-M2X-POST "$CM2_TOPIC"
+CM2_RC=$?
+set -e
+if [[ $CM2_RC -eq 0 ]] && rg -q '^\[PASS\] C-M2X-POST' /tmp/om-sc-C-M2X-POST.out; then
+  record "C-M2X" "PASS" "$(rg '^\[PASS\] C-M2X-POST' /tmp/om-sc-C-M2X-POST.out | tail -1)"
+else
+  record "C-M2X" "FAIL" "$(rg '^\[(PASS|FAIL)\] C-M2X' /tmp/om-sc-C-M2X-PRE.out /tmp/om-sc-C-M2X-POST.out 2>/dev/null | tail -4 | tr '\n' ' ')"
+fi
+
+# C-WS: assign Warm Standby on peer broker, promote under short traffic, smoke.
+echo "==> C-WS Warm Standby promote under traffic"
+bundle_for_topic() {
+  local topic_leaf="$1"
+  python3 - <<PY
+import struct
+name = f"public/default/{topic_leaf}".encode()
+h = 0x811c9dc5
+for b in name:
+    h ^= b
+    h = (h * 0x01000193) & 0xFFFFFFFF
+n = 4
+span = (0x100000000) // n
+idx = min(h // span, n - 1)
+start = idx * span
+end = 0xFFFFFFFF if idx + 1 == n else (idx + 1) * span - 1
+print(f"{start:08x}-{end:08x}")
+PY
+}
+set +e
+WS_LEAF="c-ws-${STAMP}"
+WS_TOPIC="public/default/${WS_LEAF}"
+WS_BUNDLE="$(bundle_for_topic "$WS_LEAF")"
+# Warm ownership via smoke on fixed topic.
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=8 \
+OM_TOPIC="$WS_TOPIC" \
+OM_SCENARIO=M-E1 \
+  ./target/release/omscenario >/tmp/om-sc-C-WS-warm.out 2>&1
+# Resolve primary from Lookup print is hard; use admin owned + try both peers.
+A0="${OM_A0_PORT:-18080}"
+A1="${OM_A1_PORT:-18081}"
+# Ensure admin PFs (may already be up from C-BN).
+if ! nc -z 127.0.0.1 "$A0" 2>/dev/null; then
+  kubectl -n "$NS_OM" port-forward pod/broker-0 "${A0}:8080" >/tmp/om-sc-pf-a0.log 2>&1 &
+  PIDS+=($!)
+fi
+if ! nc -z 127.0.0.1 "$A1" 2>/dev/null; then
+  kubectl -n "$NS_OM" port-forward pod/broker-1 "${A1}:8080" >/tmp/om-sc-pf-a1.log 2>&1 &
+  PIDS+=($!)
+fi
+for _ in $(seq 1 40); do
+  nc -z 127.0.0.1 "$A0" 2>/dev/null && nc -z 127.0.0.1 "$A1" 2>/dev/null && break
+  sleep 0.25
+done
+# Primary = broker that currently serves Lookup for the topic (via host omscenario lookup hint).
+# Assign standby on the other of broker-0/1, then promote there.
+# Try: standby=broker-1 if assign on A1 succeeds after warm; else swap.
+ASSIGN_RC=1
+PROMOTE_RC=1
+STANDBY_PORT="$A1"
+PRIMARY_HINT="broker-0"
+curl -sf -X POST -H "Authorization: Bearer ${AUTH}" \
+  "http://127.0.0.1:${A1}/admin/v1/namespaces/public/default/bundles/${WS_BUNDLE}/assign-standby" \
+  >/tmp/om-sc-ws-assign.out 2>&1
+ASSIGN_RC=$?
+if [[ $ASSIGN_RC -ne 0 ]]; then
+  STANDBY_PORT="$A0"
+  PRIMARY_HINT="broker-1"
+  curl -sf -X POST -H "Authorization: Bearer ${AUTH}" \
+    "http://127.0.0.1:${A0}/admin/v1/namespaces/public/default/bundles/${WS_BUNDLE}/assign-standby" \
+    >/tmp/om-sc-ws-assign.out 2>&1
+  ASSIGN_RC=$?
+fi
+# Background trickle while promoting.
+(
+  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+  OM_OWNER_MAP="$(owner_map_env)" \
+  OM_AUTH_TOKEN="$AUTH" \
+  OM_MSG_COUNT=4 \
+  OM_TOPIC="${WS_TOPIC}-bg" \
+  OM_SCENARIO=P-ONLY \
+    ./target/release/omscenario >/tmp/om-sc-C-WS-bg.out 2>&1 || true
+) &
+BG_WS=$!
+sleep 1
+curl -sf -X POST -H "Authorization: Bearer ${AUTH}" \
+  "http://127.0.0.1:${STANDBY_PORT}/admin/v1/namespaces/public/default/bundles/${WS_BUNDLE}/promote" \
+  >/tmp/om-sc-ws-promote.out 2>&1
+PROMOTE_RC=$?
+wait "$BG_WS" 2>/dev/null || true
+refresh_pfs
+sleep 3
+smoke_produce after-ws-promote
+WS_SMOKE=$?
+set -e
+if [[ $ASSIGN_RC -eq 0 && $PROMOTE_RC -eq 0 && $WS_SMOKE -eq 0 ]]; then
+  record "C-WS" "PASS" "bundle=${WS_BUNDLE} standby_port=${STANDBY_PORT} promote_ok smoke_ok (peer of ${PRIMARY_HINT})"
+else
+  record "C-WS" "FAIL" "assign=$ASSIGN_RC promote=$PROMOTE_RC smoke=$WS_SMOKE bundle=${WS_BUNDLE} assign_body=$(tr '\n' ' ' </tmp/om-sc-ws-assign.out 2>/dev/null | head -c 120) promote_body=$(tr '\n' ' ' </tmp/om-sc-ws-promote.out 2>/dev/null | head -c 120)"
+fi
+
+# C-M3X: durable idempotency across Owner kill (PERSIST_IDEM / design 23 M3).
+echo "==> C-M3X cross-Owner M3 re-Send must not duplicate"
+set +e
+CM3_TOPIC="public/default/c-m3x-${STAMP}"
+run_owner_kill_pair C-M3X-PRE C-M3X-POST "$CM3_TOPIC"
+CM3_RC=$?
+set -e
+if [[ $CM3_RC -eq 0 ]] && rg -q '^\[PASS\] C-M3X-POST' /tmp/om-sc-C-M3X-POST.out; then
+  record "C-M3X" "PASS" "$(rg '^\[PASS\] C-M3X-POST' /tmp/om-sc-C-M3X-POST.out | tail -1)"
+else
+  record "C-M3X" "FAIL" "$(rg '^\[(PASS|FAIL)\] C-M3X' /tmp/om-sc-C-M3X-PRE.out /tmp/om-sc-C-M3X-POST.out 2>/dev/null | tail -4 | tr '\n' ' ')"
+fi
+
+# --- Fault inject helpers (require OM_FAULT_INJECT=1 on brokers; default off in deploy) ---
+echo "==> enable OM_FAULT_INJECT for chaos rows (restore false after)"
+kubectl -n "$NS_OM" set env statefulset/broker OM_FAULT_INJECT=true
+kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=240s
+# Pods restarted; refresh broker data port-forwards (admin PFs follow below).
+refresh_pfs
+wait_pf_ports
+
+fault_arm() {
+  local kind="$1"
+  local times="${2:-1}"
+  local port="${3:-$A0}"
+  curl -sf -X POST -H "Authorization: Bearer ${AUTH}" -H 'Content-Type: application/json' \
+    -d "{\"action\":\"arm\",\"kind\":\"${kind}\",\"times\":${times}}" \
+    "http://127.0.0.1:${port}/admin/v1/debug/fault"
+}
+fault_clear() {
+  local port="${1:-$A0}"
+  curl -sf -X POST -H "Authorization: Bearer ${AUTH}" -H 'Content-Type: application/json' \
+    -d '{"action":"clear"}' \
+    "http://127.0.0.1:${port}/admin/v1/debug/fault" >/dev/null 2>&1 || true
+}
+orphan_marked() {
+  local port="${1:-$A0}"
+  curl -sf -H "Authorization: Bearer ${AUTH}" "http://127.0.0.1:${port}/admin/v1/stats" \
+    | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("orphanMarked") or 0))' 2>/dev/null || echo 0
+}
+
+# Ensure admin PFs for inject on every broker (owner may be any ordinal).
+A0="${OM_A0_PORT:-18080}"
+A1="${OM_A1_PORT:-18081}"
+A2="${OM_A2_PORT:-18082}"
+for pair in "broker-0:$A0" "broker-1:$A1" "broker-2:$A2"; do
+  pod="${pair%%:*}"
+  port="${pair##*:}"
+  if ! kubectl -n "$NS_OM" get pod "$pod" >/dev/null 2>&1; then
+    continue
+  fi
+  if ! nc -z 127.0.0.1 "$port" 2>/dev/null; then
+    kubectl -n "$NS_OM" port-forward pod/"$pod" "${port}:8080" >/tmp/om-sc-pf-a-${pod}.log 2>&1 &
+    PIDS+=($!)
+  fi
+done
+for port in "$A0" "$A1" "$A2"; do
+  for _ in $(seq 1 40); do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.25; done
+done
+
+fault_arm_all() {
+  local kind="$1"
+  local times="${2:-1}"
+  local ok=0
+  for port in "$A0" "$A1" "$A2"; do
+    if fault_arm "$kind" "$times" "$port" >/tmp/om-sc-arm-${port}.out 2>&1; then
+      ok=1
+    fi
+  done
+  [[ "$ok" -eq 1 ]]
+}
+fault_clear_all() {
+  for port in "$A0" "$A1" "$A2"; do
+    fault_clear "$port"
+  done
+}
+orphan_marked_sum() {
+  local sum=0 n
+  for port in "$A0" "$A1" "$A2"; do
+    n="$(orphan_marked "$port")"
+    sum=$((sum + n))
+  done
+  echo "$sum"
+}
+
+# C-Combo: Index CAS fail after OL Create → MarkOrphan, no false Receipt (design 12 §3).
+echo "==> C-Combo half-write / index CAS fail inject"
+set +e
+fault_clear_all
+ORPHAN_BEFORE="$(orphan_marked_sum)"
+fault_arm_all index_cas_fail 2
+ARM_RC=$?
+COMBO_TOPIC="public/default/c-combo-${STAMP}"
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=4 \
+OM_TOPIC="$COMBO_TOPIC" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Combo-fail.out 2>&1
+COMBO_FAIL_RC=$?
+ORPHAN_AFTER="$(orphan_marked_sum)"
+fault_clear_all
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=4 \
+OM_TOPIC="${COMBO_TOPIC}-ok" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Combo-ok.out 2>&1
+COMBO_OK_RC=$?
+set -e
+if [[ $ARM_RC -eq 0 && $COMBO_FAIL_RC -ne 0 && $COMBO_OK_RC -eq 0 && "$ORPHAN_AFTER" -gt "$ORPHAN_BEFORE" ]]; then
+  record "C-Combo" "PASS" "arm_ok fail_produce orphan ${ORPHAN_BEFORE}->${ORPHAN_AFTER} recover_ok"
+else
+  record "C-Combo" "FAIL" "arm=$ARM_RC fail_rc=$COMBO_FAIL_RC ok_rc=$COMBO_OK_RC orphan ${ORPHAN_BEFORE}->${ORPHAN_AFTER}"
+fi
+
+# C-Roll: Index CAS interrupt on open_new (roll successor path shares open_new).
+echo "==> C-Roll mid-rollover Index CAS inject"
+set +e
+fault_clear_all
+fault_arm_all index_cas_fail 2
+ROLL_ARM=$?
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-roll-${STAMP}" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Roll-fail.out 2>&1
+ROLL_FAIL=$?
+fault_clear_all
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-roll-${STAMP}-ok" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Roll-ok.out 2>&1
+ROLL_OK=$?
+set -e
+if [[ $ROLL_ARM -eq 0 && $ROLL_FAIL -ne 0 && $ROLL_OK -eq 0 ]]; then
+  record "C-Roll" "PASS" "index_cas_fail blocks open_new; recover produce ok"
+else
+  record "C-Roll" "FAIL" "arm=$ROLL_ARM fail=$ROLL_FAIL ok=$ROLL_OK"
+fi
+
+# C-Facet-OM / C-Facet-OL: OM Meta vs OL face unavailable → produce errors, then recover (design 27 §3).
+echo "==> C-Facet OM Meta down inject"
+set +e
+fault_clear_all
+fault_arm_all om_meta_down 3
+FACET_OM_ARM=$?
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-facet-om-${STAMP}" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Facet-OM-fail.out 2>&1
+FACET_OM_FAIL=$?
+fault_clear_all
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-facet-om-${STAMP}-ok" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Facet-OM-ok.out 2>&1
+FACET_OM_OK=$?
+set -e
+if [[ $FACET_OM_ARM -eq 0 && $FACET_OM_FAIL -ne 0 && $FACET_OM_OK -eq 0 ]]; then
+  record "C-Facet-OM" "PASS" "om_meta_down → produce fail; clear → ok"
+else
+  record "C-Facet-OM" "FAIL" "arm=$FACET_OM_ARM fail=$FACET_OM_FAIL ok=$FACET_OM_OK"
+fi
+
+echo "==> C-Facet OL down inject"
+set +e
+fault_clear_all
+fault_arm_all ol_down 3
+FACET_OL_ARM=$?
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-facet-ol-${STAMP}" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Facet-OL-fail.out 2>&1
+FACET_OL_FAIL=$?
+fault_clear_all
+OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+OM_OWNER_MAP="$(owner_map_env)" \
+OM_AUTH_TOKEN="$AUTH" \
+OM_MSG_COUNT=2 \
+OM_TOPIC="public/default/c-facet-ol-${STAMP}-ok" \
+OM_SCENARIO=P-ONLY \
+  ./target/release/omscenario >/tmp/om-sc-C-Facet-OL-ok.out 2>&1
+FACET_OL_OK=$?
+set -e
+if [[ $FACET_OL_ARM -eq 0 && $FACET_OL_FAIL -ne 0 && $FACET_OL_OK -eq 0 ]]; then
+  record "C-Facet-OL" "PASS" "ol_down → produce fail; clear → ok"
+else
+  record "C-Facet-OL" "FAIL" "arm=$FACET_OL_ARM fail=$FACET_OL_FAIL ok=$FACET_OL_OK"
+fi
+
+echo "==> restore OM_FAULT_INJECT=false"
+fault_clear_all || true
+kubectl -n "$NS_OM" set env statefulset/broker OM_FAULT_INJECT=false
+kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=240s || true
+refresh_pfs || true
 
 # Optional full faultdrill if requested
 if [[ "${OM_RUN_FAULTDRILL:-0}" == "1" ]]; then

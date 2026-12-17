@@ -41,7 +41,7 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 
 **What:** Connect, Lookup, Produce, Subscribe, Flow, Message, Ack/Nack, four modes, negative boundaries, idempotency.
 
-**Recent (2026-12-17):** modes 25/25, fault/ops rows, and full G-API gate **Pass** (`client-api-gate-20261217-153632.json`; Bookie scale `bookie-scale-out-20261217-154141.json`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`.
+**Recent (2026-12-17):** modes 25/25, fault/ops rows, and full G-API gate **Pass** (`client-api-gate-20261217-153632.json`; Bookie scale `bookie-scale-out-20261217-154141.json`). M3 / half-write / facet inject **Pass** (`inject-verify-20261217-173057.md`: `C-M3X`/`C-Combo`/`C-Roll`/`C-Facet-OM`/`C-Facet-OL`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`, `PERSIST_IDEM`; `OM_FAULT_INJECT` defaults off and is enabled temporarily by the matrix script for half-write / facet inject rows.
 
 ### 1.1 Connect and lookup
 
@@ -123,12 +123,12 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 | Receipts ⊆ final consume set | Safety over the whole run | Pass |
 | Client reconnect under fault | Eventually recovers; no permanent hang | Pass |
 | Kill non-Owner Broker contrast | Kill non-Owner; traffic mostly unaffected (`C-BN`) | Pass |
-| After owner switch: acked prefix kept | Acked prefix readable; unacked may duplicate | Not done |
-| After Owner kill M2 re-Send may duplicate | Cross-owner same seq may new MessageID (design 23 M2 #2) | Not done |
-| After Owner kill M3 re-Send no duplicate | Stronger stage (design 23 M3) | Not done (milestone) |
-| Half-write / mid-rollover interrupt | Index compensate + MarkOrphan; no false success (design 12) | Not done (needs inject) |
-| Broker-meta vs ledger-meta facet faults | Semantics per 27 / 12 | Not done (needs inject) |
-| Warm Standby promote under traffic | Probe OK → promote; old owner stops write | Not done |
+| After owner switch: acked prefix kept | After Owner kill, acked prefix does not rewind; history readable (`C-AP`) | Pass |
+| After Owner kill M2 re-Send may duplicate | Cross-owner same seq may new MessageID (`C-M2X`, design 23 M2) | Pass |
+| After Owner kill M3 re-Send no duplicate | Same MessageID across Owner kill (`C-M3X`, `PERSIST_IDEM`) | Pass |
+| Half-write / mid-rollover interrupt | Index CAS fail inject → MarkOrphan, no false success (`C-Combo` / `C-Roll`) | Pass |
+| Broker-meta vs ledger-meta facet faults | OM/OL face down inject then recover (`C-Facet-OM` / `C-Facet-OL`) | Pass |
+| Warm Standby promote under traffic | AssignStandby → Promote then smoke (`C-WS`) | Pass |
 | Unload / Drain then client recovers | Admin drain then smoke Pass (`C-UL`) | Pass |
 
 ### 3.2 Short smoke after node recycle
@@ -172,11 +172,7 @@ Evidence (2026-12-17): `tmp/ops-records/client-api-gate-20261217-153632.json`. S
 
 | Item | Depends on |
 |---|---|
-| Half-write / Index CAS interrupt (`C-Combo` / `C-Roll`) | Controlled injector (design 12) |
-| Unwritable false-success guard | Bookie / quorum inject |
-| Meta facet faults | Dual-meta / facet inject (design 27) |
-| M3 cross-Owner exactly-once | Milestone + durable idem window |
-| Warm Standby promote | Standby topology ready |
+| Unwritable false-success guard (Bookie/quorum) | Bookie/quorum-level inject (distinct from Index CAS) |
 | DLQ sketch | After design 18 M2 productization |
 
 ---

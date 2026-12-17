@@ -223,7 +223,9 @@ pub struct Broker {
     produce_err: AtomicU64,
     not_owner: AtomicU64,
     idempotent_hit: AtomicU64,
-    orphan_marked: AtomicU64,
+    orphan_marked: Arc<AtomicU64>,
+    /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
+    inject: Arc<crate::inject::FaultInject>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     quota: Limiter,
     load: LoadManager,
@@ -261,13 +263,19 @@ impl Broker {
             produce_err: AtomicU64::new(0),
             not_owner: AtomicU64::new(0),
             idempotent_hit: AtomicU64::new(0),
-            orphan_marked: AtomicU64::new(0),
+            orphan_marked: Arc::new(AtomicU64::new(0)),
+            inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
             quota: Limiter::new(),
             load: LoadManager::new(100, rebalance_cooldown),
             flush,
             produce_pool,
         })
+    }
+
+    /// Shared fault-inject handle for admin debug API.
+    pub fn fault_inject(&self) -> Arc<crate::inject::FaultInject> {
+        Arc::clone(&self.inject)
     }
 
     /// Runtime configuration for this broker instance.
@@ -621,6 +629,8 @@ impl Broker {
             Arc::clone(&self.meta),
             Arc::clone(&self.ol),
             quorum,
+            Arc::clone(&self.inject),
+            Arc::clone(&self.orphan_marked),
         ));
         ml.load().await?;
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
@@ -1684,6 +1694,10 @@ impl Broker {
         if self.status.lock().as_str() != status::SERVING {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::DRAINING);
+        }
+        if self.inject.take_om_meta_down() {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("{}", fail::INJECT_OM_META);
         }
         if idempotent && !producer_name.is_empty() {
             if self.cfg.persist_idem {

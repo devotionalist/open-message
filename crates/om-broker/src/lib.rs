@@ -8,12 +8,15 @@ mod admin;
 mod async_pool;
 mod cursor_flush;
 mod dispatcher;
+mod inject;
 pub mod keys;
 mod loadmgr;
 mod managed;
 mod quota;
 mod server;
 mod topic;
+
+pub use inject::FaultInject;
 
 pub use server::Broker;
 

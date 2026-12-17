@@ -2,6 +2,7 @@
 //!
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
+use crate::inject::kind as inject_kind;
 use crate::keys::{admin, fail, paths, policy, topic};
 
 /// Keep in sync with `PolicyBody` `#[serde(rename = ...)]` literals.
@@ -57,6 +58,7 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::LEDGER_DELETE, post(ledger_delete))
         .route(paths::LOAD_ALERTS, get(alerts))
         .route(paths::METRICS, get(metrics))
+        .route(paths::DEBUG_FAULT, get(debug_fault_status).post(debug_fault))
         .with_state(broker);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "admin listening");
@@ -662,4 +664,103 @@ async fn metrics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
             (admin::BROKER): serde_json::from_str::<serde_json::Value>(&s).unwrap_or(json!({})),
         })),
     )
+}
+
+#[derive(Deserialize, Default)]
+struct FaultBody {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    times: u64,
+}
+
+/// Purpose: GET remaining fault-inject arms (design 12 / 27 chaos).
+async fn debug_fault_status(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    let (enabled, index_cas, om_meta, ol) = b.fault_inject().snapshot();
+    (
+        StatusCode::OK,
+        json!({
+            (admin::ENABLED): enabled,
+            (admin::INDEX_CAS_FAIL): index_cas,
+            (admin::OM_META_DOWN): om_meta,
+            (admin::OL_DOWN): ol,
+        })
+        .to_string(),
+    )
+}
+
+/// Purpose: Arm/clear under-traffic fault inject (requires `OM_FAULT_INJECT=1`).
+///
+/// Steps:
+/// 1. Auth check.
+/// 2. `action=clear` → zero all counters.
+/// 3. `action=arm` → set `kind` counter to `times` (default 1).
+/// 4. Unknown action/kind or inject disabled → 400/403.
+async fn debug_fault(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Json(body): Json<FaultBody>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    let inj = b.fault_inject();
+    let action = if body.action.is_empty() {
+        admin::ACTION_STATUS
+    } else {
+        body.action.as_str()
+    };
+    match action {
+        a if a == admin::ACTION_CLEAR => {
+            inj.clear();
+            (
+                StatusCode::OK,
+                json!({ (admin::OK): true, (admin::ACTION): admin::ACTION_CLEAR }).to_string(),
+            )
+        }
+        a if a == admin::ACTION_ARM => {
+            let times = if body.times == 0 { 1 } else { body.times };
+            let kind = if body.kind.is_empty() {
+                inject_kind::INDEX_CAS_FAIL
+            } else {
+                body.kind.as_str()
+            };
+            match inj.arm(kind, times) {
+                Ok(()) => (
+                    StatusCode::OK,
+                    json!({
+                        (admin::OK): true,
+                        (admin::ACTION): admin::ACTION_ARM,
+                        (admin::KIND): kind,
+                        (admin::TIMES): times,
+                    })
+                    .to_string(),
+                ),
+                Err(e) if e == fail::INJECT_DISABLED => (StatusCode::FORBIDDEN, e),
+                Err(e) => (StatusCode::BAD_REQUEST, e),
+            }
+        }
+        a if a == admin::ACTION_STATUS => {
+            let (enabled, index_cas, om_meta, ol) = inj.snapshot();
+            (
+                StatusCode::OK,
+                json!({
+                    (admin::ENABLED): enabled,
+                    (admin::INDEX_CAS_FAIL): index_cas,
+                    (admin::OM_META_DOWN): om_meta,
+                    (admin::OL_DOWN): ol,
+                })
+                .to_string(),
+            )
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("unknown action {other}"),
+        ),
+    }
 }

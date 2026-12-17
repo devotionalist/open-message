@@ -150,6 +150,12 @@ async fn main() -> Result<()> {
             "M-L1" => run_m_l1(&ctx, &topic).await,
             "M-ST1" => run_m_st1(&ctx, &topic).await,
             "M-ST2" => run_m_st2(&ctx, &topic).await,
+            "C-AP-PRE" => run_c_ap_pre(&ctx, &topic).await,
+            "C-AP-POST" => run_c_ap_post(&ctx, &topic).await,
+            "C-M2X-PRE" => run_c_m2x_pre(&ctx, &topic).await,
+            "C-M2X-POST" => run_c_m2x_post(&ctx, &topic).await,
+            "C-M3X-PRE" => run_c_m3x_pre(&ctx, &topic).await,
+            "C-M3X-POST" => run_c_m3x_post(&ctx, &topic).await,
             "S-DURABILITY" => run_s_durability(&ctx, &topic).await,
             "P-ONLY" => run_p_only(&ctx, &topic).await,
             "C-ONLY" => run_c_only(&ctx, &topic).await,
@@ -224,6 +230,12 @@ fn leak_id(id: &str) -> &'static str {
         "M-L1" => "M-L1",
         "M-ST1" => "M-ST1",
         "M-ST2" => "M-ST2",
+        "C-AP-PRE" => "C-AP-PRE",
+        "C-AP-POST" => "C-AP-POST",
+        "C-M2X-PRE" => "C-M2X-PRE",
+        "C-M2X-POST" => "C-M2X-POST",
+        "C-M3X-PRE" => "C-M3X-PRE",
+        "C-M3X-POST" => "C-M3X-POST",
         "S-DURABILITY" => "S-DURABILITY",
         "P-ONLY" => "P-ONLY",
         "C-ONLY" => "C-ONLY",
@@ -826,6 +838,228 @@ async fn run_m_a4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     })
 }
 
+/// C-AP-PRE: produce + Exclusive AckCumulative prefix; print kill hint for matrix.
+///
+/// Matrix: kill `INJECT_KILL_POD`, wait Ready, refresh port-forwards, then `C-AP-POST`.
+async fn run_c_ap_pre(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(8);
+    let half = n / 2;
+    let raw_owner = lookup_owner(ctx, topic).await?;
+    let kill_pod = broker_pod_from_url(&raw_owner);
+    let owner = rewrite_owner(&raw_owner, &ctx.owner_map);
+    produce_n(ctx, topic, "p-ap", n, |i| format!("ap-{i}").into_bytes()).await?;
+    let c = open_consumer(&owner, &ctx.auth, topic, "sub-ap", modes::EXCLUSIVE, 1, 0, None).await?;
+    if let Some(e) = &c.subscribe_err {
+        bail!("C-AP-PRE subscribe failed: {e}");
+    }
+    flow(&c.w, 1, 10_000).await?;
+    let mut all = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let msg = timeout(Duration::from_secs(30), read_message(&c.r))
+            .await
+            .map_err(|_| anyhow!("C-AP-PRE receive timeout"))??;
+        all.push(msg);
+    }
+    if all.len() as u64 != n {
+        bail!("C-AP-PRE expected {n} msgs, got {}", all.len());
+    }
+    let mark = &all[(half as usize) - 1];
+    ack_cumulative(&c.w, 1, mark.ledger_id, mark.entry_id).await?;
+    // Allow cursor Meta coalesce before Owner kill.
+    sleep(Duration::from_millis(200)).await;
+    println!("INJECT_KILL_POD={kill_pod}");
+    println!("C_AP_HALF={half}");
+    println!("C_AP_N={n}");
+    Ok(Outcome {
+        id: "C-AP-PRE",
+        ok: true,
+        detail: format!(
+            "acked_prefix={half}/{n} mark=({},{}) kill={kill_pod}",
+            mark.ledger_id, mark.entry_id
+        ),
+    })
+}
+
+/// C-AP-POST: after Owner recycle, same sub must not rewind past acked prefix;
+/// Earliest on a fresh sub still reads the prefix.
+async fn run_c_ap_post(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n: u64 = std::env::var("C_AP_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(ctx.msg_count.max(8));
+    let half: u64 = std::env::var("C_AP_HALF")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(n / 2);
+    let mut after_ok = false;
+    let mut after_detail = String::new();
+    for attempt in 0..10 {
+        match resolve_owner(ctx, topic).await {
+            Ok(new_owner) => {
+                let c2 = open_consumer(
+                    &new_owner,
+                    &ctx.auth,
+                    topic,
+                    "sub-ap",
+                    modes::EXCLUSIVE,
+                    2,
+                    0,
+                    None,
+                )
+                .await?;
+                if let Some(e) = &c2.subscribe_err {
+                    after_detail = format!("subscribe retry: {e}");
+                    sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                flow(&c2.w, 2, 10_000).await?;
+                let rest = drain_until(&c2, n, Duration::from_secs(60), true).await?;
+                let mut rewind = 0usize;
+                for m in &rest {
+                    let s = String::from_utf8_lossy(&m.payload);
+                    if let Some(idx) = s.strip_prefix("ap-").and_then(|x| x.parse::<u64>().ok()) {
+                        if idx < half {
+                            rewind += 1;
+                        }
+                    }
+                }
+                let need = n.saturating_sub(half);
+                after_ok = rewind == 0 && (rest.len() as u64) >= need;
+                after_detail = format!(
+                    "attempt={attempt} after_msgs={} rewind_acked={rewind} want_rest>={need}",
+                    rest.len()
+                );
+                break;
+            }
+            Err(e) => {
+                after_detail = format!("lookup retry: {e}");
+                sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+
+    let owner3 = resolve_owner(ctx, topic).await?;
+    let hist = open_consumer_with_initial(
+        &owner3,
+        &ctx.auth,
+        topic,
+        "sub-ap-hist",
+        modes::EXCLUSIVE,
+        3,
+        0,
+        None,
+        initial_position::EARLIEST,
+    )
+    .await?;
+    if let Some(e) = &hist.subscribe_err {
+        bail!("C-AP-POST hist subscribe failed: {e}");
+    }
+    flow(&hist.w, 3, 10_000).await?;
+    let hist_got = drain_until(&hist, n, Duration::from_secs(60), true).await?;
+    let hist_has_prefix = hist_got.iter().any(|m| m.payload.as_slice() == b"ap-0");
+    let ok = after_ok && hist_has_prefix && (hist_got.len() as u64) >= half;
+    Ok(Outcome {
+        id: "C-AP-POST",
+        ok,
+        detail: format!(
+            "{after_detail}; hist={} has_ap0={hist_has_prefix}",
+            hist_got.len()
+        ),
+    })
+}
+
+/// C-M2X-PRE: idempotent Send once; print Owner kill hint + first MessageID.
+async fn run_c_m2x_pre(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    run_cross_owner_idem_pre(ctx, topic, "C-M2X-PRE", "p-m2x").await
+}
+
+/// C-M3X-PRE: same as M2X PRE but labeled for durable-idempotency gate.
+async fn run_c_m3x_pre(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    run_cross_owner_idem_pre(ctx, topic, "C-M3X-PRE", "p-m3x").await
+}
+
+/// C-M2X-POST: after Owner kill, re-Send same seq; both receipts OK (duplicate allowed).
+async fn run_c_m2x_post(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    run_cross_owner_idem_post(ctx, topic, "C-M2X-POST", "p-m2x", false).await
+}
+
+/// C-M3X-POST: after Owner kill, durable idempotency must return the same MessageID.
+async fn run_c_m3x_post(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    run_cross_owner_idem_post(ctx, topic, "C-M3X-POST", "p-m3x", true).await
+}
+
+async fn run_cross_owner_idem_pre(
+    ctx: &Ctx,
+    topic: &str,
+    id: &'static str,
+    producer: &str,
+) -> Result<Outcome> {
+    let seq = 42u64;
+    let raw_owner = lookup_owner(ctx, topic).await?;
+    let kill_pod = broker_pod_from_url(&raw_owner);
+    let first = produce_seq_once(ctx, topic, producer, seq, b"m2x-payload", true).await?;
+    println!("INJECT_KILL_POD={kill_pod}");
+    println!("C_M2X_FIRST_LEDGER={}", first.0);
+    println!("C_M2X_FIRST_ENTRY={}", first.1);
+    Ok(Outcome {
+        id,
+        ok: true,
+        detail: format!("first={first:?} kill={kill_pod}"),
+    })
+}
+
+/// Shared POST half for C-M2X / C-M3X (PRE prints `C_M2X_FIRST_*`).
+///
+/// When `require_same`, Pass only if second MessageID equals first (design 23 M3).
+async fn run_cross_owner_idem_post(
+    ctx: &Ctx,
+    topic: &str,
+    id: &'static str,
+    producer: &str,
+    require_same: bool,
+) -> Result<Outcome> {
+    let seq = 42u64;
+    let first_ledger: u64 = std::env::var("C_M2X_FIRST_LEDGER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let first_entry: u64 = std::env::var("C_M2X_FIRST_ENTRY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let first = (first_ledger, first_entry);
+    let mut second = None;
+    let mut last_err = String::new();
+    for _ in 0..12 {
+        match produce_seq_once(ctx, topic, producer, seq, b"m2x-payload", true).await {
+            Ok(mid) => {
+                second = Some(mid);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("{e:#}");
+                sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let Some(second) = second else {
+        return Ok(Outcome {
+            id,
+            ok: false,
+            detail: format!("first={first:?}; second_send_failed={last_err}"),
+        });
+    };
+    let same = first == second;
+    let ok = if require_same { same } else { true };
+    Ok(Outcome {
+        id,
+        ok,
+        detail: format!(
+            "first={first:?} second={second:?} same={same} require_same={require_same}"
+        ),
+    })
+}
+
 /// M-I1: same-Owner idempotent re-Send returns the same MessageID.
 async fn run_m_i1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let (a, b) = produce_seq_twice(ctx, topic, "p-idem-i1", 7, b"idem-payload", true).await?;
@@ -1316,6 +1550,84 @@ where
         }
     }
     Ok(())
+}
+
+/// Map Lookup `brokerUrl` host to a StatefulSet pod name (`broker-0`, …).
+fn broker_pod_from_url(url: &str) -> String {
+    let host = url.split(':').next().unwrap_or(url);
+    let short = host.split('.').next().unwrap_or(host);
+    if short.starts_with("broker-") {
+        short.to_string()
+    } else {
+        // Fallback: kill broker-0 when URL is already rewritten to localhost.
+        "broker-0".into()
+    }
+}
+
+/// Register a producer and Send one `sequence_id`; return MessageID `(ledger, entry)`.
+async fn produce_seq_once(
+    ctx: &Ctx,
+    topic: &str,
+    name: &str,
+    seq: u64,
+    payload: &[u8],
+    idempotent: bool,
+) -> Result<(u64, u64)> {
+    let owner = resolve_owner(ctx, topic).await?;
+    let stream = TcpStream::connect(&owner)
+        .await
+        .with_context(|| format!("connect owner {owner}"))?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    connect(&mut w, &mut r, &ctx.auth).await?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: types::PRODUCER.into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::TOPIC): topic,
+                (fields::PRODUCER_NAME): name,
+                (fields::PRODUCER_ID): 1,
+                (fields::ENABLE_IDEMPOTENCY): idempotent,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    check_ok(&fr, "producer")?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: types::SEND.into(),
+            request_id: 200,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::PRODUCER_ID): 1,
+                (fields::SEQUENCE_ID): seq,
+            })),
+        },
+        payload,
+    )
+    .await?;
+    let ack = timeout(Duration::from_secs(30), read_frame(&mut r))
+        .await
+        .map_err(|_| anyhow!("seq-once send timeout"))??;
+    if ack.header.type_ != types::SEND_RECEIPT {
+        bail!(
+            "expected SendReceipt got {} err={:?}",
+            ack.header.type_,
+            ack.header.broker_err
+        );
+    }
+    let body = ack.header.body.unwrap_or(Value::Null);
+    let lid = body.get(fields::LEDGER_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+    let eid = body.get(fields::ENTRY_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok((lid, eid))
 }
 
 /// Register a producer and Send the same `sequence_id` twice; return both MessageIDs.
