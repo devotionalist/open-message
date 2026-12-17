@@ -6,13 +6,14 @@
 //! Wire `consumerId` is connection-scoped (Pulsar-style). The dispatcher indexes
 //! consumers by [`Arc`] identity so two connections may reuse the same wire id.
 
-use crate::keys::fail;
+use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
 use om_metadata::Position;
 use om_wire::modes;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// One entry handed to a consumer's delivery channel (wire `Message` payload).
@@ -27,6 +28,21 @@ pub struct Delivered {
 
 /// Default max redeliveries before DLQ stub (design 18 M2).
 pub const DEFAULT_MAX_REDELIVERIES: u32 = 16;
+
+/// Default Shared/Key_Shared ack timeout (design 18); `0` via env disables.
+pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read `OM_ACK_TIMEOUT_MS` (milliseconds). Missing → [`DEFAULT_ACK_TIMEOUT`]; `0` → disabled.
+fn ack_timeout_from_env() -> Option<Duration> {
+    match std::env::var(broker_env::ACK_TIMEOUT_MS) {
+        Ok(v) => match v.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => Some(DEFAULT_ACK_TIMEOUT),
+        },
+        Err(_) => Some(DEFAULT_ACK_TIMEOUT),
+    }
+}
 
 /// Per-consumer flow/cursor state held under a mutex inside the dispatcher.
 pub struct ConsumerState {
@@ -57,8 +73,8 @@ struct DispState {
     active: i32,
     /// Round-robin cursor for Shared mode.
     rr: usize,
-    /// Unacked individual entries for Shared / Key_Shared.
-    pending: HashMap<u64, HashSet<u64>>,
+    /// Unacked individual entries for Shared / Key_Shared → delivery instant (ackTimeout).
+    pending: HashMap<(u64, u64), Instant>,
     /// Subscription read head (markDelete); next dispatch is after this position.
     read_head: Position,
     read_started: bool,
@@ -116,6 +132,8 @@ pub struct Dispatcher {
     state: Mutex<DispState>,
     notify: tokio::sync::Notify,
     stopped: std::sync::atomic::AtomicBool,
+    /// When set, Shared/Key_Shared pending older than this is redelivered (design 18 ackTimeout).
+    ack_timeout: Option<Duration>,
 }
 
 impl Dispatcher {
@@ -148,6 +166,7 @@ impl Dispatcher {
             }),
             notify: tokio::sync::Notify::new(),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            ack_timeout: ack_timeout_from_env(),
         });
         let d2 = Arc::clone(&d);
         tokio::spawn(async move { d2.loop_run().await });
@@ -286,12 +305,16 @@ impl Dispatcher {
     /// Hot path: memory only so Shared ack QPS does not become Meta QPS.
     pub fn ack_individual_pending(&self, pos: Position) {
         let mut st = self.state.lock();
-        if let Some(set) = st.pending.get_mut(&pos.ledger_id) {
-            set.remove(&(pos.entry_id as u64));
-        }
+        st.pending
+            .remove(&(pos.ledger_id, pos.entry_id as u64));
     }
 
     /// Purpose: Background loop that drains available entries until stopped.
+    ///
+    /// Steps:
+    /// 1. Wake on 500ms tick or [`Self::poke`] / flow / produce notify.
+    /// 2. Sweep Shared/Key_Shared ackTimeout pending into the redelivery queue.
+    /// 3. Dispatch until no more work.
     async fn loop_run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
@@ -302,7 +325,52 @@ impl Dispatcher {
             if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
+            self.sweep_ack_timeout().await;
             while self.dispatch_one().await {}
+        }
+    }
+
+    /// Purpose: Move Shared/Key_Shared pending past [`Self::ack_timeout`] onto redelivery.
+    ///
+    /// Steps:
+    /// 1. If ackTimeout disabled or mode is Exclusive/Failover, return.
+    /// 2. Under lock, collect `(ledger, entry)` older than the timeout and remove from pending.
+    /// 3. Read each entry from the managed ledger; push [`Delivered`] with redelivery+1.
+    async fn sweep_ack_timeout(&self) {
+        let Some(timeout) = self.ack_timeout else {
+            return;
+        };
+        let mode = self.state.lock().mode.clone();
+        if mode != modes::SHARED && mode != modes::KEY_SHARED {
+            return;
+        }
+        let now = Instant::now();
+        let expired: Vec<(u64, u64)> = {
+            let mut st = self.state.lock();
+            let mut out = Vec::new();
+            st.pending.retain(|&(lid, eid), at| {
+                if now.duration_since(*at) >= timeout {
+                    out.push((lid, eid));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        for (lid, eid) in expired {
+            let Ok(payload) = self.ml.read_entry(lid, eid).await else {
+                continue;
+            };
+            let _ = self.nack_redeliver(
+                Delivered {
+                    ledger_id: lid,
+                    entry_id: eid,
+                    payload,
+                    redelivery: 0,
+                },
+                DEFAULT_MAX_REDELIVERIES,
+            );
         }
     }
 
@@ -444,7 +512,7 @@ impl Dispatcher {
                     g.read = pos.clone();
                 }
             } else {
-                st.pending.entry(lid).or_default().insert(eid);
+                st.pending.insert((lid, eid), Instant::now());
             }
             tx
         };

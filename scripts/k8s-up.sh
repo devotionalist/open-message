@@ -9,7 +9,7 @@ cleanup() { rm -rf "$CTX"; }
 trap cleanup EXIT
 
 echo "==> stage docker context at $CTX"
-mkdir -p "$CTX/open-message" "$CTX/open-ledger-client-rust" "$CTX/open-ledger/crates/open-ledger-wire"
+mkdir -p "$CTX/open-message" "$CTX/open-ledger-client-rust"
 rsync -a --delete \
   --exclude target --exclude .build --exclude .git --exclude tmp \
   --exclude node_modules --exclude web/console/dist \
@@ -17,11 +17,8 @@ rsync -a --delete \
 rsync -a --delete \
   --exclude target --exclude .git \
   "$PARENT/open-ledger-client-rust/" "$CTX/open-ledger-client-rust/"
-rsync -a --delete \
-  --exclude target --exclude .git \
-  "$PARENT/open-ledger/crates/open-ledger-wire/" "$CTX/open-ledger/crates/open-ledger-wire/"
 
-echo "==> docker image open-message:local (Rust + open-ledger-client-rust + open-ledger-wire)"
+echo "==> docker image open-message:local (Rust + open-ledger-client-rust)"
 docker build -f "$CTX/open-message/Dockerfile" -t open-message:local "$CTX"
 echo "==> import into k3s (colima)"
 docker save open-message:local | colima ssh -- sudo k3s ctr images import -

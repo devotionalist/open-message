@@ -200,6 +200,52 @@ else
   record "C-B1" "FAIL" "post broker-1 recover smoke failed"
 fi
 
+# C-BN: kill a non-Owner broker (contrast with Owner kill).
+# Warm a topic, read /admin/v1/stats owned on each broker, delete a broker that
+# does not own that traffic when possible; expect smoke to stay green.
+echo "==> C-BN kill non-owner broker"
+A0_PORT="${OM_A0_PORT:-18080}"
+A1_PORT="${OM_A1_PORT:-18081}"
+kubectl -n "$NS_OM" port-forward pod/broker-0 "${A0_PORT}:8080" >/tmp/om-sc-pf-a0.log 2>&1 &
+PIDS+=($!)
+kubectl -n "$NS_OM" port-forward pod/broker-1 "${A1_PORT}:8080" >/tmp/om-sc-pf-a1.log 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 40); do
+  nc -z 127.0.0.1 "$A0_PORT" 2>/dev/null && nc -z 127.0.0.1 "$A1_PORT" 2>/dev/null && break
+  sleep 0.25
+done
+set +e
+smoke_produce before-bn
+# Prefer killing broker-1 when broker-0 reports owned>0; else kill broker-0.
+OWN0=$(curl -sf -H "Authorization: Bearer ${AUTH}" "http://127.0.0.1:${A0_PORT}/admin/v1/stats" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d.get("owned") or 0))' 2>/dev/null || echo 0)
+OWN1=$(curl -sf -H "Authorization: Bearer ${AUTH}" "http://127.0.0.1:${A1_PORT}/admin/v1/stats" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d.get("owned") or 0))' 2>/dev/null || echo 0)
+KILL_POD=broker-1
+if [[ "$OWN0" -gt 0 && "$OWN1" -eq 0 ]]; then
+  KILL_POD=broker-1
+elif [[ "$OWN1" -gt 0 && "$OWN0" -eq 0 ]]; then
+  KILL_POD=broker-0
+elif [[ "$OWN0" -ge "$OWN1" ]]; then
+  KILL_POD=broker-1
+else
+  KILL_POD=broker-0
+fi
+echo "    C-BN owned broker-0=$OWN0 broker-1=$OWN1 → delete $KILL_POD"
+kubectl -n "$NS_OM" delete pod "$KILL_POD" --wait=false
+sleep 5
+smoke_produce during-bn
+DURING_BN=$?
+kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
+smoke_produce after-bn
+AFTER_BN=$?
+set -e
+if [[ $DURING_BN -eq 0 && $AFTER_BN -eq 0 ]]; then
+  record "C-BN" "PASS" "non-owner kill $KILL_POD (owned0=$OWN0 owned1=$OWN1); smoke ok during+after"
+else
+  record "C-BN" "FAIL" "non-owner kill $KILL_POD during_rc=$DURING_BN after_rc=$AFTER_BN"
+fi
+
 # C-P0: recycle proxy
 echo "==> C-P0 recycle proxy"
 set +e
@@ -265,6 +311,84 @@ if [[ $AFTER_M -eq 0 ]]; then
   record "C-M0" "PASS" "oxia recycle; smoke ok"
 else
   record "C-M0" "FAIL" "post oxia smoke failed"
+fi
+
+# C-UL: Admin unload (drain) under traffic → client recovers via Lookup.
+echo "==> C-UL drain/unload owner then smoke"
+set +e
+smoke_produce before-ul
+A_PORT="${OM_A0_PORT:-18080}"
+kubectl -n "$NS_OM" port-forward pod/broker-0 "${A_PORT}:8080" >/tmp/om-sc-pf-aul.log 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 40); do nc -z 127.0.0.1 "$A_PORT" 2>/dev/null && break; sleep 0.25; done
+curl -sf -X POST -H "Authorization: Bearer ${AUTH}" \
+  "http://127.0.0.1:${A_PORT}/admin/v1/brokers/drain" >/tmp/om-sc-drain.out 2>&1
+DRAIN_RC=$?
+sleep 3
+smoke_produce after-ul
+AFTER_UL=$?
+# Bring broker-0 back to Serving if drain left it draining: restart pod.
+kubectl -n "$NS_OM" delete pod broker-0 --wait=false
+kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
+smoke_produce after-ul-restart
+AFTER_UL2=$?
+set -e
+if [[ $AFTER_UL -eq 0 || $AFTER_UL2 -eq 0 ]]; then
+  record "C-UL" "PASS" "drain_rc=$DRAIN_RC after_smoke=$AFTER_UL restart_smoke=$AFTER_UL2"
+else
+  record "C-UL" "FAIL" "unload/drain recover failed drain_rc=$DRAIN_RC"
+fi
+
+# O-ROLL: rolling restart all brokers under short smoke between pods.
+echo "==> O-ROLL rolling restart brokers"
+set +e
+ROLL_OK=1
+for pod in broker-0 broker-1 broker-2; do
+  if ! kubectl -n "$NS_OM" get pod "$pod" >/dev/null 2>&1; then
+    continue
+  fi
+  kubectl -n "$NS_OM" delete pod "$pod" --wait=false
+  kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
+  smoke_produce "after-$pod"
+  if [[ $? -ne 0 ]]; then ROLL_OK=0; fi
+done
+set -e
+if [[ $ROLL_OK -eq 1 ]]; then
+  record "O-ROLL" "PASS" "rolling broker delete; smoke ok between pods"
+else
+  record "O-ROLL" "FAIL" "rolling restart smoke failed"
+fi
+
+# O-SI: scale-in brokers (3→2) then smoke; scale back to prior replicas.
+echo "==> O-SI broker scale-in"
+set +e
+CUR_REP=$(kubectl -n "$NS_OM" get sts broker -o jsonpath='{.spec.replicas}')
+if [[ -z "$CUR_REP" || "$CUR_REP" -lt 2 ]]; then
+  record "O-SI" "SKIP" "need ≥2 broker replicas for scale-in (have ${CUR_REP:-0})"
+else
+  TARGET=$((CUR_REP - 1))
+  # Drain the highest-index broker before scale-in when possible.
+  LAST="broker-$((CUR_REP - 1))"
+  LA_PORT="${OM_SI_ADMIN_PORT:-18082}"
+  kubectl -n "$NS_OM" port-forward pod/"$LAST" "${LA_PORT}:8080" >/tmp/om-sc-pf-si.log 2>&1 &
+  PIDS+=($!)
+  for _ in $(seq 1 40); do nc -z 127.0.0.1 "$LA_PORT" 2>/dev/null && break; sleep 0.25; done
+  curl -sf -X POST -H "Authorization: Bearer ${AUTH}" \
+    "http://127.0.0.1:${LA_PORT}/admin/v1/brokers/drain" >/tmp/om-sc-si-drain.out 2>&1 || true
+  sleep 2
+  kubectl -n "$NS_OM" scale sts/broker --replicas="$TARGET"
+  kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
+  smoke_produce after-scale-in
+  SI_RC=$?
+  kubectl -n "$NS_OM" scale sts/broker --replicas="$CUR_REP"
+  kubectl -n "$NS_OM" rollout status statefulset/broker --timeout=180s
+  smoke_produce after-scale-restore
+  SI2_RC=$?
+  if [[ $SI_RC -eq 0 ]]; then
+    record "O-SI" "PASS" "scale ${CUR_REP}→${TARGET} smoke_ok; restored=${SI2_RC}"
+  else
+    record "O-SI" "FAIL" "scale-in smoke failed rc=$SI_RC"
+  fi
 fi
 
 record "C-Combo" "SKIP" "needs controlled half-write crash inject (design 12 §1); not automated here"

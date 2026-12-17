@@ -12,8 +12,6 @@ FROM rust:1.99-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /w
-# open-ledger-client path-depends on open-ledger-wire at ../open-ledger/crates/open-ledger-wire
-COPY open-ledger/crates/open-ledger-wire ./open-ledger/crates/open-ledger-wire
 COPY open-ledger-client-rust ./open-ledger-client-rust
 COPY open-message ./open-message
 WORKDIR /w/open-message

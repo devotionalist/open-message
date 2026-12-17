@@ -204,7 +204,8 @@ cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tes
 **一键编排**：`scripts/k8s-client-api-gate.sh`（顺序执行上表；报告 `tmp/ops-records/client-api-gate-*.json`）。
 
 **Case 权威清单（四类：API 接口 / 压力 / 故障 / 运维；明文 case / 是否已测）**：[31-under-traffic-matrix.md](./31-under-traffic-matrix.md)。  
-**文档优先**：先改矩阵正文，再改门禁/脚本；压力必须建立在完整 API 接口测试之上（见该文 §0 / §2）。
+矩阵含 P0 边界（鉴权失败、未注册发送、模式冲突、Latest/Earliest、Shared 跳洞、三消费者、同 Key 有序、同 Owner 幂等）与延后（需注入 / 里程碑）行；`omscenario` 默认 `OM_SCENARIO=all` 覆盖可自动化 P0。  
+**文档优先**：先改矩阵正文，再改门禁/脚本；压力必须建立在完整 API 接口测试之上（见该文接口/压力节）。
 
 ### 6A.1 为何合理
 

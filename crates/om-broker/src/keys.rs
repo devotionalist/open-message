@@ -69,6 +69,8 @@ pub mod env {
     pub const PRODUCE_QUEUE: &str = "OM_PRODUCE_QUEUE";
     /// Assumed max concurrent producer connections when sizing the produce pool (default 16).
     pub const PRODUCE_CONN_BUDGET: &str = "OM_PRODUCE_CONN_BUDGET";
+    /// Shared/Key_Shared unacked redelivery timeout in milliseconds (`0` disables).
+    pub const ACK_TIMEOUT_MS: &str = "OM_ACK_TIMEOUT_MS";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";

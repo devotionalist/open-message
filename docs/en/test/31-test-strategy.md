@@ -204,7 +204,8 @@ Regression: same topology vs baseline degradation beyond threshold (e.g. p99 +50
 **One-shot orchestrator**: `scripts/k8s-client-api-gate.sh` (runs the table in order; report `tmp/ops-records/client-api-gate-*.json`).
 
 **Authoritative case inventory (four categories: API / stress / fault / ops; plain-language cases / run status):** [31-under-traffic-matrix.md](./31-under-traffic-matrix.md).  
-**Docs first:** update that matrix before gate/scripts; stress must sit on the full API surface (see that doc §0 / §2).
+Matrix includes P0 boundaries (AuthFailed, send-without-Producer, mode conflict, Latest/Earliest, Shared hole-skip, three Shared, same-key order, same-Owner idempotency) and deferred (needs inject / milestone) rows; `omscenario` default `OM_SCENARIO=all` covers automatable P0.  
+**Docs first:** update that matrix before gate/scripts; stress must sit on the full API surface (see that doc’s API/stress sections).
 
 ### 6A.1 Why this is reasonable
 

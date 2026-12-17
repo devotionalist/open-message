@@ -1,6 +1,6 @@
 # Under-traffic test checklist
 
-> Language: **English** | [中文](../../zh/test/31-under-traffic-matrix.md)
+> Language: [中文](../../zh/test/31-under-traffic-matrix.md) | **English**
 
 Companion: [31-test-strategy.md](./31-test-strategy.md).
 
@@ -18,22 +18,32 @@ Four categories, fixed order:
 3. **Fault tests** — kill nodes under traffic; recover; successful receipts eventually consumed  
 4. **Ops tests** — scale / recycle Proxy / Meta; customers still R/W  
 
-Hard rules: under real traffic; stress requires full API coverage; evidence from `tmp/ops-records/` only.
+Hard rules:
+
+- Every case runs under **real produce/consume traffic** (unit tests do not count).  
+- Stress must sit on **full API coverage** — not produce-only or one subscription mode.  
+- Pass/fail evidence lives under `tmp/ops-records/` (chat does not count).
 
 | Status | Meaning |
 |---|---|
 | Pass | Last target run succeeded |
 | Unstable | Recent both Pass and Fail |
-| Not done | No automation, or intentionally skipped |
+| Not done | Automation planned or present; not yet green / skipped |
+| Not done (needs inject) | Needs a controlled fault injector; out of this pass |
+| Not done (milestone) | Bound to M3+ semantics; not a current gap |
 | Aux | Local tuning only; not a gate Pass |
+
+Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh` + `scripts/k8s-fault-drill.sh` + scale scripts.
 
 ---
 
 ## 1. API tests
 
-**Recent (2026-12-17):** automated suite **Pass** (full subscription-mode set green after fixing host→third-broker port mapping).
+**What:** Connect, Lookup, Produce, Subscribe, Flow, Message, Ack/Nack, four modes, negative boundaries, idempotency.
 
-### Connect and lookup
+**Recent (2026-12-17):** `modes` **25/25 Pass** (`scenario-matrix-20261217-150016.md`); `fault` including `C-BN` / `C-UL` / `O-ROLL` / `O-SI` **Pass** (`scenario-matrix-20261217-150139.md`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`.
+
+### 1.1 Connect and lookup
 
 | What | Do / expect | Status |
 |---|---|---|
@@ -42,36 +52,48 @@ Hard rules: under real traffic; stress requires full API coverage; evidence from
 | Lookup returns reachable owner | Connect and get success receipts | Pass |
 | Re-lookup after owner death | Kill owner under traffic; recover R/W | Pass |
 | Long-lived session still works | After idle/load, still send/receive | Pass |
+| Bad token → AuthFailed | Wrong `authToken` → `AuthFailed` (`M-A1`) | Pass |
 
-### Produce
+### 1.2 Produce
 
 | What | Do / expect | Status |
 |---|---|---|
 | Register producer then send | Continuous sends; success receipts | Pass |
-| Multi-producer concurrent write | ≥2 producers; consumer drains successes | Pass |
+| Multi-producer write | ≥2 producers; consumer drains all receipts | Pass |
+| Send without Producer → error | Skip Producer; Send → `SendError`, never Receipt (`M-A2`) | Pass |
+| Same-Owner idempotent re-Send | Named producer + `enableIdempotency`; same `sequenceId` → same ledger/entry (`M-I1`, design 23 M2) | Pass |
+| Unwritable → SendError | Below Qa / unwritable → `SendError`, no false Receipt | Not done (needs inject) |
+| No-name / idempotency off = at-least-once | Without idempotency, duplicate seq may get a new MessageID (`M-I2`) | Pass |
 
-### Consume and ack
-
-| What | Do / expect | Status |
-|---|---|---|
-| Subscribe → credit → message → cumulative ack | Produce then Exclusive drain | Pass |
-| Nack redelivers | Shared: nack one → receive again | Pass |
-| Slow consumer: credit later | No credit ⇒ limited push; then drain | Pass |
-| Payload matches produce | Compare known payload | Pass |
-
-### Four subscription modes
+### 1.3 Consume and ack
 
 | What | Do / expect | Status |
 |---|---|---|
-| Exclusive ordered drain | One consumer gets all in order | Pass |
-| Exclusive second rejected | Second Exclusive → busy; first still works | Pass |
-| Failover only active receives | Two online; only active gets messages | Pass |
-| Failover standby takes over | Drop active; standby finishes | Pass |
-| Shared two consumers cover all | Together cover every message | Pass |
-| Shared peer continues after drop | Drop one; other finishes | Pass |
-| Key-shared sticky ranges | Each range gets only its bucket | Pass |
-| Key-shared add consumer mid-flight | No hang; total still drains | Pass |
-| Two independent subscriptions | Exclusive + Shared each drain same produce set | Pass |
+| Subscribe → Flow → Message → cumulative Ack | Produce then Exclusive drain | Pass |
+| Nack → redelivery | Shared Nack; redelivery count increases | Pass |
+| Slow consumer: no Flow then Flow | No flood without permits; drain after Flow | Pass |
+| Payload matches produce | Known payload compared on consume | Pass |
+| Latest vs Earliest | Latest sees only post-subscribe; Earliest sees backlog (`M-A4`) | Pass |
+| Shared individual ack; no cumulative hole-skip | After hole + cumulative, Nack still redelivers the hole (`M-S4`) | Pass |
+| ackTimeout redelivery (not only Nack) | No Ack; after `OM_ACK_TIMEOUT_MS` expect redelivery (`M-S7`) | Pass |
+
+### 1.4 Four subscription modes
+
+| What | Do / expect | Status |
+|---|---|---|
+| Exclusive ordered drain | One producer + Exclusive drains all | Pass |
+| Second Exclusive rejected | Same sub → ConsumerBusy; first still reads | Pass |
+| Failover: only active receives | Two Failover consumers; only active gets msgs | Pass |
+| Failover: standby takes over | Drop active; standby drains rest | Pass |
+| Shared: two cover all | Two Shared consumers cover every message | Pass |
+| Shared: survivor after peer drop | Drop one; peer continues | Pass |
+| Shared: three consumers exactly-once ack | Unique MessageIDs across successful acks; kill one; still cover all (`M-S5`) | Pass |
+| Shared: one slow must not stall peers | One with `permits=0`; peer still receives (`M-S6`) | Pass |
+| Key_Shared sticky ranges | Two ranges; each gets its bucket | Pass |
+| Key_Shared mid-add third | Add consumer mid-produce; no hang; drain | Pass |
+| Key_Shared same-key ordered, not parallel | Same payload hash → one consumer, ordered entries (`M-K3`) | Pass |
+| Two independent subscriptions | Exclusive + Shared each drain independently | Pass |
+| Mode conflict rejected | Exclusive then Shared same sub → `IncompatibleSubscriptionMode` (`M-A3`) | Pass |
 
 ---
 
@@ -79,75 +101,112 @@ Hard rules: under real traffic; stress requires full API coverage; evidence from
 
 | What | Do / expect | Status |
 |---|---|---|
-| Full API still green under higher count | Do not skip modes | Pass |
-| High-concurrency produce + Exclusive drain | Drain all successful receipts | Pass |
-| Produce-only QPS | Tuning only | Aux |
+| Full API still Pass under load | Full mode suite + higher count | Pass |
+| High-concurrency write + Exclusive drain | Stress produce; Exclusive drains receipts | Pass |
+| Higher concurrency Shared + Nack | Shared + Nack path (`M-ST1`) | Pass |
+| Lookup storm does not melt Meta | Concurrent Lookups all succeed (`M-L1`) | Pass |
+| Dynamic Shared / Key_Shared under stress | Add consumers mid-produce; unique cover (`M-ST2`) | Pass |
+| Produce-only QPS knobs | Tuning only | Aux (not a stress Pass alone) |
 
 ---
 
 ## 3. Fault tests
 
-### Sustained traffic
+### 3.1 Continuous traffic
 
 | What | Do / expect | Status |
 |---|---|---|
-| Baseline dual-path | Sustained produce+consume | Pass |
-| Kill owner broker | Write recovers; consume catches up | Pass |
-| Kill one bookie | Still writable; receipts consumable | Pass |
-| Kill two bookies after catch-up | Write probe after recover; no false success | Pass |
-| Every success receipt eventually consumed | Receipt set ⊆ consumed set | Pass |
-| Client reconnect under fault | Eventually recovers | Pass |
+| No-fault baseline | Steady produce + consume | Pass |
+| Kill current Owner Broker | Write recovers; consume catches up | Pass |
+| Kill one Bookie | Quorum still writes; receipts readable | Pass |
+| Kill two Bookies | Drain first; recover write probe; no false Receipt | Pass |
+| Receipts ⊆ final consume set | Safety over the whole run | Pass |
+| Client reconnect under fault | Eventually recovers; no permanent hang | Pass |
+| Kill non-Owner Broker contrast | Kill non-Owner; traffic mostly unaffected (`C-BN`) | Pass |
+| After owner switch: acked prefix kept | Acked prefix readable; unacked may duplicate | Not done |
+| After Owner kill M2 re-Send may duplicate | Cross-owner same seq may new MessageID (design 23 M2 #2) | Not done |
+| After Owner kill M3 re-Send no duplicate | Stronger stage (design 23 M3) | Not done (milestone) |
+| Half-write / mid-rollover interrupt | Index compensate + MarkOrphan; no false success (design 12) | Not done (needs inject) |
+| Broker-meta vs ledger-meta facet faults | Semantics per 27 / 12 | Not done (needs inject) |
+| Warm Standby promote under traffic | Probe OK → promote; old owner stops write | Not done |
+| Unload / Drain then client recovers | Admin drain then smoke Pass (`C-UL`) | Pass |
 
-### Short smoke after node kill
+### 3.2 Short smoke after node recycle
 
-| What | Status |
-|---|---|
-| Delete broker-0 / broker-1 then short drain | Pass |
-| Recycle Proxy then short drain | Pass |
-| Kill 1 / 2 bookies then smoke | Pass |
-| Restart Oxia then short drain | Pass |
-| Half-write crash / mid-roll interrupt | Not done (needs inject) |
+| What | Do / expect | Status |
+|---|---|---|
+| Delete broker-0 then smoke | Ready then short Exclusive drain | Pass |
+| Delete broker-1 then smoke | Same | Pass |
+| Recycle Proxy then smoke | Proxy Ready then drain | Pass |
+| Delete one Bookie then smoke | Ready then short traffic | Pass |
+| Delete two Bookies then write smoke | Ready then produce smoke | Pass |
+| Restart Oxia then smoke | Ready then drain | Pass |
 
 ---
 
 ## 4. Ops tests
 
-| What | Status |
-|---|---|
-| Broker scale-out with background write | Pass |
-| Bookie scale-out; new ledger on new disk | Unstable |
-| Post-scale produce+consume check | Pass |
-| Post-scale API smoke | Unstable |
-| Recycle Proxy / restart Meta | Pass |
+| What | Do / expect | Status |
+|---|---|---|
+| Broker scale-out under write | Continuous write; post-scale multi-topic OK | Pass |
+| Bookie scale-out; new ledger on new disk | New ledgers appear on new bookie | Unstable |
+| Post-scale R/W smoke | Short produce + Exclusive drain | Pass |
+| Post-scale API smoke | Exclusive / Shared / Nack at least | Unstable |
+| Recycle Proxy / Meta | Via fault short checks | Pass |
+| Broker scale-in / Drain→Unload | Scale-in smoke Pass (`O-SI`) | Pass |
+| Rolling restart all Brokers | Delete each pod; smoke between (`O-ROLL`) | Pass |
 
 ---
 
-## 5. Full gate
+## 5. Full gate (four classes once)
 
-| What | Status |
-|---|---|
-| API → stress → fault → ops in one shot | Unstable |
+| What | Expect | Status |
+|---|---|---|
+| API → Stress → Fault → Ops in order | Hard Pass; “pass with gaps” does not count | Unstable |
 
-Blockers are mostly **timing** (smoke too soon after fault; bookie not in writable pool yet), not “API untested”.
+Main flake sources: smoke immediately after fault; Bookie scale-out before new node enters writable pool.
 
 ---
 
-## Not done yet (follow-on; do not redden sections above)
+## Deferred (inject / milestone)
 
-Auth failure; send without producer; send-error path; shared individual ack / forbid cumulative; latest/earliest start; stronger three-consumer shared and same-key key-shared asserts; incompatible mode; hotter shared+nack; lookup stampede; non-owner kill contrast; ownership-change cursor; dual-meta facets; rolling broker restart; dynamic add consumers under load.
+| Item | Depends on |
+|---|---|
+| Half-write / Index CAS interrupt (`C-Combo` / `C-Roll`) | Controlled injector (design 12) |
+| Unwritable false-success guard | Bookie / quorum inject |
+| Meta facet faults | Dual-meta / facet inject (design 27) |
+| M3 cross-Owner exactly-once | Milestone + durable idem window |
+| Warm Standby promote | Standby topology ready |
+| DLQ sketch | After design 18 M2 productization |
 
 ---
 
 ## How to run
 
+One-shot (recommended):
+
 ```bash
 OM_SKIP_BUILD=1 DRILL_DURATION=4m OM_MSG_COUNT=4000 ./scripts/k8s-client-api-gate.sh
 ```
 
-Or split: modes matrix / stress with consume / fault drill / fault smoke section / broker & bookie scale scripts. Reports under `tmp/ops-records/`.
+Split:
+
+```bash
+OM_MATRIX_SECTION=modes ./scripts/k8s-scenario-matrix.sh
+OM_STRESS_MODE=incluster OM_CONSUME=1 ./scripts/k8s-stress.sh
+OM_SKIP_BUILD=1 ./scripts/k8s-fault-drill.sh
+OM_MATRIX_SECTION=fault ./scripts/k8s-scenario-matrix.sh
+./scripts/k8s-broker-scale-lb.sh
+./scripts/k8s-bookie-scale-out.sh
+```
+
+Reports under `tmp/ops-records/`.
 
 ---
 
 ## Maintenance
 
-Write new cases in plain language first; move “Not done” into the four sections when automated and evidenced. Sync [31 §6A](./31-test-strategy.md) when gate rules change.
+1. New capability: human-readable row first, then automation.  
+2. Green run → set Pass + report date.  
+3. Move Deferred rows into the four sections when automated.  
+4. Keep [31-test-strategy.md](./31-test-strategy.md) §6A aligned.

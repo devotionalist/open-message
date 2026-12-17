@@ -42,6 +42,9 @@ spec:
               value: "info"
             - name: AUTH_TOKEN
               value: "dev-token"
+            # Shared/Key_Shared unacked redelivery (design 18); 3s for local under-traffic gates.
+            - name: OM_ACK_TIMEOUT_MS
+              value: "3000"
             # Match open-ledger primary test quorum on 8 bookies (design: E>=Qw>=Qa).
             - name: OL_E
               value: "3"

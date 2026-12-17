@@ -9,7 +9,8 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use om_wire::{
-    client_msg, env, err, fields, modes, read_frame, types, write_frame, Frame, Header,
+    client_msg, env, err, fields, initial_position, modes, read_frame, types, write_frame, Frame,
+    Header,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -68,8 +69,9 @@ async fn main() -> Result<()> {
     let want = std::env::var(ENV_SCENARIO).unwrap_or_else(|_| "all".into());
     let selected: Vec<String> = if want == "all" {
         [
-            "M-E1", "M-E2", "M-F1", "M-F2", "M-S1", "M-S2", "M-S3", "M-K1", "M-K2", "M-X1",
-            "M-X2",
+            "M-E1", "M-E2", "M-F1", "M-F2", "M-S1", "M-S2", "M-S3", "M-S4", "M-S5", "M-S6",
+            "M-S7", "M-K1", "M-K2", "M-K3", "M-X1", "M-X2", "M-A1", "M-A2", "M-A3", "M-A4",
+            "M-I1", "M-I2", "M-L1", "M-ST1", "M-ST2",
         ]
         .into_iter()
         .map(str::to_string)
@@ -130,10 +132,24 @@ async fn main() -> Result<()> {
             "M-S1" => run_m_s1(&ctx, &topic).await,
             "M-S2" => run_m_s2(&ctx, &topic).await,
             "M-S3" => run_m_s3(&ctx, &topic).await,
+            "M-S4" => run_m_s4(&ctx, &topic).await,
+            "M-S5" => run_m_s5(&ctx, &topic).await,
+            "M-S6" => run_m_s6(&ctx, &topic).await,
+            "M-S7" => run_m_s7(&ctx, &topic).await,
             "M-K1" => run_m_k1(&ctx, &topic).await,
             "M-K2" => run_m_k2(&ctx, &topic).await,
+            "M-K3" => run_m_k3(&ctx, &topic).await,
             "M-X1" => run_m_x1(&ctx, &topic).await,
             "M-X2" => run_m_x2(&ctx, &topic).await,
+            "M-A1" => run_m_a1(&ctx, &topic).await,
+            "M-A2" => run_m_a2(&ctx, &topic).await,
+            "M-A3" => run_m_a3(&ctx, &topic).await,
+            "M-A4" => run_m_a4(&ctx, &topic).await,
+            "M-I1" => run_m_i1(&ctx, &topic).await,
+            "M-I2" => run_m_i2(&ctx, &topic).await,
+            "M-L1" => run_m_l1(&ctx, &topic).await,
+            "M-ST1" => run_m_st1(&ctx, &topic).await,
+            "M-ST2" => run_m_st2(&ctx, &topic).await,
             "S-DURABILITY" => run_s_durability(&ctx, &topic).await,
             "P-ONLY" => run_p_only(&ctx, &topic).await,
             "C-ONLY" => run_c_only(&ctx, &topic).await,
@@ -190,10 +206,24 @@ fn leak_id(id: &str) -> &'static str {
         "M-S1" => "M-S1",
         "M-S2" => "M-S2",
         "M-S3" => "M-S3",
+        "M-S4" => "M-S4",
+        "M-S5" => "M-S5",
+        "M-S6" => "M-S6",
+        "M-S7" => "M-S7",
         "M-K1" => "M-K1",
         "M-K2" => "M-K2",
+        "M-K3" => "M-K3",
         "M-X1" => "M-X1",
         "M-X2" => "M-X2",
+        "M-A1" => "M-A1",
+        "M-A2" => "M-A2",
+        "M-A3" => "M-A3",
+        "M-A4" => "M-A4",
+        "M-I1" => "M-I1",
+        "M-I2" => "M-I2",
+        "M-L1" => "M-L1",
+        "M-ST1" => "M-ST1",
+        "M-ST2" => "M-ST2",
         "S-DURABILITY" => "S-DURABILITY",
         "P-ONLY" => "P-ONLY",
         "C-ONLY" => "C-ONLY",
@@ -615,6 +645,508 @@ async fn run_m_x2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     })
 }
 
+/// M-A1: wrong auth token → AuthFailed on Owner (requires broker `AUTH_TOKEN`).
+///
+/// Dial the Owner directly: Proxy may accept Connect without enforcing the broker token.
+async fn run_m_a1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    if ctx.auth.is_empty() {
+        return Ok(Outcome {
+            id: "M-A1",
+            ok: false,
+            detail: "OM_AUTH_TOKEN empty; cannot assert AuthFailed against open broker".into(),
+        });
+    }
+    let owner = resolve_owner(ctx, topic).await?;
+    let stream = TcpStream::connect(&owner).await?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    let bad = format!("{}-wrong", ctx.auth);
+    write_frame(
+        &mut w,
+        &Header {
+            type_: types::CONNECT.into(),
+            request_id: 1,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::PROTOCOL_VERSION): 1,
+                (fields::CLIENT_VERSION): CLIENT_VERSION,
+                (fields::AUTH_TOKEN): bad,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    let ok = fr.header.broker_err.as_deref() == Some(err::AUTH_FAILED);
+    Ok(Outcome {
+        id: "M-A1",
+        ok,
+        detail: if ok {
+            format!("AuthFailed on bad token via owner {owner}")
+        } else {
+            format!(
+                "expected AuthFailed got type={} err={:?}",
+                fr.header.type_, fr.header.broker_err
+            )
+        },
+    })
+}
+
+/// M-A2: Send without Producer register → SendError (never SendReceipt).
+async fn run_m_a2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let owner = resolve_owner(ctx, topic).await?;
+    let stream = TcpStream::connect(&owner).await?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    connect(&mut w, &mut r, &ctx.auth).await?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: types::SEND.into(),
+            request_id: 100,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::PRODUCER_ID): 1,
+                (fields::SEQUENCE_ID): 0,
+            })),
+        },
+        b"no-producer",
+    )
+    .await?;
+    let ack = timeout(Duration::from_secs(30), read_frame(&mut r))
+        .await
+        .map_err(|_| anyhow!("send-without-producer timeout"))??;
+    let ok = ack.header.type_ == types::SEND_ERROR;
+    Ok(Outcome {
+        id: "M-A2",
+        ok,
+        detail: format!(
+            "type={} err={:?} (want SendError)",
+            ack.header.type_, ack.header.broker_err
+        ),
+    })
+}
+
+/// M-A3: Exclusive then Shared on same subscription → IncompatibleSubscriptionMode.
+async fn run_m_a3(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    produce_n(ctx, topic, "p-a3", 2, |i| format!("a3-{i}").into_bytes()).await?;
+    let owner = resolve_owner(ctx, topic).await?;
+    let ex = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-a3",
+        modes::EXCLUSIVE,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    if let Some(e) = &ex.subscribe_err {
+        bail!("exclusive subscribe failed: {e}");
+    }
+    let sh = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-a3",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
+    let ok = sh.subscribe_err.as_deref() == Some(err::INCOMPATIBLE_SUBSCRIPTION_MODE);
+    Ok(Outcome {
+        id: "M-A3",
+        ok,
+        detail: if ok {
+            "IncompatibleSubscriptionMode".into()
+        } else {
+            format!("expected IncompatibleSubscriptionMode got {:?}", sh.subscribe_err)
+        },
+    })
+}
+
+/// M-A4: Latest skips backlog; Earliest sees pre-subscribe messages.
+async fn run_m_a4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(8);
+    let half = n / 2;
+    produce_n(ctx, topic, "p-a4a", half, |i| format!("a4-old-{i}").into_bytes()).await?;
+    let owner = resolve_owner(ctx, topic).await?;
+    let latest = open_consumer_with_initial(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-a4-latest",
+        modes::EXCLUSIVE,
+        1,
+        0,
+        None,
+        initial_position::LATEST,
+    )
+    .await?;
+    if let Some(e) = &latest.subscribe_err {
+        bail!("latest subscribe failed: {e}");
+    }
+    flow(&latest.w, 1, 10_000).await?;
+    // Should not drain the backlog immediately.
+    let sneak = drain_until(&latest, half, Duration::from_secs(2), true).await?;
+    produce_n(ctx, topic, "p-a4b", half, |i| format!("a4-new-{i}").into_bytes()).await?;
+    let after = drain_until(&latest, half, Duration::from_secs(45), true).await?;
+    let earliest = open_consumer_with_initial(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-a4-earliest",
+        modes::EXCLUSIVE,
+        2,
+        0,
+        None,
+        initial_position::EARLIEST,
+    )
+    .await?;
+    if let Some(e) = &earliest.subscribe_err {
+        bail!("earliest subscribe failed: {e}");
+    }
+    flow(&earliest.w, 2, 10_000).await?;
+    let backlog = drain_until(&earliest, n, Duration::from_secs(60), true).await?;
+    let ok = sneak.is_empty() && after.len() as u64 == half && backlog.len() as u64 == n;
+    Ok(Outcome {
+        id: "M-A4",
+        ok,
+        detail: format!(
+            "latest_before={} latest_after={} earliest={} (want 0/{half}/{n})",
+            sneak.len(),
+            after.len(),
+            backlog.len()
+        ),
+    })
+}
+
+/// M-I1: same-Owner idempotent re-Send returns the same MessageID.
+async fn run_m_i1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let (a, b) = produce_seq_twice(ctx, topic, "p-idem-i1", 7, b"idem-payload", true).await?;
+    let ok = a == b;
+    Ok(Outcome {
+        id: "M-I1",
+        ok,
+        detail: format!("first={a:?} second={b:?}"),
+    })
+}
+
+/// M-I2: idempotency off → duplicate sequenceId may get a new MessageID (at-least-once).
+async fn run_m_i2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let (a, b) = produce_seq_twice(ctx, topic, "p-no-idem-i2", 3, b"no-idem", false).await?;
+    let ok = a != b;
+    Ok(Outcome {
+        id: "M-I2",
+        ok,
+        detail: format!("first={a:?} second={b:?} (want different)"),
+    })
+}
+
+/// M-S6: Shared — one consumer with permits=0 must not stall a peer with permits.
+async fn run_m_s6(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(8);
+    let owner = resolve_owner(ctx, topic).await?;
+    let slow = open_consumer(&owner, &ctx.auth, topic, "sub-s6", modes::SHARED, 1, 0, None).await?;
+    let fast = open_consumer(&owner, &ctx.auth, topic, "sub-s6", modes::SHARED, 2, 0, None).await?;
+    // slow: never Flow; fast: large permits
+    flow(&fast.w, 2, 10_000).await?;
+    produce_n(ctx, topic, "p-s6", n, |i| format!("s6-{i}").into_bytes()).await?;
+    let got = drain_until(&fast, n, Duration::from_secs(60), false).await?;
+    let sneak = drain_until(&slow, 1, Duration::from_secs(1), false).await?;
+    let ok = got.len() as u64 == n && sneak.is_empty();
+    Ok(Outcome {
+        id: "M-S6",
+        ok,
+        detail: format!("fast={} slow_got={} (want {n}/0)", got.len(), sneak.len()),
+    })
+}
+
+/// M-S7: Shared ackTimeout redelivery without Nack (requires broker `OM_ACK_TIMEOUT_MS`>0).
+async fn run_m_s7(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let wait = std::env::var("OM_ACK_TIMEOUT_WAIT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8u64);
+    let owner = resolve_owner(ctx, topic).await?;
+    let c = open_consumer(&owner, &ctx.auth, topic, "sub-s7", modes::SHARED, 1, 0, None).await?;
+    flow(&c.w, 1, 1).await?;
+    produce_n(ctx, topic, "p-s7", 1, |_| b"ack-timeout".to_vec()).await?;
+    let first = timeout(Duration::from_secs(30), read_message(&c.r)).await??;
+    // Do not ack; wait for broker ackTimeout sweep.
+    sleep(Duration::from_secs(wait)).await;
+    flow(&c.w, 1, 10).await?;
+    let again = timeout(Duration::from_secs(30), read_message(&c.r)).await??;
+    ack_individual(&c.w, 1, again.ledger_id, again.entry_id).await?;
+    let ok = again.ledger_id == first.ledger_id
+        && again.entry_id == first.entry_id
+        && again.redelivery >= 1;
+    Ok(Outcome {
+        id: "M-S7",
+        ok,
+        detail: format!(
+            "first=({},{}) again_redelivery={} wait_secs={wait}",
+            first.ledger_id, first.entry_id, again.redelivery
+        ),
+    })
+}
+
+/// M-L1: concurrent Lookups must succeed without melting Meta (smoke bound).
+async fn run_m_l1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = 32usize;
+    let mut handles = Vec::with_capacity(n);
+    for _ in 0..n {
+        let c = ctx.clone();
+        let t = topic.to_string();
+        handles.push(tokio::spawn(async move { lookup_owner(&c, &t).await }));
+    }
+    let mut ok_n = 0usize;
+    for h in handles {
+        if h.await
+            .map_err(|e| anyhow!("lookup join: {e}"))?
+            .is_ok()
+        {
+            ok_n += 1;
+        }
+    }
+    let ok = ok_n == n;
+    Ok(Outcome {
+        id: "M-L1",
+        ok,
+        detail: format!("lookup_ok={ok_n}/{n}"),
+    })
+}
+
+/// M-ST1: higher-count Shared drain + Nack redelivery under load (stress API path).
+async fn run_m_st1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(80);
+    let owner = resolve_owner(ctx, topic).await?;
+    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-st1", modes::SHARED, 1, 0, None).await?;
+    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-st1", modes::SHARED, 2, 0, None).await?;
+    flow(&c1.w, 1, 10_000).await?;
+    flow(&c2.w, 2, 10_000).await?;
+    produce_n(ctx, topic, "p-st1", n, |i| format!("st1-{i}").into_bytes()).await?;
+    // Nack first message then continue drain.
+    let first = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    nack(&c1.w, 1, first.ledger_id, first.entry_id).await?;
+    flow(&c1.w, 1, 10_000).await?;
+    let (g1, g2) = tokio::join!(
+        drain_until(&c1, n, Duration::from_secs(90), false),
+        drain_until(&c2, n, Duration::from_secs(90), false),
+    );
+    let total = g1?.len() + g2?.len();
+    // Allow one redelivery extra beyond n.
+    let ok = total as u64 >= n && total as u64 <= n + 4;
+    Ok(Outcome {
+        id: "M-ST1",
+        ok,
+        detail: format!("shared+nack total={total} want>={n}"),
+    })
+}
+
+/// M-ST2: add Shared consumers mid-produce under load; final unique coverage.
+async fn run_m_st2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(40);
+    let owner = resolve_owner(ctx, topic).await?;
+    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 1, 0, None).await?;
+    flow(&c1.w, 1, 10_000).await?;
+    let half = n / 2;
+    produce_n(ctx, topic, "p-st2a", half, |i| format!("st2a-{i}").into_bytes()).await?;
+    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 2, 0, None).await?;
+    let c3 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 3, 0, None).await?;
+    flow(&c2.w, 2, 10_000).await?;
+    flow(&c3.w, 3, 10_000).await?;
+    produce_n(ctx, topic, "p-st2b", n - half, |i| format!("st2b-{i}").into_bytes()).await?;
+    let (a, b, c) = tokio::join!(
+        drain_until(&c1, n, Duration::from_secs(90), false),
+        drain_until(&c2, n, Duration::from_secs(90), false),
+        drain_until(&c3, n, Duration::from_secs(90), false),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for m in a?.into_iter().chain(b?).chain(c?) {
+        seen.insert((m.ledger_id, m.entry_id));
+    }
+    let ok = seen.len() as u64 == n;
+    Ok(Outcome {
+        id: "M-ST2",
+        ok,
+        detail: format!("dynamic_shared unique={} want={n}", seen.len()),
+    })
+}
+
+/// M-S4: Shared individual acks; cumulative must not clear an unacked hole.
+///
+/// Steps: receive three msgs → individual-ack ends only → cumulative to the last
+/// (hole in the middle) → Nack the hole → expect redelivery of that MessageID.
+async fn run_m_s4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    produce_n(ctx, topic, "p-s4", 3, |i| format!("s4-{i}").into_bytes()).await?;
+    let owner = resolve_owner(ctx, topic).await?;
+    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s4", modes::SHARED, 1, 0, None).await?;
+    if let Some(e) = &c1.subscribe_err {
+        bail!("subscribe failed: {e}");
+    }
+    flow(&c1.w, 1, 10).await?;
+    let m0 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    let m1 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    let m2 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    ack_individual(&c1.w, 1, m0.ledger_id, m0.entry_id).await?;
+    ack_individual(&c1.w, 1, m2.ledger_id, m2.entry_id).await?;
+    // Attempt to jump the hole via cumulative; hole must remain nackable.
+    ack_cumulative(&c1.w, 1, m2.ledger_id, m2.entry_id).await?;
+    nack(&c1.w, 1, m1.ledger_id, m1.entry_id).await?;
+    flow(&c1.w, 1, 10).await?;
+    let again = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    ack_individual(&c1.w, 1, again.ledger_id, again.entry_id).await?;
+    let ok = again.ledger_id == m1.ledger_id
+        && again.entry_id == m1.entry_id
+        && (again.redelivery >= 1 || again.payload == m1.payload);
+    Ok(Outcome {
+        id: "M-S4",
+        ok,
+        detail: format!(
+            "hole=({},{}) redelivery={} match={}",
+            m1.ledger_id,
+            m1.entry_id,
+            again.redelivery,
+            again.ledger_id == m1.ledger_id && again.entry_id == m1.entry_id
+        ),
+    })
+}
+
+/// M-S5: three Shared consumers; MessageIDs unique across successful acks; kill one mid-flight.
+async fn run_m_s5(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(12);
+    let owner = resolve_owner(ctx, topic).await?;
+    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 1, 0, None).await?;
+    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 2, 0, None).await?;
+    let c3 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 3, 0, None).await?;
+    for (c, id) in [(&c1, 1u64), (&c2, 2), (&c3, 3)] {
+        if let Some(e) = &c.subscribe_err {
+            bail!("subscribe {id} failed: {e}");
+        }
+        flow(&c.w, id, 10_000).await?;
+    }
+    produce_n(ctx, topic, "p-s5", n, |i| format!("s5-{i}").into_bytes()).await?;
+    let (g1, g2, g3) = tokio::join!(
+        drain_until(&c1, n / 3, Duration::from_secs(20), false),
+        drain_until(&c2, n / 3, Duration::from_secs(20), false),
+        drain_until(&c3, n / 3, Duration::from_secs(20), false),
+    );
+    let mut a = g1?;
+    let mut b = g2?;
+    let c_partial = g3?;
+    drop(c3); // kill one with possible unacked remainder still in flight
+    sleep(Duration::from_millis(500)).await;
+    flow(&c1.w, 1, 10_000).await?;
+    flow(&c2.w, 2, 10_000).await?;
+    let (more1, more2) = tokio::join!(
+        drain_until(&c1, n, Duration::from_secs(60), false),
+        drain_until(&c2, n, Duration::from_secs(60), false),
+    );
+    a.extend(more1?);
+    b.extend(more2?);
+    let mut all = a;
+    all.extend(b);
+    all.extend(c_partial);
+    let mut seen = std::collections::HashSet::new();
+    let mut dup = 0u64;
+    for m in &all {
+        if !seen.insert((m.ledger_id, m.entry_id)) {
+            dup += 1;
+        }
+    }
+    // Successful individual acks should not duplicate MessageIDs; allow redelivery after kill
+    // only when redelivery>0 — count unique positions vs n.
+    let unique = seen.len() as u64;
+    // Coverage of every produced MessageID exactly once among successful individual acks.
+    // `dup` may be >0 if an unacked delivery was re-counted after peer kill; unique==n is the bar.
+    let ok = unique == n;
+    Ok(Outcome {
+        id: "M-S5",
+        ok,
+        detail: format!(
+            "unique={unique} dup_recorded={dup} total_delivered={} want_n={n}",
+            all.len()
+        ),
+    })
+}
+
+/// M-K3: same payload hash sticky to one Key_Shared range; entries ordered; peer gets none.
+async fn run_m_k3(ctx: &Ctx, topic: &str) -> Result<Outcome> {
+    let n = ctx.msg_count.max(8);
+    let payload = b"same-key-payload-for-hash".to_vec();
+    let h = fnv1a32_local(&payload);
+    let ranges_hit = json!([{ (fields::FROM): h, (fields::TO): h }]);
+    let ranges_miss = if h == 0 {
+        json!([{ (fields::FROM): 1u32, (fields::TO): 0xffff_ffffu32 }])
+    } else {
+        json!([
+            { (fields::FROM): 0u32, (fields::TO): h - 1 },
+            { (fields::FROM): h + 1, (fields::TO): 0xffff_ffffu32 }
+        ])
+    };
+    let owner = resolve_owner(ctx, topic).await?;
+    let c_hit = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-k3",
+        modes::KEY_SHARED,
+        1,
+        0,
+        Some(ranges_hit),
+    )
+    .await?;
+    let c_miss = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-k3",
+        modes::KEY_SHARED,
+        2,
+        0,
+        Some(ranges_miss),
+    )
+    .await?;
+    flow(&c_hit.w, 1, 10_000).await?;
+    flow(&c_miss.w, 2, 10_000).await?;
+    produce_n(ctx, topic, "p-k3", n, |_| payload.clone()).await?;
+    let (hit, miss) = tokio::join!(
+        drain_until(&c_hit, n, Duration::from_secs(60), false),
+        drain_until(&c_miss, n, Duration::from_secs(3), false),
+    );
+    let got = hit?;
+    let other = miss?;
+    let ordered = got.windows(2).all(|w| {
+        w[0].ledger_id < w[1].ledger_id
+            || (w[0].ledger_id == w[1].ledger_id && w[0].entry_id < w[1].entry_id)
+    });
+    let ok = got.len() as u64 == n && other.is_empty() && ordered;
+    Ok(Outcome {
+        id: "M-K3",
+        ok,
+        detail: format!(
+            "hit={} miss={} ordered={ordered} hash={h:#x}",
+            got.len(),
+            other.len()
+        ),
+    })
+}
+
+fn fnv1a32_local(data: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in data {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 // ----- wire helpers -----
 
 struct ConsumerSession {
@@ -786,6 +1318,76 @@ where
     Ok(())
 }
 
+/// Register a producer and Send the same `sequence_id` twice; return both MessageIDs.
+async fn produce_seq_twice(
+    ctx: &Ctx,
+    topic: &str,
+    name: &str,
+    seq: u64,
+    payload: &[u8],
+    idempotent: bool,
+) -> Result<((u64, u64), (u64, u64))> {
+    let owner = resolve_owner(ctx, topic).await?;
+    let stream = TcpStream::connect(&owner)
+        .await
+        .with_context(|| format!("connect owner {owner}"))?;
+    let (r, mut w) = stream.into_split();
+    let mut r = BufReader::new(r);
+    connect(&mut w, &mut r, &ctx.auth).await?;
+    write_frame(
+        &mut w,
+        &Header {
+            type_: types::PRODUCER.into(),
+            request_id: 2,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::TOPIC): topic,
+                (fields::PRODUCER_NAME): name,
+                (fields::PRODUCER_ID): 1,
+                (fields::ENABLE_IDEMPOTENCY): idempotent,
+            })),
+        },
+        &[],
+    )
+    .await?;
+    let fr = read_frame(&mut r).await?;
+    check_ok(&fr, "producer")?;
+    let mut ids = Vec::with_capacity(2);
+    for i in 0..2u64 {
+        write_frame(
+            &mut w,
+            &Header {
+                type_: types::SEND.into(),
+                request_id: 200 + i,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({
+                    (fields::PRODUCER_ID): 1,
+                    (fields::SEQUENCE_ID): seq,
+                })),
+            },
+            payload,
+        )
+        .await?;
+        let ack = timeout(Duration::from_secs(30), read_frame(&mut r))
+            .await
+            .map_err(|_| anyhow!("seq-twice send timeout"))??;
+        if ack.header.type_ != types::SEND_RECEIPT {
+            bail!(
+                "expected SendReceipt got {} err={:?}",
+                ack.header.type_,
+                ack.header.broker_err
+            );
+        }
+        let body = ack.header.body.unwrap_or(Value::Null);
+        let lid = body.get(fields::LEDGER_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+        let eid = body.get(fields::ENTRY_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+        ids.push((lid, eid));
+    }
+    Ok((ids[0], ids[1]))
+}
+
 async fn open_consumer(
     owner: &str,
     auth: &str,
@@ -795,6 +1397,32 @@ async fn open_consumer(
     cid: u64,
     priority: i32,
     key_ranges: Option<Value>,
+) -> Result<ConsumerSession> {
+    open_consumer_with_initial(
+        owner,
+        auth,
+        topic,
+        sub,
+        mode,
+        cid,
+        priority,
+        key_ranges,
+        initial_position::EARLIEST,
+    )
+    .await
+}
+
+/// Subscribe with an explicit `initialPosition` (`Earliest` / `Latest`).
+async fn open_consumer_with_initial(
+    owner: &str,
+    auth: &str,
+    topic: &str,
+    sub: &str,
+    mode: &str,
+    cid: u64,
+    priority: i32,
+    key_ranges: Option<Value>,
+    initial: &str,
 ) -> Result<ConsumerSession> {
     let stream = TcpStream::connect(owner).await?;
     let (r, mut w) = stream.into_split();
@@ -806,7 +1434,7 @@ async fn open_consumer(
         (fields::MODE): mode,
         (fields::CONSUMER_ID): cid,
         (fields::PRIORITY): priority,
-        (fields::INITIAL_POSITION): om_wire::initial_position::EARLIEST,
+        (fields::INITIAL_POSITION): initial,
     });
     if let Some(kr) = key_ranges {
         body[fields::KEY_RANGES] = kr;

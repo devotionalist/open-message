@@ -2181,6 +2181,11 @@ impl Broker {
             payload: payload.clone(),
             redelivery: prev,
         };
+        // Drop from pending so ackTimeout cannot double-queue the same entry.
+        sr.disp.ack_individual_pending(om_metadata::Position {
+            ledger_id: lid,
+            entry_id: eid as i64,
+        });
         if let Err(dead) = sr
             .disp
             .nack_redeliver(d, crate::dispatcher::DEFAULT_MAX_REDELIVERIES)
