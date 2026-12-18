@@ -84,11 +84,14 @@ spec:
             initialDelaySeconds: 2
             periodSeconds: 5
 ---
+# Headless only — Broker OM wire is internal (Proxy / in-cluster). Do not expose :6650 externally.
 apiVersion: v1
 kind: Service
 metadata:
   name: broker
   namespace: open-message
+  annotations:
+    open-message.io/data-plane: internal-only
 spec:
   clusterIP: None
   selector:

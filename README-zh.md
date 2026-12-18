@@ -24,7 +24,7 @@
 | 消息体 | [open-ledger](https://github.com/devotionalist/open-ledger) Bookie（Journal + ledger） |
 | 业务元数据 | Oxia `/om/`（Ownership · LedgerIndex · Cursor · 策略） |
 | LedgerMeta / AR | open-ledger Metadata `/open-ledger/`（与 OM 前缀隔离） |
-| 生产入口 | Proxy（`om://host:port`）；Broker 对应用透明 |
+| 用户入口 | **必须经 Proxy**（`om://host:port`）；**禁止**应用直连 Broker 数据面 |
 
 默认 **at-least-once**；跨切主精确一次见 [23](./docs/zh/develop/design/23-producer-idempotency.md)。**不加未压测的 QPS 口号**。
 
@@ -57,7 +57,7 @@
 | **Console** | 扩副本 | 更新 `OM_CONSOLE_BROKER_ADMIN` 后滚动 |
 
 - 客户端对 `NotOwner` / `Timeout` / 断连：**Lookup → 换后端 → 有限退避重试**（Go / Rust SDK）
-- 统一入口连 Proxy；Broker 地址对应用透明
+- **必须**经 Proxy 统一入口；**禁止**应用直连 Broker 数据面
 - 手册：[扩容](./docs/zh/usage/ops/runbooks/scale-out.md) · [缩容](./docs/zh/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/zh/usage/ops/runbooks/broker-drain-unload.md)
 
 ### 3. 数据一致性
@@ -180,7 +180,7 @@ cargo test
 | Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) |
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
-`ServiceURL`：生产用 Proxy 绝对地址，如 `om://proxy.example:6650`（拨号剥 scheme → TCP `proxy.example:6650`）。  
+`ServiceURL`：**必须**是 Proxy 绝对地址，如 `om://proxy.example:6650`（拨号剥 scheme → TCP `proxy.example:6650`）；禁止指向 Broker。  
 一键验收：`./scripts/sdk-accept-all.sh`（[docs/zh/usage/user/sdk-go.md](./docs/zh/usage/user/sdk-go.md)）。
 
 ---

@@ -29,14 +29,14 @@ Quota exhausted (`QuotaExceeded`): backoff then retry or slow down; see [errors-
 
 ## 3.1 Client batching (BatchSend)
 
-You may coalesce multiple messages into one **BatchSend** frame; the Broker packs N messages into **one** ledger entry (one Append).
+SDKs coalesce into **BatchSend** by default; the Broker packs N messages into **one** ledger entry (one Append). Opt out with `DisableBatching` / `disable_batching`.
 
 | Item | Convention |
 |---|---|
 | Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError` (design 21) |
 | MessageID | `(ledgerId, entryId, batchIndex)` |
 | Backpressure | A batch uses **1** pending / pipeline slot |
-| SDK default | `linger` + max messages/bytes; or explicit batching |
+| SDK default | **BatchSend on by default** (linger ≈10ms, max ≈32); set `DisableBatching` / `disable_batching` for single `Send` |
 | Failure | Retry the whole batch (no durable prefix) |
 
 Stress: `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` (`omstress`).
@@ -62,6 +62,12 @@ Idempotency off = at-least-once semantics; resend may duplicate.
 - Within a partition: same Producer’s send order holds on the success path.  
 - Multi-partition: parallel by routing key/partition policy; **no global order across partitions**.  
 - Need ordered parallel by business key: use Key_Shared on the consume side ([consume](./consume.md)).
+
+### 5.1 Partitioned topics (SDK)
+
+Every logical topic has **≥1 physical partition** (default `…-partition-0`). Ops scales with `PUT .../topics/{logical}/partitions?n=N` (increase only).
+
+Apps **must** connect to Proxy and use the **logical name**; `CreateProducer` / `Send` / `SendWithKey` are enough. Partition routing and post-scale fan-out are handled by Proxy — **no Producer recreate**. **Do not** point `ServiceURL` at a Broker.
 
 ## 6. With Proxy / failover
 

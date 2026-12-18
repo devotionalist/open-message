@@ -6,3 +6,4 @@ resources:
   - broker.yaml
   - proxy.yaml
   - console.yaml
+  - networkpolicy.yaml

@@ -33,7 +33,7 @@ And satisfy:
 
 - **Every capability already decided in `docs/zh/develop/design/*` must land**; there is no “designed but not doing / optional cut.”  
 - Only **milestone phasing** is allowed (M0→M3…); “non-goals” may not cut chapter scope.  
-- M1 may debug Brokers with direct connect, but **Proxy, four subscription modes, AutoRecovery, Warm Standby, cold-tier offload** are all on the delivery list and will be implemented on plan.  
+- **User data plane must go through Proxy** (no direct Broker); **four subscription modes, AutoRecovery, Warm Standby, cold-tier offload** are all on the delivery list and will be implemented on plan.  
 - Architecture constraints (still binding—not “don’t build features”): single partition single writer; message bodies do not land on Broker disk; primary write is not object store.
 
 One line: **capabilities in design scope all get built; phasing is order, not scope reduction.**
@@ -555,7 +555,7 @@ flowchart TB
 
 Outside product boundary / later chapters: Functions, IO, SQL, cross-topic transactions, Geo.  
 The following are **phased delivery (not cut items)**: LoadManager **semi-auto (M2 exit)** / auto split (M3), open-ledger AutoRecovery integration acceptance, Tiered offload, dual-Meta reconcile ([design/27](./design/27-dual-meta-ops.md)).  
-**Proxy: production default entry, mandatory; M1 may direct-connect for debug, M2 lands the process** ([14-proxy.md](./design/14-proxy.md)).
+**Proxy: sole user entry, mandatory; includes partition routing** ([14-proxy.md](./design/14-proxy.md)).
 
 ---
 
@@ -777,7 +777,7 @@ partitioned: persistent://{tenant}/{namespace}/{topic}-partition-{i}
 ```
 
 - **Tenant / Namespace**: multi-tenant and policy boundary (§18).  
-- **Topic**: logical name; non-partitioned topic has one ManagedLedger.  
+- **Topic**: logical name; physical MLs are `{topic}-partition-{i}` (default N=1).  
 - **Partitioned topic**: N independent partitions, **each with its own ML / ledger chain / ownership** (same as Pulsar).
 
 ### 16.2 Bundle (scheduling unit)
@@ -999,7 +999,7 @@ Error codes at least: `NotOwner`, `Fenced`, `Timeout`, `QuotaExceeded`, `ShardMo
 | [design/11-ledger-recovery-deep.md](./design/11-ledger-recovery-deep.md) | **Deep dive** Fence quorum, Recover pseudocode, zombies/dual Recover |
 | [design/12-cross-failure-scenarios.md](./design/12-cross-failure-scenarios.md) | **Deep dive** cross-component combined faults and self-heal layers |
 | [design/13-flows-and-diagrams.md](./design/13-flows-and-diagrams.md) | **Flows and design-diagram catalog**: G0–UX + cross-doc diagram index |
-| [design/14-proxy.md](./design/14-proxy.md) | **Proxy** production default entry; forward to owner; dual mode with direct connect |
+| [design/14-proxy.md](./design/14-proxy.md) | **Proxy** sole user entry; partition routing + forward to owner |
 | [design/15-availability-failover-window.md](./design/15-availability-failover-window.md) | **Availability** ownership-switch window; graceful restart vs crash; retry/Proxy/idempotency mitigation |
 | [design/16-warm-standby.md](./design/16-warm-standby.md) | **Warm Standby** soft-state sync, Promote+Fence, short-path Recover, stages |
 | [design/17-storage-vs-bookkeeper.md](./design/17-storage-vs-bookkeeper.md) | Primary store vs BookKeeper; ledger Meta in open-ledger |

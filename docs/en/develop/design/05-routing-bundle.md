@@ -21,7 +21,7 @@ Tenant / Namespace
 ```
 
 - `hash`: stable 32-bit (e.g. murmur3); algorithm upgrades must be versioned; silent change forbidden.  
-- Non-partitioned topic: one ML.  
+- **Single model**: every logical topic has ≥1 physical partition; physical names are always `{logical}-partition-{i}` (default N=1 → only `…-partition-0`). There is **no** separate “logical name = physical ML” path.  
 - Partition-count change (M2+): only affects new produce routing; old partitions retained until consumed (forbidden to instantly drop partition data).
 
 ## 3. Lookup happy path
@@ -68,7 +68,9 @@ RTO: seconds to tens of seconds (Recover chain-tail ledger + load hot topics).
 ### 5.3 Add Partition
 
 - Raises write parallelism for one logical topic; Client routes by key.  
-- Orthogonal to adding Brokers: many partitions with coarse bundles still pile onto few Brokers → need enough bundles too.
+- Orthogonal to adding Brokers: many partitions with coarse bundles still pile onto few Brokers → need enough bundles too.  
+- **Metadata**: Admin `PUT/GET .../topics/{topic}/partitions`; Meta key `part/{tenant}/{ns}/{topic}` → `{ partitions: N }` (N≥1; missing meta treated as 1). Shrinking N is **forbidden** in v1. Bare `PUT .../topics/{topic}` ensures N=1.  
+- **User path (only)**: Client goes **only via Proxy** and uses **logical topic only**; **partition routing and Owner fan-out live in Proxy** ([14](./14-proxy.md) §3.1). After ops increases N, Proxy hot-expands upstreams — app unaware. User SDKs **must not** dial Broker.
 
 ## 6. LoadManager (decided: M2 exit criterion)
 
@@ -106,3 +108,4 @@ Policy: over quota Unload heaviest; forbid back-and-forth moves without cool-dow
 | Semi-auto Unload | **Done**: renew loop unloads one bundle when over `MAX_BUNDLES_PER_BROKER` or `local > cluster_min+1` (with cool-down) |
 | LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); **no** dedicated gRPC |
 | Console hop | Least `owned` from topology + retry on 409 `preferredBroker` |
+| Partition metadata | **Done**: Meta `part/`; `PUT/GET .../partitions`; SDK discovers N (Go/Rust) |

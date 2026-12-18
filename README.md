@@ -24,7 +24,7 @@ Please 🌟 star the project if you like it.
 | Message bodies | [open-ledger](https://github.com/devotionalist/open-ledger) Bookies (Journal + ledger) |
 | Business metadata | Oxia `/om/` (Ownership · LedgerIndex · Cursor · policies) |
 | LedgerMeta / AR | open-ledger Metadata `/open-ledger/` (isolated from the OM prefix) |
-| Produce entry point | Proxy (`om://host:port`); Brokers are transparent to applications |
+| User entry | **Must use Proxy** (`om://host:port`); apps **must not** dial Broker data plane |
 
 **At-least-once** by default; exactly-once across failover is covered in [23](./docs/en/develop/design/23-producer-idempotency.md). **No unbenchmarked QPS claims.**
 
@@ -57,7 +57,7 @@ Concurrency scales approximately linearly with resources: adding nodes raises pa
 | **Console** | Add replicas | Update `OM_CONSOLE_BROKER_ADMIN`, then roll |
 
 - Clients handle `NotOwner` / `Timeout` / disconnects with **Lookup → switch backend → bounded backoff retry** (Go / Rust SDK)
-- A single entry point via the Proxy; Broker addresses are transparent to applications
+- **Must** use Proxy as the sole entry; apps **must not** dial Broker data plane
 - Runbooks: [Scale out](./docs/en/usage/ops/runbooks/scale-out.md) · [Scale in](./docs/en/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/en/usage/ops/runbooks/broker-drain-unload.md)
 
 ### 3. Data consistency
@@ -180,7 +180,7 @@ Local K8s:
 | Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) |
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
-`ServiceURL`: in production use the absolute Proxy address, e.g. `om://proxy.example:6650` (the scheme is stripped on dial → TCP `proxy.example:6650`).  
+`ServiceURL`: **must** be the absolute Proxy address, e.g. `om://proxy.example:6650` (scheme stripped on dial → TCP `proxy.example:6650`); never point at a Broker. 
 One-shot acceptance: `./scripts/sdk-accept-all.sh` ([docs/en/usage/user/sdk-go.md](./docs/en/usage/user/sdk-go.md)).
 
 ---

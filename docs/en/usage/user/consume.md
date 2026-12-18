@@ -71,7 +71,11 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 - Consumer add/remove may rebalance key ranges; brief duplication or delay possible during rebalance.  
 - Strategy for messages without a key: see release notes (do not assume).
 
-## 7. Next steps
+## 7. Partitioned topics (SDK)
+
+Apps **must** go via Proxy: `Subscribe` the logical name; multi-partition subscribe, Flow split, and Ack routing are handled by Proxy ([14](../../develop/design/14-proxy.md)). Each partition has its own cursor; Exclusive means one active consumer **per partition**. No global order across partitions.
+
+## 8. Next steps
 
 Errors and failover → [errors-and-retries.md](./errors-and-retries.md)  
 Duplication/loss bounds → [delivery-semantics.md](./delivery-semantics.md)

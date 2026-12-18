@@ -2,9 +2,10 @@
 //!
 //! Env:
 //!   LISTEN_ADDR              client listen address (default `:6650` → `0.0.0.0:6650`)
+//!   ADVERTISE_ADDR           Lookup `brokerUrl` returned to clients (K8s: Proxy Service DNS)
 //!   DEFAULT_BROKER           comma-separated bootstrap **seed** brokers (design/14 §6.1)
 //!   OM_BROKER_REFRESH_SECS   roster period fallback (default 5; `0` disables refresh)
-//!   OXIA_ADDR / OXIA_PREFIX  OM Meta Oxia for NodeStore **watch** (optional; period-only if unset)
+//!   OXIA_ADDR / OXIA_PREFIX  OM Meta Oxia for NodeStore + `part/` **watch** (optional; period/lazy Admin if unset)
 //!   OM_ADMIN_PORT            Broker Admin port derived from OM advertise (default 8080)
 //!   AUTH_TOKEN / OM_AUTH_TOKEN  Bearer for Admin NodeStore list
 //!   RUST_LOG                 tracing filter
@@ -19,7 +20,7 @@ use std::time::Duration;
 /// Steps:
 /// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
 /// 2. Init JSON tracing from `RUST_LOG`.
-/// 3. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`).
+/// 3. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`); read optional `ADVERTISE_ADDR`.
 /// 4. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.
 /// 5. Construct [`Proxy`] with 15s shutdown grace and start accept + roster watch/refresh.
 /// 6. Await ctrl-c, then [`Proxy::stop`].
@@ -40,6 +41,7 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         listen
     };
+    let advertise_addr = std::env::var(env::ADVERTISE_ADDR).unwrap_or_default();
     let brokers = std::env::var(env::DEFAULT_BROKER)
         .unwrap_or_else(|_| "127.0.0.1:6651".into())
         .split(',')
@@ -61,6 +63,7 @@ async fn async_main() -> anyhow::Result<()> {
     let oxia_prefix = std::env::var(env::OXIA_PREFIX).unwrap_or_else(|_| "/om/".into());
     let p = Proxy::new(Config {
         listen_addr: listen,
+        advertise_addr,
         brokers,
         shutdown_grace: Duration::from_secs(15),
         broker_refresh: Duration::from_secs(refresh_secs),

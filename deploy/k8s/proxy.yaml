@@ -21,6 +21,9 @@ spec:
           env:
             - name: LISTEN_ADDR
               value: ":6650"
+            # Lookup brokerUrl for clients that re-dial after Lookup (must not be 0.0.0.0).
+            - name: ADVERTISE_ADDR
+              value: "proxy.open-message.svc.cluster.local:6650"
             # Seed only (design/14 §6.1); runtime roster = NodeStore watch + Admin list (same shape as Bookie).
             - name: DEFAULT_BROKER
               value: "broker.open-message.svc.cluster.local:6650"
@@ -38,11 +41,14 @@ spec:
             - containerPort: 6650
               name: om
 ---
+# Sole user data-plane entry (design/14). Apps dial Proxy only; Brokers stay ClusterIP/headless.
 apiVersion: v1
 kind: Service
 metadata:
   name: proxy
   namespace: open-message
+  annotations:
+    open-message.io/data-plane: user-entry
 spec:
   selector:
     app: proxy

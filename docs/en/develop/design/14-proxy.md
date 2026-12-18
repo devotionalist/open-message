@@ -8,20 +8,17 @@ Principles: [00-principles.md](./00-principles.md). Related: [05-routing-bundle.
 
 | Q | A |
 |---|---|
-| Problem | Data plane must hit Owner, but Client cannot enumerate all Brokers (cloud/K8s/public net) |
-| Choice | Proxy as unified entry + Lookup cache + frame forward; no durable messages |
-| Rejected | “stateless ⇒ no gateway needed”; Proxy assigns order / persists |
-| Cost | extra hop latency; stale cache corrected via NotOwner |
-| Acceptance | chapter 14 acceptance; Client configured with only Proxy URL can produce/consume |
+| Problem | (1) Client cannot enumerate all Brokers; (2) partition scale-out must be **user-transparent** and **ops-friendly** — a dumb byte-forwarding Proxy cannot solve (2) |
+| Choice | Proxy = **unified entry + partition routing + Owner fan-out**; no durable messages; no assign-order |
+| Rejected | “stateless ⇒ no gateway”; “dumb transparent Proxy is enough”; “keep partition routing in the SDK (recreate Producer when N grows)”; Proxy assign-order / persist |
+| Cost | extra hop; higher Proxy CPU/session state; stale cache corrected via NotOwner |
+| Acceptance | Client needs **only Proxy URL + logical topic**; after ops increases N, **no app change / Producer recreate** on the production path |
 
-Broker has no message-data state, but the **data plane must still hit the topic/bundle owner**. Therefore:
+Broker has no message-data state, but the **data plane must still hit each physical partition’s owner**.
 
-| Mode | Client behavior | Fit |
-|---|---|---|
-| **Direct Broker** | Lookup then connect owner; can reach all Broker addresses | development, flat internal network |
-| **Via Proxy** | connect only Proxy (or LB→Proxy); Proxy finds owner and forwards | **cloud / K8s / security isolation / public net** — **production default needs this** |
+**Decided (hard rule)**: applications / SDKs **must not** dial Broker data-plane ports; they **must** go through Proxy (or LB→Proxy). Broker `:6650` is for Proxy (and in-cluster internals) only — not user-facing.
 
-Conclusion: **architecturally Proxy is a first-class entry component**; not “stateless Broker means no gateway”. Statelessness solves scale-out without moving data; it does not solve “clients cannot dial every Broker” or “connection address explosion”.
+Conclusion: **Proxy is the only user entry and must be smart**. Statelessness solves scale-out without moving data; Proxy solves address explosion **and** hiding partitions from users while keeping them visible to ops.
 
 ## 2. Responsibility boundary
 
@@ -30,22 +27,26 @@ flowchart LR
   C[Client] --> LB[LoadBalancer_optional]
   LB --> P1[Proxy]
   LB --> P2[Proxy]
-  P1 -->|Lookup_Ownership| Meta[(Metadata)]
-  P1 -->|forward_binary| Own[OwnerBroker]
-  Own --> BK[(Bookies)]
+  P1 -->|part_meta_N| Meta[(Metadata)]
+  P1 -->|Lookup_per_partition| Meta
+  P1 -->|fanout| O0[Owner_p0]
+  P1 -->|fanout| O1[Owner_p1]
+  O0 --> BK[(Bookies)]
+  O1 --> BK
 ```
 
 | Proxy **does** | Proxy **does not** |
 |---|---|
 | Accept Client long connections (single service URL) | Persist messages, cursor, ownership authority |
-| Read Metadata for Lookup / cache owner | Become a second ordering writer (forbid local assign-order + persist) |
-| **Forward** Produce/Consume/Ack to current owner | Replace Bookie |
-| TLS terminate, optional auth pass-through / verify | Cross-bundle business aggregation (not first phase) |
-| On Owner change, re-resolve and switch backend connection | Permanent local session state (process may drop; Client reconnects) |
+| Read `part/` for N; key/RR pick `{topic}-partition-{i}` | Become a second ordering writer (forbid local assign-order + persist) |
+| Keep per-partition Owner upstreams; **fan-out** Produce/Consume/Ack | Replace Bookie |
+| Sense N↑ (watch/poll Admin or Meta) and hot-expand upstreams | Require Client to recreate Producer to see new partitions (forbidden on production default path) |
+| TLS terminate, optional auth pass-through / verify | Permanent local session state (process may drop; Client reconnects) |
+| On Owner change, re-Lookup and switch that partition’s upstream | Cross-logical-topic business aggregation |
 
-Proxy is also **without durable message state**; scale by adding instances behind an LB.
+Proxy has **no durable message state**; scale instances behind an LB. In-session routing/upstream caches are disposable.
 
-## 3. Data-plane sequence (via Proxy)
+## 3. Data-plane sequence (via Proxy · logical topic)
 
 ```mermaid
 sequenceDiagram
@@ -53,47 +54,62 @@ sequenceDiagram
   participant C as Client
   participant P as Proxy
   participant Meta as Metadata
-  participant Own as OwnerBroker
-  participant BK as Bookies
+  participant O0 as Owner_p0
+  participant O1 as Owner_p1
 
   C->>P: Connect(om://proxy:6650)
+  C->>P: Producer(logical_topic)
+  P->>Meta: get part/ N
+  P->>Meta: Lookup logical-partition-0..N-1
+  P->>O0: Producer(physical_0)
+  P->>O1: Producer(physical_1)
+  P-->>C: ProducerSuccess
 
-  C->>P: Producer(topic) / Send
-  P->>Meta: GetOwner(bundle)  Note: cached
-  P->>Own: forward Send
-  Own->>BK: Append Qa
-  Own-->>P: SendReceipt
+  C->>P: Send / SendWithKey
+  Note over P: route key%N or RR
+  P->>O1: forward Send
+  O1-->>P: SendReceipt
   P-->>C: SendReceipt
 
-  Note over Own: failover to Own2
-  C->>P: Send
-  P->>Own: forward
-  Own-->>P: NotOwner_or_fail
-  P->>Meta: Lookup refresh
-  P->>Own2: forward Send
-  Own2-->>P: Receipt
-  P-->>C: Receipt
+  Note over Meta: Ops PUT partitions n=N+1
+  P->>Meta: refresh part/
+  P->>Meta: Lookup new partition
+  Note over P: open upstream; no Client recreate
 ```
 
-To Client: **always only sees Proxy address**; failover digested by Proxy (or returns retryable error; Client retries same Proxy).
+To Client: **only Proxy + logical topic**; partitions, Owners, and failover are digested by Proxy (or retryable errors; Client retries the same Proxy).
 
-## 4. Dual mode with “direct”
+### 3.1 Partition routing (decided)
 
-| | Direct | Proxy |
-|---|---|---|
-| Client config | seed Broker list + follow redirect | single (or LB) URL |
-| Network | Client ↔ all Brokers | Client ↔ Proxy; Proxy ↔ Broker (internal) |
-| Extra hop | none | yes (latency/throughput cost) |
-| Add Broker | Client must resolve new node addresses | Client unaware; Proxy pulls NodeStore/Lookup |
+| Item | Rule |
+|---|---|
+| Physical names | always `{logical}-partition-{i}` (default N=1) |
+| Produce routing | key → `FNV-1a32(key)%N`; no key → RR (sticky linger window when batching) |
+| Fan-out | **one Client session** → **N Owner upstreams** inside Proxy |
+| Add partitions | ops `PUT .../partitions?n=N`; Proxy opens new upstreams; **app unaware** |
+| Shrink | forbidden in v1 |
+| Consume | Subscribe logical name; Proxy subscribes N ways, merges push, splits Flow, acks by source (same phase as produce or immediately after) |
+| User dialing Broker | **Forbidden** (data plane) |
 
-**Decided**: product form defaults to Proxy access; integration tests may direct-connect for faster debugging.
+## 4. Sole user entry
+
+| | Rule |
+|---|---|
+| Client `ServiceURL` | **Proxy only** (or LB→Proxy) |
+| Partitions / Owner | Inside Proxy; Client never sees Broker addresses |
+| Network | Client ↔ Proxy; Proxy ↔ Broker (internal) |
+| Add Broker / partitions | Client unaware |
+| Admin HTTP | Ops plane (Console/BFF); **not** the messaging data-plane entry |
+| Unit/CI | Loopback fake Brokers OK as fixtures; **not** a user-facing direct mode |
+
+**Decided**: the “direct Broker” product dual-mode is **removed**.
 
 ## 5. Failure and self-healing
 
 | Failure | Self-heal |
 |---|---|
 | Single Proxy down | LB switches to another Proxy; Client reconnects; no message loss (retry un-Receipt’d) |
-| Owner down | Proxy gets error → refresh Lookup → forward to new owner (same semantics as direct) |
+| Owner down | Proxy gets error → refresh Lookup → forward to new owner (Client only retries un-Receipt’d sends) |
 | Proxy cache stale owner | NotOwner → invalidate cache → re-Lookup |
 | Meta jitter | Lookup backoff; established forward connections may continue until owner changes |
 
@@ -151,19 +167,25 @@ sequenceDiagram
 
 ## 8. Invariants
 
-1. Proxy must not locally assign message order and treat as success (success only when owner returns Receipt).  
-2. Same Client logical stream still lands on a single owner for ordering (Proxy forward does not change single-writer).  
-3. Proxy crash does not lose confirmed data; unconfirmed retried by Client.
+1. Proxy must not assign order locally and treat that as success (success only when owner returns Receipt).  
+2. **Each physical partition** still has a single ordering owner; Proxy only routes/fans out — it does not merge write order across partitions.  
+3. Proxy crash does not lose acknowledged data; unacked work is Client-retried.  
+4. Client **need not** know N, physical partition names, or Broker addresses.  
+5. User data plane **must not** bypass Proxy to dial Broker.
 
 ## 9. Phases
 
-| Phase | Deliverable |
+| Phase | Delivery |
 |---|---|
-| M1 | Direct verifies protocol semantics; Proxy **design reserved** |
-| M2 | Proxy forward + owner cache + LB deploy docs |
-| M3 | Auth pass-through, multi-protocol, observability |
+| M1 | Protocol semantics (historical direct debug; **no longer a product option**) |
+| M2 | Proxy forward + owner cache + LB; **dumb forward can run** |
+| M2.1 | **Partition meta awareness + produce fan-out routing**; Client logical Producer on one connection (**landed**) |
+| M2.2 | Consume-side merged Subscribe / Flow / Ack (**landed**) |
+| M3 | Auth pass-through, multi-protocol, observability; Broker data-plane NetworkPolicy hardening |
+
+**Implementation status (vs code)**: M2 dumb forward exists; **M2.1/M2.2 landed** (fan-out + merge). **Add-partition hot-expand**: Send/Flow lazy Admin N probe (1s TTL) + **`part/` Oxia watch** invalidates cache immediately; N↑ opens new upstreams — no Producer/Consumer recreate. Client-facing Lookup returns the **Proxy**. K8s: Broker Service is headless/internal; user entry is Proxy. SDK/`ServiceURL` **points at Proxy only**.
 
 ## 10. Doc relationship correction
 
-Proxy is **required**. M1 may debug via direct Broker; **M2 lands Proxy process**. Production default entry follows this chapter; do not remove from delivery scope.  
-Shares frame format with Broker: [21-wire-protocol.md](./21-wire-protocol.md).
+Proxy is **required: sole user entry + partition routing**. Pure transparent forward and user-direct Broker both fail the contract.  
+Shared frame format with Broker: [21-wire-protocol.md](./21-wire-protocol.md); physical partition model: [05](./05-routing-bundle.md).

@@ -46,19 +46,28 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::SCALE_IN_CHECK, get(scale_in))
         .route(paths::BROKERS, get(list_brokers))
         .route(paths::TENANT, put(put_tenant).delete(delete_tenant))
-        .route(paths::NAMESPACE, put(put_namespace).delete(delete_namespace))
+        .route(
+            paths::NAMESPACE,
+            put(put_namespace).delete(delete_namespace),
+        )
         .route(paths::UNLOAD, post(unload))
         .route(paths::LOAD, post(load_bundle))
         .route(paths::ASSIGN_STANDBY, post(assign_standby))
         .route(paths::PROMOTE, post(promote))
         .route(paths::POLICIES, put(put_policy))
-        .route(paths::TOPICS, put(topic_put).post(topic_post).get(topic_get))
+        .route(
+            paths::TOPICS,
+            put(topic_put).post(topic_post).get(topic_get),
+        )
         .route(paths::TOPICS, delete(admin_delete_topic))
         .route(paths::LEDGER_ORPHANS, get(ledger_orphans))
         .route(paths::LEDGER_DELETE, post(ledger_delete))
         .route(paths::LOAD_ALERTS, get(alerts))
         .route(paths::METRICS, get(metrics))
-        .route(paths::DEBUG_FAULT, get(debug_fault_status).post(debug_fault))
+        .route(
+            paths::DEBUG_FAULT,
+            get(debug_fault_status).post(debug_fault),
+        )
         .with_state(broker);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "admin listening");
@@ -105,7 +114,11 @@ fn ok_json_or_500(r: anyhow::Result<()>, body: serde_json::Value) -> (StatusCode
 }
 
 /// Map `Ok(())` → 200 + JSON body, `Err` → `conflict` status with error text.
-fn ok_json_or(r: anyhow::Result<()>, body: serde_json::Value, conflict: StatusCode) -> (StatusCode, String) {
+fn ok_json_or(
+    r: anyhow::Result<()>,
+    body: serde_json::Value,
+    conflict: StatusCode,
+) -> (StatusCode, String) {
     match r {
         Ok(()) => (StatusCode::OK, body.to_string()),
         Err(e) => (conflict, e.to_string()),
@@ -128,6 +141,15 @@ fn topic_write_result(r: anyhow::Result<()>, ok_body: serde_json::Value) -> (Sta
                         (admin::ERROR): admin::NOT_PREFERRED_MSG,
                         (admin::PREFERRED_BROKER): id,
                         (admin::PREFERRED_ADDR): addr,
+                    })
+                    .to_string(),
+                );
+            }
+            if msg.contains(fail::PARTITION_SHRINK) {
+                return (
+                    StatusCode::CONFLICT,
+                    json!({
+                        (admin::ERROR): admin::PARTITION_SHRINK_MSG,
                     })
                     .to_string(),
                 );
@@ -478,7 +500,7 @@ async fn put_policy(
     write_ns_policy(&b, &headers, &tenant, &ns, body).await
 }
 
-/// Purpose: Topic admin PUT — bare create/load or ensure partitions.
+/// Purpose: Topic admin PUT — bare create (default N=1) or ensure/increase partitions.
 async fn topic_put(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
@@ -492,8 +514,8 @@ async fn topic_put(
         let n = q
             .get(admin::QUERY_N)
             .and_then(|s| s.parse().ok())
-            .unwrap_or(2);
-        let n = if n <= 0 { 2 } else { n };
+            .unwrap_or(1);
+        let n = if n <= 0 { 1 } else { n };
         return topic_write_result(
             b.ensure_partitioned_topic(base, n).await,
             json!({ (admin::PARTITIONS): n }),
@@ -554,7 +576,7 @@ async fn topic_post(
     }
 }
 
-/// Purpose: Topic admin GET — `/stats` or `/internalStats` (Pulsar-style split).
+/// Purpose: Topic admin GET — `/partitions`, `/stats`, `/internalStats`, or `/schema`.
 async fn topic_get(
     State(b): State<Arc<Broker>>,
     headers: HeaderMap,
@@ -562,6 +584,12 @@ async fn topic_get(
 ) -> impl IntoResponse {
     if !auth_ok(&b, &headers) {
         return unauthorized();
+    }
+    if let Some(topic) = path.strip_suffix(paths::TOPIC_PARTITIONS_SUFFIX) {
+        return match b.get_partition_meta_json(topic).await {
+            Ok(v) => (StatusCode::OK, v.to_string()),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
     }
     if let Some(topic) = path.strip_suffix(paths::TOPIC_INTERNAL_STATS_SUFFIX) {
         return ok_or_500(b.topic_internal_stats_json(topic).await);
@@ -632,10 +660,7 @@ async fn ledger_delete(
         return unauthorized();
     }
     if q.confirm.as_deref() != Some(admin::CONFIRM_DELETE) {
-        return (
-            StatusCode::BAD_REQUEST,
-            admin::CONFIRM_REQUIRED.to_string(),
-        );
+        return (StatusCode::BAD_REQUEST, admin::CONFIRM_REQUIRED.to_string());
     }
     ok_json_or_500(
         b.force_delete_ledger(id).await,
@@ -650,8 +675,7 @@ async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRe
     }
     (
         StatusCode::OK,
-        serde_json::to_string(&b.load_alerts())
-            .unwrap_or_else(|_| admin::EMPTY_JSON_ARRAY.into()),
+        serde_json::to_string(&b.load_alerts()).unwrap_or_else(|_| admin::EMPTY_JSON_ARRAY.into()),
     )
 }
 
@@ -758,9 +782,6 @@ async fn debug_fault(
                 .to_string(),
             )
         }
-        other => (
-            StatusCode::BAD_REQUEST,
-            format!("unknown action {other}"),
-        ),
+        other => (StatusCode::BAD_REQUEST, format!("unknown action {other}")),
     }
 }

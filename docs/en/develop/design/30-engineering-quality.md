@@ -25,7 +25,7 @@ This file defines: **how implementation must guarantee the four qualities**; vio
 - Meta write QPS ≪ message QPS (owner cache + cursor **batched flush**).  
 - Single OPEN ledger: **single writer**; throughput bounded by 1 Broker core + Qw journal; horizontal scale via **partition × bundle**.  
 - Append: write Qw in parallel, wait Qa; pipeline allows multiple in-flight, **LAC/Receipt released continuously**.  
-- Read: EntryCache first; forbid full Meta table scans on the hot path.
+- Read: EntryCache first; forbid full Meta table scans on the hot path. Dispatcher uses bounded prefetch plus async ReadEntry so consume does not serialize one Bookie RTT per message.
 
 ### 1.2 Implementation must
 

@@ -48,7 +48,13 @@ async fn produce_idempotent_and_drain() {
         return;
     };
     let meta = Arc::new(Store::with_memory());
-    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta), Arc::clone(&ol));
+    let a = broker(
+        "a",
+        "127.0.0.1:0",
+        "a:1",
+        Arc::clone(&meta),
+        Arc::clone(&ol),
+    );
     let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta), ol);
     a.start().await.unwrap();
     b.start().await.unwrap();
@@ -83,7 +89,13 @@ async fn dual_broker_not_owner() {
         return;
     };
     let meta = Arc::new(Store::with_memory());
-    let a = broker("a", "127.0.0.1:0", "a:1", Arc::clone(&meta), Arc::clone(&ol));
+    let a = broker(
+        "a",
+        "127.0.0.1:0",
+        "a:1",
+        Arc::clone(&meta),
+        Arc::clone(&ol),
+    );
     let b = broker("b", "127.0.0.1:0", "b:1", Arc::clone(&meta), ol);
     a.start().await.unwrap();
     b.start().await.unwrap();
@@ -167,7 +179,10 @@ async fn least_loaded_spreads_unowned_bundles() {
         .find(|l| l.broker_id == "b")
         .map(|l| l.owned_bundles)
         .unwrap_or(0);
-    assert!(ca >= 1 && cb >= 1, "expected both owners, got a={ca} b={cb}");
+    assert!(
+        ca >= 1 && cb >= 1,
+        "expected both owners, got a={ca} b={cb}"
+    );
 
     a.stop().await.unwrap();
     b.stop().await.unwrap();

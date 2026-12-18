@@ -71,7 +71,11 @@ Subscribe(topic, subscription, mode, initialPosition)
 - 消费者增减可能触发 key 范围重平衡；重平衡窗口内可能短暂重复或延迟。  
 - 无 key 的消息策略见发行说明（勿假设）。
 
-## 7. 下一步
+## 7. 分区 Topic（SDK）
+
+应用**必须**经 Proxy：`Subscribe` 逻辑名即可；多分区订阅读、Flow 拆分、Ack 回流由 Proxy 处理（[14](../../develop/design/14-proxy.md)）。各分区独立 cursor；Exclusive 表示**每分区**仅一活跃消费者。跨分区无全局顺序。
+
+## 8. 下一步
 
 错误与切主 → [errors-and-retries.md](./errors-and-retries.md)  
 重复/丢失边界 → [delivery-semantics.md](./delivery-semantics.md)

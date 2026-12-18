@@ -1,16 +1,22 @@
-//! Proxy: client ingress, Lookup cache/singleflight, forward to topic Owner (design/14).
+//! Proxy: sole user entry, Lookup cache, partition routing + Owner fan-out (design/14).
 //!
-//! Clients connect here instead of talking to brokers directly. The proxy:
-//! - bootstraps against a hot-refreshed Broker roster (design/14 §6.1) and caches `Lookup` → Owner URLs
-//! - opens per-session Owner connections after `Producer` / `Subscribe`
-//! - forwards data frames as raw wire bytes (no re-encode)
-//! - invalidates cache entries on `NotOwner` so clients recover after ownership moves
+//! Clients **must** connect here (never dial Broker data plane). The proxy:
+//! - bootstraps against a hot-refreshed Broker roster (design/14 §6.1)
+//! - caches Lookup → Owner URLs internally; client-facing Lookup returns **this Proxy**
+//! - opens per-partition Owner upstreams for logical Producer/Subscribe (M2.1 / M2.2)
+//! - routes Send by `partitionKey` / sticky RR; merges consume Message; splits Flow; routes Ack
+//! - invalidates Owner cache on `NotOwner`
 
 mod node_watch;
+mod part_watch;
+mod partition;
 mod roster;
 
 use om_wire::{
-    client_msg, err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame,
+    client_msg, encode, err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame,
+};
+use partition::{
+    fetch_partition_count, physical_topic_fqn, topic_is_physical, RrState, STICKY_RR_MS,
 };
 use roster::{spawn_refresh_loop, BrokerRoster, OxiaWatchConfig};
 
@@ -19,10 +25,11 @@ mod client_version {
     pub const LOOKUP: &str = "om-proxy-lookup";
     pub const OWNER: &str = "om-proxy";
 }
+
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
@@ -35,6 +42,8 @@ use tokio::sync::{oneshot, Mutex, Notify};
 pub struct Config {
     /// TCP listen address for client ingress (e.g. `0.0.0.0:6650`).
     pub listen_addr: String,
+    /// Address returned in Lookup `brokerUrl` (Proxy-only entry). Empty → bound listen addr.
+    pub advertise_addr: String,
     /// Bootstrap broker seed addresses (`DEFAULT_BROKER`; runtime roster may grow).
     pub brokers: Vec<String>,
     /// Max wait for in-flight client sessions during [`Proxy::stop`].
@@ -42,7 +51,6 @@ pub struct Config {
     /// TTL for cached topic → Owner URL entries.
     pub lookup_ttl: Duration,
     /// Period for Broker roster refresh from NodeStore Admin (`0` disables).
-    /// When Oxia watch is enabled, watch pings also trigger an immediate refresh.
     pub broker_refresh: Duration,
     /// Bearer token for Broker Admin (empty = no auth header).
     pub auth_token: String,
@@ -58,6 +66,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen_addr: "0.0.0.0:6650".into(),
+            advertise_addr: String::new(),
             brokers: vec!["127.0.0.1:6651".into()],
             shutdown_grace: Duration::from_secs(15),
             lookup_ttl: Duration::from_secs(2),
@@ -74,14 +83,10 @@ impl Default for Config {
 struct LookupCache {
     ttl: Duration,
     entries: SyncMutex<HashMap<String, (String, Instant)>>,
-    /// Topics with an in-progress Lookup; waiters share the same [`Notify`].
     inflight: SyncMutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl LookupCache {
-    /// Create an empty cache with the given entry TTL.
-    ///
-    /// Steps: store `ttl` → initialize empty `entries` and `inflight` maps.
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
@@ -90,12 +95,6 @@ impl LookupCache {
         }
     }
 
-    /// Return a cached Owner URL if present and not expired.
-    ///
-    /// Steps:
-    /// 1. Lock `entries` and look up `topic`.
-    /// 2. If the stamp is within TTL, clone and return the URL.
-    /// 3. If expired, remove the entry and return `None`; missing → `None`.
     fn get(&self, topic: &str) -> Option<String> {
         let mut g = self.entries.lock();
         match g.get(topic) {
@@ -108,28 +107,16 @@ impl LookupCache {
         }
     }
 
-    /// Insert or refresh the Owner URL for `topic`.
-    ///
-    /// Steps: lock `entries` → insert `(url, now)` under `topic`.
     fn put(&self, topic: &str, url: &str) {
         self.entries
             .lock()
             .insert(topic.to_string(), (url.to_string(), Instant::now()));
     }
 
-    /// Drop all cache entries that point at `url` (e.g. after `NotOwner`).
-    ///
-    /// Steps: lock `entries` → `retain` only rows whose stored URL differs from `url`.
     fn invalidate_url(&self, url: &str) {
         self.entries.lock().retain(|_, (u, _)| u != url);
     }
 
-    /// Begin singleflight for `topic`: lead (`Ok`) or join waiters (`Err`).
-    ///
-    /// Steps:
-    /// 1. Lock `inflight` and check for an existing [`Notify`].
-    /// 2. If present, return `Err(clone)` so the caller waits.
-    /// 3. Otherwise insert a new `Notify` and return `Ok` (this caller leads).
     fn begin_inflight(&self, topic: &str) -> Result<Arc<Notify>, Arc<Notify>> {
         let mut g = self.inflight.lock();
         if let Some(n) = g.get(topic) {
@@ -141,9 +128,6 @@ impl LookupCache {
         }
     }
 
-    /// Clear the inflight marker and wake waiters after a Lookup completes.
-    ///
-    /// Steps: remove `topic` from `inflight` → if found, `notify_waiters`.
     fn finish_inflight(&self, topic: &str) {
         if let Some(n) = self.inflight.lock().remove(topic) {
             n.notify_waiters();
@@ -152,24 +136,75 @@ impl LookupCache {
 }
 
 type SharedWrite = Arc<Mutex<OwnedWriteHalf>>;
-type OwnerConns = Arc<Mutex<HashMap<String, SharedWrite>>>;
 
-/// Per-client-session routing tables (producer/consumer id → Owner URL, topic → URL).
+/// One Owner TCP session: write half + pending control-frame waiters (request_id).
+struct OwnerConn {
+    write: SharedWrite,
+    pending: Arc<SyncMutex<HashMap<u64, oneshot::Sender<RawFrame>>>>,
+}
+
+type OwnerConns = Arc<Mutex<HashMap<String, OwnerConn>>>;
+
+/// One physical partition upstream for a logical producer/consumer.
+struct PartitionUpstream {
+    /// Physical FQN (`…-partition-{i}`); kept for logs / future NotOwner rebind.
+    #[allow(dead_code)]
+    physical_topic: String,
+    owner_url: String,
+    /// Producer/consumer id on the Owner connection (unique per upstream).
+    ///
+    /// Several partitions may share one Owner TCP session; Broker indexes by id
+    /// (`ProducerBusy` / `ConsumerBusy` if the client id is reused).
+    upstream_id: u64,
+}
+
+/// Logical producer: N Owner upstreams + RR/sticky routing (N may grow via hot-expand).
+struct LogicalProducer {
+    /// Client-visible `producerId`.
+    client_id: u64,
+    logical_topic: String,
+    /// Original Producer body (topic / id rewritten per physical shard on expand).
+    open_body: Value,
+    partitions: SyncMutex<Vec<PartitionUpstream>>,
+    rr: SyncMutex<RrState>,
+    /// Last hot-expand Admin/N probe (avoid per-Send await on the data path).
+    last_expand_probe: SyncMutex<Instant>,
+}
+
+/// Logical consumer: N Owner upstreams + ledger→owner for Ack routing.
+struct LogicalConsumer {
+    /// Client-visible `consumerId`.
+    client_id: u64,
+    logical_topic: String,
+    open_body: Value,
+    partitions: SyncMutex<Vec<PartitionUpstream>>,
+    /// `ledger_id` → (Owner URL, upstream consumer id); filled when Message is mirrored.
+    ledger_owner: SyncMutex<HashMap<u64, (String, u64)>>,
+    /// Last hot-expand Admin/N probe (avoid per-Flow await on the data path).
+    last_expand_probe: SyncMutex<Instant>,
+}
+
+/// Per-client-session routing tables.
 #[derive(Default)]
 struct SessionMaps {
+    /// Legacy single-owner bindings (physical-topic passthrough).
     producers: HashMap<u64, String>,
     consumers: HashMap<u64, String>,
     topics: HashMap<String, String>,
+    /// Logical producerId → fan-out session.
+    logical_producers: HashMap<u64, Arc<LogicalProducer>>,
+    /// Logical consumerId → fan-out session.
+    logical_consumers: HashMap<u64, Arc<LogicalConsumer>>,
 }
 
 impl SessionMaps {
-    /// Record topic ownership and optional producer/consumer id bindings.
-    ///
-    /// Steps:
-    /// 1. If `producer_id` is non-zero, map it → `url`.
-    /// 2. If `consumer_id` is non-zero, map it → `url`.
-    /// 3. Always map `topic` → `url`.
-    fn bind_topic(&mut self, topic: String, url: String, producer_id: Option<u64>, consumer_id: Option<u64>) {
+    fn bind_topic(
+        &mut self,
+        topic: String,
+        url: String,
+        producer_id: Option<u64>,
+        consumer_id: Option<u64>,
+    ) {
         if let Some(pid) = producer_id.filter(|&id| id != 0) {
             self.producers.insert(pid, url.clone());
         }
@@ -179,12 +214,6 @@ impl SessionMaps {
         self.topics.insert(topic, url);
     }
 
-    /// Resolve a route URL from an id binding, else any topic Owner, else bootstrap.
-    ///
-    /// Steps:
-    /// 1. Prefer the caller-supplied `by_id` URL when present.
-    /// 2. Else take any value from `topics`.
-    /// 3. Else fall back to `boot_addr`.
     fn route_url(&self, by_id: Option<&String>, boot_addr: &str) -> String {
         by_id
             .cloned()
@@ -192,17 +221,20 @@ impl SessionMaps {
             .unwrap_or_else(|| boot_addr.to_string())
     }
 
-    /// Remove all bindings that point at `url`.
-    ///
-    /// Steps: `retain` on `topics` / `producers` / `consumers` keeping only other URLs.
     fn clear_url(&mut self, url: &str) {
         self.topics.retain(|_, u| u != url);
         self.producers.retain(|_, u| u != url);
         self.consumers.retain(|_, u| u != url);
+        for lc in self.logical_consumers.values() {
+            lc.ledger_owner.lock().retain(|_, (u, _)| u != url);
+        }
     }
 }
 
-/// Client-facing proxy process: accept clients, cache Lookups, forward to Owners.
+/// How often to re-probe Admin for partition count growth (hot-expand).
+const PARTITION_N_REFRESH: Duration = Duration::from_secs(1);
+
+/// Client-facing proxy process.
 pub struct Proxy {
     cfg: Config,
     stopping: Arc<AtomicBool>,
@@ -212,12 +244,17 @@ pub struct Proxy {
     bound: SyncMutex<Option<String>>,
     lookup: LookupCache,
     roster: Arc<BrokerRoster>,
+    http: reqwest::Client,
+    /// Proxy-internal request_id allocator for Owner control frames.
+    next_req: AtomicU64,
+    /// Unique producer/consumer ids for Owner upstreams (never reuse client ids as-is).
+    next_owner_id: AtomicU64,
+    /// Short TTL cache of logical topic → partition count (Admin); shared with `part/` watch.
+    partition_n: Arc<SyncMutex<HashMap<String, (i32, Instant)>>>,
 }
 
 impl Proxy {
     /// Build a new proxy from `cfg` (not yet listening).
-    ///
-    /// Steps: copy lookup TTL → install seed [`BrokerRoster`] → zero active/stopping → wrap in `Arc`.
     pub fn new(cfg: Config) -> Arc<Self> {
         let ttl = cfg.lookup_ttl;
         let roster = Arc::new(BrokerRoster::new(
@@ -234,31 +271,49 @@ impl Proxy {
             bound: SyncMutex::new(None),
             lookup: LookupCache::new(ttl),
             roster,
+            http: reqwest::Client::new(),
+            // High range avoids colliding with typical client request_ids.
+            next_req: AtomicU64::new(1 << 40),
+            // High range avoids colliding with client producer/consumer ids.
+            next_owner_id: AtomicU64::new(1 << 20),
+            partition_n: Arc::new(SyncMutex::new(HashMap::new())),
         })
     }
 
     /// Bound listen address after a successful [`Self::start`], if any.
-    ///
-    /// Steps: lock `bound` → clone the stored address string.
     pub fn listen_addr(&self) -> Option<String> {
         self.bound.lock().clone()
     }
 
-    /// Snapshot of the live Broker bootstrap roster (design/14 §6.1).
+    /// Address returned to clients in LookupResponse (Proxy-only entry).
     ///
-    /// Steps: delegate to [`BrokerRoster::snapshot`].
+    /// Prefer `ADVERTISE_ADDR` when set (required in K8s so clients do not dial `0.0.0.0`).
+    /// Otherwise use the bound listen address (suitable for local binds like `127.0.0.1:0`).
+    fn client_entry_url(&self) -> String {
+        if !self.cfg.advertise_addr.is_empty() {
+            return self.cfg.advertise_addr.clone();
+        }
+        self.bound
+            .lock()
+            .clone()
+            .unwrap_or_else(|| self.cfg.listen_addr.clone())
+    }
+
+    /// Snapshot of the live Broker bootstrap roster (design/14 §6.1).
     pub fn broker_roster(&self) -> Vec<String> {
         self.roster.snapshot()
     }
 
+    fn alloc_req_id(&self) -> u64 {
+        self.next_req.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Allocate a producer/consumer id unique across Owner upstreams on this Proxy.
+    fn alloc_owner_id(&self) -> u64 {
+        self.next_owner_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Bind the listen socket and accept client connections until [`Self::stop`].
-    ///
-    /// Steps:
-    /// 1. Bind `listen_addr` and record the local address in `bound`.
-    /// 2. Spawn Broker roster refresh (design/14 §6.1) unless `broker_refresh` is zero.
-    /// 3. Install a oneshot stop channel into `stop_tx`.
-    /// 4. Spawn the accept loop: on stop signal exit; on accept, reject if stopping,
-    ///    else spawn `serve_client` and track `active` / `drained`.
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
         let addr = listener.local_addr()?.to_string();
@@ -284,6 +339,15 @@ impl Proxy {
             Arc::clone(&self.stopping),
             oxia,
         );
+        // part/ Oxia watch: invalidate N cache immediately when ops scales partitions.
+        if !self.cfg.oxia_addr.is_empty() {
+            part_watch::spawn_partition_n_invalidate(
+                self.cfg.oxia_addr.clone(),
+                self.cfg.oxia_prefix.clone(),
+                Arc::clone(&self.partition_n),
+                Arc::clone(&self.stopping),
+            );
+        }
 
         let (tx, mut rx) = oneshot::channel();
         *self.stop_tx.lock() = Some(tx);
@@ -322,11 +386,6 @@ impl Proxy {
     }
 
     /// Stop accepting, wake the accept loop, and wait for sessions up to `shutdown_grace`.
-    ///
-    /// Steps:
-    /// 1. Set `stopping` and fire the oneshot stop signal (if still present).
-    /// 2. Dial the bound address once to unblock a stuck `accept`.
-    /// 3. If `active == 0`, return; else wait for `drained` or grace timeout.
     pub async fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         if let Some(tx) = self.stop_tx.lock().take() {
@@ -346,21 +405,12 @@ impl Proxy {
         }
     }
 
-    /// Dial a broker/Owner with a short connect timeout.
-    ///
-    /// Steps: `connect` with 2s timeout → enable TCP_NODELAY → return stream.
     async fn dial(&self, addr: &str) -> anyhow::Result<TcpStream> {
         let s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await??;
         let _ = s.set_nodelay(true);
         Ok(s)
     }
 
-    /// Round-robin across the live Broker roster until one accepts.
-    ///
-    /// Steps:
-    /// 1. Snapshot [`BrokerRoster`] (seed until first successful refresh).
-    /// 2. Pick a time-based start index into the snapshot.
-    /// 3. Try `dial` on each address; return first success `(stream, addr)`, or last error.
     async fn dial_bootstrap(&self) -> anyhow::Result<(TcpStream, String)> {
         let brokers = self.roster.snapshot();
         let n = brokers.len();
@@ -384,31 +434,19 @@ impl Proxy {
     }
 
     /// Serve one client session: Connect on bootstrap, then route control/data frames.
-    ///
-    /// Steps:
-    /// 1. Dial a bootstrap broker and split client + bootstrap halves.
-    /// 2. Require first client frame is `Connect`; forward it and return `Connected`
-    ///    (fail on `AuthFailed`).
-    /// 3. Spawn a bootstrap-reader task that caches LookupResponses and mirrors to client.
-    /// 4. Loop on client frames: Lookup / Producer / Subscribe / Send / Flow|Ack →
-    ///    handlers; all other types passthrough to bootstrap.
     async fn serve_client(self: Arc<Self>, client: TcpStream) -> anyhow::Result<()> {
         let (bootstrap, boot_addr) = self.dial_bootstrap().await?;
         tracing::debug!(broker=%boot_addr, "client bootstrap");
 
-        // Split the client and bootstrap streams into reader and writer halves.
         let (cr, cw) = client.into_split();
         let (br, bw) = bootstrap.into_split();
         let mut cr = BufReader::new(cr);
 
-        // Wrap the writer halves in an Arc<Mutex<OwnedWriteHalf>> to allow concurrent access.
         let client_w: SharedWrite = Arc::new(Mutex::new(cw));
         let boot_w: SharedWrite = Arc::new(Mutex::new(bw));
         let mut boot_r = BufReader::new(br);
 
-        // Read the first frame from the client.
         let connect = read_raw_frame(&mut cr).await?;
-        // Check if the first frame is a CONNECT frame.
         if connect.header.type_ != types::CONNECT {
             anyhow::bail!("{}", client_msg::FIRST_FRAME_MUST_BE_CONNECT);
         }
@@ -422,96 +460,622 @@ impl Proxy {
 
         let owners: OwnerConns = Arc::new(Mutex::new(HashMap::new()));
         let maps: Arc<Mutex<SessionMaps>> = Arc::new(Mutex::new(SessionMaps::default()));
+        let entry = self.client_entry_url();
 
-        // Spawn a task to read frames from the bootstrap and write them to the client.
+        // Bootstrap reader: cache real Owner URLs; rewrite LookupResponse to Proxy entry.
         {
             let cw = Arc::clone(&client_w);
             let proxy = Arc::clone(&self);
+            let entry = entry.clone();
             tokio::spawn(async move {
-                // Read frames from the bootstrap and write them to the client.
                 let mut r = boot_r;
                 while let Ok(fr) = read_raw_frame(&mut r).await {
-
-                    // If the frame is a LOOKUP_RESPONSE, ingest it into the lookup cache.
-                    if fr.header.type_ == types::LOOKUP_RESPONSE {
+                    let out = if fr.header.type_ == types::LOOKUP_RESPONSE {
                         ingest_lookup(&proxy.lookup, &fr);
-                    }
-
-                    // Write the frame to the client.
-                    if write_locked(&cw, &fr.raw).await.is_err() {
+                        rewrite_lookup_raw(&fr, &entry).unwrap_or_else(|_| fr.raw.clone())
+                    } else {
+                        fr.raw.clone()
+                    };
+                    if write_locked(&cw, &out).await.is_err() {
                         break;
                     }
                 }
             });
         }
 
-        // Loop on client frames: Lookup / Producer / Subscribe / Send / Flow|Ack → handlers; all other types passthrough to bootstrap.
+        let session = async {
+            loop {
+                let fr = read_raw_frame(&mut cr).await?;
+                match fr.header.type_.as_str() {
+                    types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
+                    types::PRODUCER => {
+                        self.handle_producer(
+                            &fr,
+                            &connect_body,
+                            &client_w,
+                            &owners,
+                            &maps,
+                        )
+                        .await?;
+                    }
+                    types::SUBSCRIBE => {
+                        self.handle_subscribe(
+                            &fr,
+                            &connect_body,
+                            &client_w,
+                            &owners,
+                            &maps,
+                        )
+                        .await?;
+                    }
+                    types::SEND | types::BATCH_SEND => {
+                        self.route_send(
+                            &fr,
+                            &connect_body,
+                            &client_w,
+                            &boot_addr,
+                            &owners,
+                            &boot_w,
+                            &maps,
+                        )
+                        .await?;
+                    }
+                    types::FLOW => {
+                        self.route_flow(
+                            &fr,
+                            &connect_body,
+                            &client_w,
+                            &boot_addr,
+                            &owners,
+                            &boot_w,
+                            &maps,
+                        )
+                        .await?;
+                    }
+                    types::ACK | types::ACK_CUMULATIVE => {
+                        self.route_ack(&fr, &boot_addr, &owners, &boot_w, &maps)
+                            .await?;
+                    }
+                    _ => write_locked(&boot_w, &fr.raw).await?,
+                }
+            }
+        };
+        let out = session.await;
+        // Drop Owner TCP promptly so Exclusive consumers release before client reconnects.
+        owners.lock().await.clear();
+        out
+    }
+
+    /// Client Lookup: warm Owner cache on a dedicated socket; reply with **Proxy** entry only.
+    ///
+    /// Never forwards Lookup on the bootstrap client stream (avoids double replies).
+    async fn handle_lookup(
+        &self,
+        fr: &RawFrame,
+        _boot_w: &SharedWrite,
+        client_w: &SharedWrite,
+    ) -> anyhow::Result<()> {
+        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
+        let entry = self.client_entry_url();
+        let lookup_topic = if topic_is_physical(&topic) {
+            topic.clone()
+        } else {
+            physical_topic_fqn(&topic, 0).unwrap_or(topic.clone())
+        };
+        // Best-effort warm; client always gets Proxy URL even if Owner lookup fails.
+        let _ = self.lookup_owner(&lookup_topic, &None).await;
+        reply_lookup(client_w, fr.header.request_id, &topic, &entry).await
+    }
+
+    /// Producer: physical topic → single Owner; logical → fan-out to N partitions.
+    async fn handle_producer(
+        self: &Arc<Self>,
+        fr: &RawFrame,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
+        let client_pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
+
+        if topic_is_physical(&topic) {
+            return self
+                .forward_bound(
+                    fr,
+                    connect_body,
+                    client_w,
+                    owners,
+                    maps,
+                    Binding::Producer,
+                )
+                .await;
+        }
+
+        let n = self.resolve_partition_n(&topic).await;
+        let mut partitions = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let phys = physical_topic_fqn(&topic, i)
+                .ok_or_else(|| anyhow::anyhow!("bad topic {topic}"))?;
+            let url = self
+                .ensure_owner(&phys, connect_body, client_w, owners, maps)
+                .await?;
+            let upstream_id = self.alloc_owner_id();
+            let mut body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(fields::TOPIC.to_string(), json!(phys.clone()));
+                obj.insert(fields::PRODUCER_ID.to_string(), json!(upstream_id));
+            }
+            let req_id = self.alloc_req_id();
+            let resp = self
+                .owner_round_trip(
+                    owners,
+                    &url,
+                    &hdr(types::PRODUCER, req_id, Some(body)),
+                    &[],
+                )
+                .await?;
+            if !control_ok(&resp, types::PRODUCER_SUCCESS) {
+                // Surface first failure to client.
+                write_locked(client_w, &resp.raw).await?;
+                return Ok(());
+            }
+            partitions.push(PartitionUpstream {
+                physical_topic: phys,
+                owner_url: url,
+                upstream_id,
+            });
+        }
+
+        let open_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+        let lp = Arc::new(LogicalProducer {
+            client_id: client_pid,
+            logical_topic: topic.clone(),
+            open_body,
+            partitions: SyncMutex::new(partitions),
+            rr: SyncMutex::new(RrState::new(STICKY_RR_MS)),
+            last_expand_probe: SyncMutex::new(Instant::now()),
+        });
+        if client_pid != 0 {
+            maps.lock().await.logical_producers.insert(client_pid, lp);
+        }
+
+        let mut ok_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+        if let Some(obj) = ok_body.as_object_mut() {
+            obj.insert(fields::PRODUCER_ID.to_string(), json!(client_pid));
+        }
+        let mut w = client_w.lock().await;
+        write_frame(
+            &mut *w,
+            &hdr(
+                types::PRODUCER_SUCCESS,
+                fr.header.request_id,
+                Some(ok_body),
+            ),
+            &[],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Subscribe: physical → single Owner; logical → N upstreams + ledger map for Ack.
+    async fn handle_subscribe(
+        self: &Arc<Self>,
+        fr: &RawFrame,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
+        let client_cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
+
+        if topic_is_physical(&topic) {
+            return self
+                .forward_bound(
+                    fr,
+                    connect_body,
+                    client_w,
+                    owners,
+                    maps,
+                    Binding::Consumer,
+                )
+                .await;
+        }
+
+        let n = self.resolve_partition_n(&topic).await;
+        let mut partitions = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let phys = physical_topic_fqn(&topic, i)
+                .ok_or_else(|| anyhow::anyhow!("bad topic {topic}"))?;
+            let url = self
+                .ensure_owner(&phys, connect_body, client_w, owners, maps)
+                .await?;
+            let upstream_id = self.alloc_owner_id();
+            let mut body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(fields::TOPIC.to_string(), json!(phys.clone()));
+                obj.insert(fields::CONSUMER_ID.to_string(), json!(upstream_id));
+            }
+            let req_id = self.alloc_req_id();
+            let resp = self
+                .owner_round_trip(
+                    owners,
+                    &url,
+                    &hdr(types::SUBSCRIBE, req_id, Some(body)),
+                    &[],
+                )
+                .await?;
+            if !control_ok(&resp, types::SUBSCRIBE_SUCCESS) {
+                write_locked(client_w, &resp.raw).await?;
+                return Ok(());
+            }
+            partitions.push(PartitionUpstream {
+                physical_topic: phys,
+                owner_url: url,
+                upstream_id,
+            });
+        }
+
+        let open_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+        let lc = Arc::new(LogicalConsumer {
+            client_id: client_cid,
+            logical_topic: topic.clone(),
+            open_body,
+            partitions: SyncMutex::new(partitions),
+            ledger_owner: SyncMutex::new(HashMap::new()),
+            last_expand_probe: SyncMutex::new(Instant::now()),
+        });
+        if client_cid != 0 {
+            maps.lock()
+                .await
+                .logical_consumers
+                .insert(client_cid, Arc::clone(&lc));
+        }
+
+        let mut ok_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+        if let Some(obj) = ok_body.as_object_mut() {
+            obj.insert(fields::CONSUMER_ID.to_string(), json!(client_cid));
+        }
+        let mut w = client_w.lock().await;
+        write_frame(
+            &mut *w,
+            &hdr(
+                types::SUBSCRIBE_SUCCESS,
+                fr.header.request_id,
+                Some(ok_body),
+            ),
+            &[],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Route Send/BatchSend to the chosen partition Owner (hot-expand N first).
+    async fn route_send(
+        self: &Arc<Self>,
+        fr: &RawFrame,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        boot_addr: &str,
+        owners: &OwnerConns,
+        boot_w: &SharedWrite,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
+        let m = maps.lock().await;
+        if let Some(lp) = m.logical_producers.get(&pid).cloned() {
+            drop(m);
+            // Hot-expand is ops-rare; skip Admin on the steady Send/BatchSend path.
+            // Force when cache was invalidated (`part/` watch) or shows N > open upstreams.
+            if self.should_expand_now(&lp.logical_topic, lp.partitions.lock().len(), &lp.last_expand_probe)
+            {
+                let _ = self
+                    .expand_logical_producer(&lp, connect_body, client_w, owners, maps)
+                    .await;
+            }
+            let key = body_str(&fr.header.body, fields::PARTITION_KEY);
+            let (url, upstream_id) = {
+                let parts = lp.partitions.lock();
+                let n = parts.len().max(1);
+                let idx = {
+                    let mut rr = lp.rr.lock();
+                    rr.choose(key.as_deref(), n)
+                };
+                let p = &parts[idx % parts.len()];
+                (p.owner_url.clone(), p.upstream_id)
+            };
+            let raw = rewrite_u64_field(fr, fields::PRODUCER_ID, upstream_id)?;
+            return forward_to(owners, &url, &raw).await;
+        }
+        let url = m.route_url(m.producers.get(&pid), boot_addr);
+        drop(m);
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+    }
+
+    /// Fan-out Flow permits to every logical consumer upstream (hot-expand N first).
+    ///
+    /// Each partition receives the full client permit credit (not ÷N) so shards can
+    /// catch up in parallel; the client window still bounds what it is willing to hold.
+    async fn route_flow(
+        self: &Arc<Self>,
+        fr: &RawFrame,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        boot_addr: &str,
+        owners: &OwnerConns,
+        boot_w: &SharedWrite,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
+        let m = maps.lock().await;
+        if let Some(lc) = m.logical_consumers.get(&cid).cloned() {
+            drop(m);
+            if self.should_expand_now(
+                &lc.logical_topic,
+                lc.partitions.lock().len(),
+                &lc.last_expand_probe,
+            ) {
+                let _ = self
+                    .expand_logical_consumer(&lc, connect_body, client_w, owners, maps)
+                    .await;
+            }
+            // Fan-out the same permit credit to every partition. Dividing by N makes
+            // catch-up ~1/N as aggressive per shard and serializes drain behind the
+            // slowest Owner; the client already bounds total in-flight via its window.
+            let permits = body_u64(&fr.header.body, fields::PERMITS).unwrap_or(0);
+            let parts: Vec<(String, u64)> = lc
+                .partitions
+                .lock()
+                .iter()
+                .map(|p| (p.owner_url.clone(), p.upstream_id))
+                .collect();
+            for (url, upstream_id) in &parts {
+                let mut body = fr.header.body.clone().unwrap_or_else(|| json!({}));
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(fields::PERMITS.to_string(), json!(permits));
+                    obj.insert(fields::CONSUMER_ID.to_string(), json!(*upstream_id));
+                }
+                let raw = encode(&hdr(types::FLOW, fr.header.request_id, Some(body)), &[])?;
+                forward_to(owners, url, &raw).await?;
+            }
+            return Ok(());
+        }
+        let url = m.route_url(m.consumers.get(&cid), boot_addr);
+        drop(m);
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+    }
+
+    /// Route Ack by ledger_id → Owner learned from Message frames; else broadcast.
+    async fn route_ack(
+        &self,
+        fr: &RawFrame,
+        boot_addr: &str,
+        owners: &OwnerConns,
+        boot_w: &SharedWrite,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
+        let ledger = body_u64(&fr.header.body, fields::LEDGER_ID).or_else(|| {
+            fr.header.body.as_ref().and_then(|b| {
+                b.get(fields::CUMULATIVE)
+                    .and_then(|c| c.get(fields::LEDGER_ID))
+                    .and_then(|v| v.as_u64())
+            })
+        });
+        let m = maps.lock().await;
+        if let Some(lc) = m.logical_consumers.get(&cid).cloned() {
+            drop(m);
+            if let Some(lid) = ledger {
+                let mapped = lc.ledger_owner.lock().get(&lid).cloned();
+                if let Some((url, upstream_id)) = mapped {
+                    let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
+                    return forward_to(owners, &url, &raw).await;
+                }
+            }
+            let parts: Vec<(String, u64)> = lc
+                .partitions
+                .lock()
+                .iter()
+                .map(|p| (p.owner_url.clone(), p.upstream_id))
+                .collect();
+            for (url, upstream_id) in parts {
+                let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
+                let _ = forward_to(owners, &url, &raw).await;
+            }
+            return Ok(());
+        }
+        let url = m.route_url(m.consumers.get(&cid), boot_addr);
+        drop(m);
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+    }
+
+    /// Admin GET partitions for logical topic (cached briefly; default 1 on failure).
+    async fn resolve_partition_n(&self, logical: &str) -> i32 {
+        if let Some((n, at)) = self.partition_n.lock().get(logical).cloned() {
+            if at.elapsed() < PARTITION_N_REFRESH {
+                return n;
+            }
+        }
+        let probes = self.roster.snapshot();
+        let n = fetch_partition_count(
+            &self.http,
+            &probes,
+            self.cfg.admin_port,
+            &self.cfg.auth_token,
+            logical,
+        )
+        .await;
+        self.partition_n
+            .lock()
+            .insert(logical.to_string(), (n, Instant::now()));
+        n
+    }
+
+    /// Drop cached partition counts (tests / force re-probe after ops scale).
+    pub fn invalidate_partition_n_cache(&self) {
+        self.partition_n.lock().clear();
+    }
+
+    /// Whether Send/Flow should run hot-expand now.
+    ///
+    /// Steps:
+    /// 1. If partition-N cache missing (invalidated) or cached N > open upstreams → yes.
+    /// 2. Else at most once per [`PARTITION_N_REFRESH`] (period fallback without watch).
+    fn should_expand_now(
+        &self,
+        logical: &str,
+        open_upstreams: usize,
+        last: &SyncMutex<Instant>,
+    ) -> bool {
+        let force = match self.partition_n.lock().get(logical) {
+            None => true,
+            Some((n, _)) if (*n as usize) > open_upstreams => true,
+            _ => false,
+        };
+        if force {
+            *last.lock() = Instant::now();
+            return true;
+        }
+        should_probe_expand(last)
+    }
+
+    /// Open new Owner upstreams when Admin N has grown (design/14 §3.1 add-partition).
+    ///
+    /// Steps:
+    /// 1. Probe current N (TTL cache).
+    /// 2. If N ≤ current upstream count, return.
+    /// 3. For each missing index: Lookup Owner → Producer open via round-trip → append.
+    async fn expand_logical_producer(
+        self: &Arc<Self>,
+        lp: &LogicalProducer,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let want = self.resolve_partition_n(&lp.logical_topic).await as usize;
         loop {
-            // Read a raw frame from the client.
-            let fr = read_raw_frame(&mut cr).await?;
-            match fr.header.type_.as_str() {
-                // Handle Lookup requests by forwarding to the bootstrap or client.
-                types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
-                // Handle Producer requests by forwarding to the appropriate Owner.
-                types::PRODUCER => {
-
-                    // Forward the Producer request to the appropriate Owner.
-                    self.forward_bound(
-                        &fr,
-                        &connect_body,
-                        &client_w,
-                        &owners,
-                        &maps,
-                        Binding::Producer,
-                    )
-                    .await?;
+            let i = {
+                let parts = lp.partitions.lock();
+                if parts.len() >= want {
+                    return Ok(());
                 }
-
-                // Handle Subscribe requests by forwarding to the appropriate Owner.
-                types::SUBSCRIBE => {
-
-                    // Forward the Subscribe request to the appropriate Owner.
-                    self.forward_bound(
-                        &fr,
-                        &connect_body,
-                        &client_w,
-                        &owners,
-                        &maps,
-                        Binding::Consumer,
-                    )
-                    .await?;
+                parts.len()
+            };
+            let phys = physical_topic_fqn(&lp.logical_topic, i as i32)
+                .ok_or_else(|| anyhow::anyhow!("bad topic {}", lp.logical_topic))?;
+            let url = self
+                .ensure_owner(&phys, connect_body, client_w, owners, maps)
+                .await?;
+            let upstream_id = self.alloc_owner_id();
+            let mut body = lp.open_body.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(fields::TOPIC.to_string(), json!(phys.clone()));
+                obj.insert(fields::PRODUCER_ID.to_string(), json!(upstream_id));
+            }
+            let req_id = self.alloc_req_id();
+            let resp = self
+                .owner_round_trip(
+                    owners,
+                    &url,
+                    &hdr(types::PRODUCER, req_id, Some(body)),
+                    &[],
+                )
+                .await?;
+            if !control_ok(&resp, types::PRODUCER_SUCCESS) {
+                tracing::warn!(
+                    topic=%phys,
+                    got=%resp.header.type_,
+                    broker_err=?resp.header.broker_err,
+                    "hot-expand producer open failed"
+                );
+                return Ok(());
+            }
+            {
+                let mut parts = lp.partitions.lock();
+                if parts.len() == i {
+                    parts.push(PartitionUpstream {
+                        physical_topic: phys,
+                        owner_url: url,
+                        upstream_id,
+                    });
+                    tracing::info!(
+                        logical=%lp.logical_topic,
+                        partition=i,
+                        "proxy hot-expanded producer upstream"
+                    );
                 }
-
-                // Handle Send / BatchSend by forwarding to the bound Owner.
-                types::SEND | types::BATCH_SEND => {
-                    let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
-                    let url = {
-                        let m = maps.lock().await;
-                        m.route_url(m.producers.get(&pid), &boot_addr)
-                    };
-                    write_to_owner_or_boot(&owners, &boot_w, &url, &boot_addr, &fr.raw).await?;
-                }
-
-                // Handle Flow/Ack/AckCumulative requests by forwarding to the appropriate Owner.
-                types::FLOW | types::ACK | types::ACK_CUMULATIVE => {
-                    let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
-                    let url = {
-                        let m = maps.lock().await;
-                        m.route_url(m.consumers.get(&cid), &boot_addr)
-                    };
-                    write_to_owner_or_boot(&owners, &boot_w, &url, &boot_addr, &fr.raw).await?;
-                }
-                _ => write_locked(&boot_w, &fr.raw).await?,
             }
         }
     }
 
-    /// Ensure an Owner connection for the frame's topic, bind ids, then forward raw bytes.
-    ///
-    /// Steps:
-    /// 1. `ensure_owner` for the frame topic (Lookup + open Owner conn if needed).
-    /// 2. Bind producer or consumer id → Owner URL in session maps.
-    /// 3. Forward the original raw frame bytes to that Owner write half.
+    /// Open new Subscribe upstreams when Admin N has grown.
+    async fn expand_logical_consumer(
+        self: &Arc<Self>,
+        lc: &LogicalConsumer,
+        connect_body: &Option<Value>,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let want = self.resolve_partition_n(&lc.logical_topic).await as usize;
+        loop {
+            let i = {
+                let parts = lc.partitions.lock();
+                if parts.len() >= want {
+                    return Ok(());
+                }
+                parts.len()
+            };
+            let phys = physical_topic_fqn(&lc.logical_topic, i as i32)
+                .ok_or_else(|| anyhow::anyhow!("bad topic {}", lc.logical_topic))?;
+            let url = self
+                .ensure_owner(&phys, connect_body, client_w, owners, maps)
+                .await?;
+            let upstream_id = self.alloc_owner_id();
+            let mut body = lc.open_body.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(fields::TOPIC.to_string(), json!(phys.clone()));
+                obj.insert(fields::CONSUMER_ID.to_string(), json!(upstream_id));
+            }
+            let req_id = self.alloc_req_id();
+            let resp = self
+                .owner_round_trip(
+                    owners,
+                    &url,
+                    &hdr(types::SUBSCRIBE, req_id, Some(body)),
+                    &[],
+                )
+                .await?;
+            if !control_ok(&resp, types::SUBSCRIBE_SUCCESS) {
+                tracing::warn!(
+                    topic=%phys,
+                    got=%resp.header.type_,
+                    broker_err=?resp.header.broker_err,
+                    "hot-expand subscribe open failed"
+                );
+                return Ok(());
+            }
+            {
+                let mut parts = lc.partitions.lock();
+                if parts.len() == i {
+                    parts.push(PartitionUpstream {
+                        physical_topic: phys,
+                        owner_url: url,
+                        upstream_id,
+                    });
+                    tracing::info!(
+                        logical=%lc.logical_topic,
+                        partition=i,
+                        "proxy hot-expanded consumer upstream"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ensure Owner, bind ids, forward raw (physical / single-owner path).
     async fn forward_bound(
         self: &Arc<Self>,
         fr: &RawFrame,
@@ -526,11 +1090,9 @@ impl Proxy {
             .ensure_owner(&topic, connect_body, client_w, owners, maps)
             .await?;
         {
-            // Lock the session maps and bind the producer or consumer id to the Owner URL.
             let mut m = maps.lock().await;
             match binding {
                 Binding::Producer => {
-                    // Bind the producer id to the Owner URL in the session maps.
                     m.bind_topic(
                         topic,
                         url.clone(),
@@ -539,7 +1101,6 @@ impl Proxy {
                     );
                 }
                 Binding::Consumer => {
-                    // Bind the consumer id to the Owner URL in the session maps.
                     m.bind_topic(
                         topic,
                         url.clone(),
@@ -549,47 +1110,9 @@ impl Proxy {
                 }
             }
         }
-        // Forward the raw frame to the Owner connection.
         forward_to(owners, &url, &fr.raw).await
     }
 
-    /// Serve Lookup from cache / singleflight waiters, or forward to bootstrap.
-    ///
-    /// Steps:
-    /// 1. If cache hit, synthesize `LookupResponse` to the client and return.
-    /// 2. `begin_inflight`: leaders fall through; joiners wait then retry cache.
-    /// 3. Forward the original Lookup raw frame to bootstrap (response path caches).
-    async fn handle_lookup(
-        &self,
-        fr: &RawFrame,
-        boot_w: &SharedWrite,
-        client_w: &SharedWrite,
-    ) -> anyhow::Result<()> {
-        let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
-        if let Some(url) = self.lookup.get(&topic) {
-            return reply_lookup(client_w, fr.header.request_id, &topic, &url).await;
-        }
-
-        match self.lookup.begin_inflight(&topic) {
-            Ok(_) => {
-                // Lead: forward Lookup to bootstrap; response path finishes inflight.
-            }
-            Err(waiter) => {
-                waiter.notified().await;
-                if let Some(url) = self.lookup.get(&topic) {
-                    return reply_lookup(client_w, fr.header.request_id, &topic, &url).await;
-                }
-            }
-        }
-        write_locked(boot_w, &fr.raw).await
-    }
-
-    /// Resolve topic Owner and open a session Owner connection if missing.
-    ///
-    /// Steps:
-    /// 1. If session already maps topic → URL and the Owner conn exists, return it.
-    /// 2. Otherwise `lookup_owner` (cache / singleflight / dedicated Lookup).
-    /// 3. `open_owner_if_needed`, record topic → URL, return URL.
     async fn ensure_owner(
         self: &Arc<Self>,
         topic: &str,
@@ -613,12 +1136,6 @@ impl Proxy {
         Ok(url)
     }
 
-    /// Short-lived bootstrap path for Owner resolution (keeps client stream clean).
-    ///
-    /// Steps:
-    /// 1. Return immediately on cache hit.
-    /// 2. Leaders: `fetch_owner` then `finish_inflight`.
-    /// 3. Joiners: poll cache until notified or 3s timeout.
     async fn lookup_owner(
         &self,
         topic: &str,
@@ -652,12 +1169,6 @@ impl Proxy {
         }
     }
 
-    /// Connect + Lookup on a dedicated bootstrap socket; cache the Owner URL.
-    ///
-    /// Steps:
-    /// 1. Dial bootstrap and send `Connect` (reuse client auth body when present).
-    /// 2. Send `Lookup` for `topic` and require `LookupResponse`.
-    /// 3. `ingest_lookup` into cache → return cached `brokerUrl`.
     async fn fetch_owner(
         &self,
         topic: &str,
@@ -698,13 +1209,7 @@ impl Proxy {
             .ok_or_else(|| anyhow::anyhow!("lookup returned empty brokerUrl for {topic}"))
     }
 
-    /// Open a Connect'd Owner connection and pump responses back to the client.
-    ///
-    /// Steps:
-    /// 1. No-op if an Owner write half for `url` already exists.
-    /// 2. Dial Owner, send `Connect`, fail on `AuthFailed`.
-    /// 3. Spawn a reader that binds ProducerSuccess/SubscribeSuccess ids, invalidates
-    ///    on `NotOwner`, and mirrors every frame to the client; insert write half.
+    /// Open Owner connection; reader intercepts pending request_ids, tracks Message ledgers.
     async fn open_owner_if_needed(
         self: &Arc<Self>,
         url: &str,
@@ -719,6 +1224,8 @@ impl Proxy {
         let stream = self.dial(url).await?;
         let (r, w) = stream.into_split();
         let write = Arc::new(Mutex::new(w));
+        let pending: Arc<SyncMutex<HashMap<u64, oneshot::Sender<RawFrame>>>> =
+            Arc::new(SyncMutex::new(HashMap::new()));
         let mut r = BufReader::new(r);
         {
             let mut wg = write.lock().await;
@@ -748,9 +1255,15 @@ impl Proxy {
         let owners_c = Arc::clone(owners);
         let maps_c = Arc::clone(maps);
         let proxy = Arc::clone(self);
+        let pending_c = Arc::clone(&pending);
         tokio::spawn(async move {
             let mut r = r;
             while let Ok(fr) = read_raw_frame(&mut r).await {
+                // Deliver to control waiter without mirroring to client.
+                if let Some(tx) = pending_c.lock().remove(&fr.header.request_id) {
+                    let _ = tx.send(fr);
+                    continue;
+                }
                 match fr.header.type_.as_str() {
                     types::PRODUCER_SUCCESS => {
                         if let Some(pid) = body_u64(&fr.header.body, fields::PRODUCER_ID) {
@@ -762,6 +1275,70 @@ impl Proxy {
                             maps_c.lock().await.consumers.insert(cid, url_owned.clone());
                         }
                     }
+                    types::MESSAGE => {
+                        let upstream_cid =
+                            body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
+                        let lid = body_u64(&fr.header.body, fields::LEDGER_ID);
+                        let m = maps_c.lock().await;
+                        let mut client_cid = None;
+                        for lc in m.logical_consumers.values() {
+                            let hit = lc
+                                .partitions
+                                .lock()
+                                .iter()
+                                .any(|p| p.upstream_id == upstream_cid);
+                            if hit {
+                                if let Some(lid) = lid {
+                                    lc.ledger_owner
+                                        .lock()
+                                        .insert(lid, (url_owned.clone(), upstream_cid));
+                                }
+                                client_cid = Some(lc.client_id);
+                                break;
+                            }
+                        }
+                        drop(m);
+                        let out = if let Some(cid) = client_cid.filter(|&id| id != 0) {
+                            rewrite_u64_field(&fr, fields::CONSUMER_ID, cid)
+                                .unwrap_or_else(|_| fr.raw.clone())
+                        } else {
+                            fr.raw.clone()
+                        };
+                        if write_locked(&cw, &out).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    types::SEND_RECEIPT => {
+                        let upstream_pid =
+                            body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
+                        let m = maps_c.lock().await;
+                        let mut client_pid = None;
+                        for lp in m.logical_producers.values() {
+                            if lp
+                                .partitions
+                                .lock()
+                                .iter()
+                                .any(|p| p.upstream_id == upstream_pid)
+                            {
+                                client_pid = Some(lp.client_id);
+                                break;
+                            }
+                        }
+                        drop(m);
+                        let out = if let Some(pid) = client_pid.filter(|&id| id != 0) {
+                            rewrite_u64_field(&fr, fields::PRODUCER_ID, pid)
+                                .unwrap_or_else(|_| fr.raw.clone())
+                        } else {
+                            fr.raw.clone()
+                        };
+                        if write_locked(&cw, &out).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Fire-and-forget Ack (request_id 0) has no client waiter; drop twin frames.
+                    types::ACK_RESPONSE if fr.header.request_id == 0 => continue,
                     _ => {}
                 }
                 if is_not_owner(&fr) {
@@ -776,32 +1353,59 @@ impl Proxy {
             owners_c.lock().await.remove(&url_owned);
         });
 
-        owners.lock().await.insert(url.to_string(), write);
+        owners.lock().await.insert(
+            url.to_string(),
+            OwnerConn {
+                write,
+                pending,
+            },
+        );
         Ok(())
+    }
+
+    /// Send a control frame on an Owner connection and wait for the matching response.
+    async fn owner_round_trip(
+        &self,
+        owners: &OwnerConns,
+        url: &str,
+        header: &Header,
+        payload: &[u8],
+    ) -> anyhow::Result<RawFrame> {
+        let (write, pending) = {
+            let g = owners.lock().await;
+            let oc = g
+                .get(url)
+                .ok_or_else(|| anyhow::anyhow!("missing owner conn {url}"))?;
+            (Arc::clone(&oc.write), Arc::clone(&oc.pending))
+        };
+        let (tx, rx) = oneshot::channel();
+        pending.lock().insert(header.request_id, tx);
+        {
+            let mut w = write.lock().await;
+            write_frame(&mut *w, header, payload).await?;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(fr)) => Ok(fr),
+            Ok(Err(_)) => Err(anyhow::anyhow!("owner round-trip canceled")),
+            Err(_) => {
+                pending.lock().remove(&header.request_id);
+                Err(anyhow::anyhow!("owner round-trip timeout"))
+            }
+        }
     }
 }
 
-/// Whether a binding frame is `Producer` or `Subscribe`.
 enum Binding {
     Producer,
     Consumer,
 }
 
-/// Write raw bytes under the shared write-half mutex.
-///
-/// Steps: lock write half → `write_raw` → unlock.
 async fn write_locked(w: &SharedWrite, raw: &[u8]) -> anyhow::Result<()> {
     let mut wg = w.lock().await;
     write_raw(&mut *wg, raw).await?;
     Ok(())
 }
 
-/// Write to the Owner connection when available; otherwise fall back to bootstrap.
-///
-/// Steps:
-/// 1. If an Owner write half exists for `url`, write there (even when `url == boot_addr`).
-///    Producer/Subscribe bind on the Owner session; bootstrap is a different TCP conn.
-/// 2. Otherwise write to the bootstrap connection.
 async fn write_to_owner_or_boot(
     owners: &OwnerConns,
     boot_w: &SharedWrite,
@@ -809,31 +1413,22 @@ async fn write_to_owner_or_boot(
     _boot_addr: &str,
     raw: &[u8],
 ) -> anyhow::Result<()> {
-    if let Some(w) = owners.lock().await.get(url).cloned() {
-        return write_locked(&w, raw).await;
+    if let Some(oc) = owners.lock().await.get(url) {
+        return write_locked(&oc.write, raw).await;
     }
     write_locked(boot_w, raw).await
 }
 
-/// Forward raw bytes to a required Owner connection (error if missing).
-///
-/// Steps: lock owners → clone write half for `url` → `write_locked`.
 async fn forward_to(owners: &OwnerConns, url: &str, raw: &[u8]) -> anyhow::Result<()> {
     let w = owners
         .lock()
         .await
         .get(url)
-        .cloned()
+        .map(|oc| Arc::clone(&oc.write))
         .ok_or_else(|| anyhow::anyhow!("missing owner conn {url}"))?;
     write_locked(&w, raw).await
 }
 
-/// Cache `brokerUrl` from a LookupResponse and finish any inflight waiters.
-///
-/// Steps:
-/// 1. Read `topic` (and optional non-empty `brokerUrl`) from the body.
-/// 2. On non-empty URL, `put` into the lookup cache.
-/// 3. `finish_inflight` for the topic so singleflight waiters wake.
 fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
     let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
     if let Some(url) = body_str(&fr.header.body, fields::BROKER_URL) {
@@ -844,17 +1439,55 @@ fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
     cache.finish_inflight(&topic);
 }
 
-/// Detect `NotOwner` from header `broker_err` or body `code`.
-///
-/// Steps: compare `broker_err` and body `code` against [`err::NOT_OWNER`].
+/// Re-encode LookupResponse so `brokerUrl` is the Proxy entry (never a Broker).
+fn rewrite_lookup_raw(fr: &RawFrame, proxy_url: &str) -> anyhow::Result<Vec<u8>> {
+    let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
+    let mut h = fr.header.clone();
+    h.body = Some(json!({
+        (fields::TOPIC): topic,
+        (fields::BROKER_URL): proxy_url,
+    }));
+    Ok(encode(&h, &fr.payload)?)
+}
+
 fn is_not_owner(fr: &RawFrame) -> bool {
     fr.header.broker_err.as_deref() == Some(err::NOT_OWNER)
         || body_str(&fr.header.body, fields::CODE).as_deref() == Some(err::NOT_OWNER)
 }
 
-/// Synthesize a cache-hit `LookupResponse` back to the client.
-///
-/// Steps: lock client write → emit `LookupResponse` with `topic` + `brokerUrl`.
+/// Whether this Send/Flow should run a hot-expand N probe (at most once per TTL).
+fn should_probe_expand(last: &SyncMutex<Instant>) -> bool {
+    let mut g = last.lock();
+    if g.elapsed() < PARTITION_N_REFRESH {
+        return false;
+    }
+    *g = Instant::now();
+    true
+}
+
+/// True when control response type matches and `broker_err` is absent/OK.
+fn control_ok(fr: &RawFrame, expect_type: &str) -> bool {
+    if fr.header.type_ != expect_type {
+        return false;
+    }
+    match fr.header.broker_err.as_deref() {
+        None => true,
+        Some("") | Some(err::OK) => true,
+        Some(_) => false,
+    }
+}
+
+/// Re-encode a frame with one u64 body field replaced (producer/consumer id remap).
+fn rewrite_u64_field(fr: &RawFrame, key: &str, id: u64) -> anyhow::Result<Vec<u8>> {
+    let mut h = fr.header.clone();
+    let mut body = h.body.clone().unwrap_or_else(|| json!({}));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(key.to_string(), json!(id));
+    }
+    h.body = Some(body);
+    Ok(encode(&h, &fr.payload)?)
+}
+
 async fn reply_lookup(
     client_w: &SharedWrite,
     request_id: u64,
@@ -875,9 +1508,6 @@ async fn reply_lookup(
     Ok(())
 }
 
-/// Build a minimal wire [`Header`] (no correlation / broker_err).
-///
-/// Steps: fill `type_`, `request_id`, and optional JSON `body`.
 fn hdr(type_: &str, request_id: u64, body: Option<Value>) -> Header {
     Header {
         type_: type_.into(),
@@ -888,9 +1518,6 @@ fn hdr(type_: &str, request_id: u64, body: Option<Value>) -> Header {
     }
 }
 
-/// Read a string field from an optional JSON body.
-///
-/// Steps: get `key` → require string → clone to owned `String`.
 fn body_str(body: &Option<Value>, key: &str) -> Option<String> {
     body.as_ref()
         .and_then(|b| b.get(key))
@@ -898,9 +1525,6 @@ fn body_str(body: &Option<Value>, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Read a u64 field from an optional JSON body.
-///
-/// Steps: get `key` → require u64 → return value.
 fn body_u64(body: &Option<Value>, key: &str) -> Option<u64> {
     body.as_ref()
         .and_then(|b| b.get(key))

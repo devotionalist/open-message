@@ -231,6 +231,11 @@ loop:
 
 All four modes are **fully delivered**; M1/M2 Dispatcher reserves `mode` and fills by milestone; not removed from scope.
 
+### 9.1 Implementation notes (Broker)
+
+- Dispatcher prefetch of managed-ledger entries is bounded (default 32, `OM_DISPATCH_PREFETCH`), matching the produce pipeline so consume does not wait one Bookie Read RTT per message.
+- OL reads use async `read_entry_async` (same path as `append_entry_async`); the consume hot path must not `spawn_blocking` a sync read.
+
 ## 10. Invariants
 
 1. Under the same subscription, successful delivery semantics for the same MessageID: Shared/Key_Shared may redeliver before ack; after ack, no further delivery (happy path).  

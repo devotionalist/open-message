@@ -66,11 +66,12 @@ Applications should depend only on:
 
 | Item | Convention summary |
 |---|---|
-| Entry | **Production default via Proxy** (single service URL); direct Broker only for intranet/dev |
+| Entry | **Must use Proxy** (single service URL); user **must not** dial Broker data plane |
 | Lookup | Address changes via Lookup / SDK auto-refresh; do not hardcode Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`; BatchSend Receipt same entry + `batchIndex` |
 | Produce backpressure | `maxPending`; full → block or fail (SDK configurable); BatchSend uses **1** slot |
-| Client batching | `BatchSend` (many messages, one entry); SDK may linger; see [produce](../../usage/user/produce.md) |
+| Client batching | `BatchSend` **on by default** (many messages, one entry); must opt out for single `Send`; see [produce](../../usage/user/produce.md) |
+| Partitioned topics | Default N=1; Admin may increase N; apps use logical names only (routing in Proxy); no global order across partitions |
 | Consume backpressure | `Flow(permits)`; no permits → no push |
 | Subscription modes | Exclusive / Failover / Shared / Key_Shared |
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
@@ -91,6 +92,7 @@ Once implemented, SDKs must satisfy (write into user docs “default behavior”
 4. No Receipt: do not callback business “success”
 5. Idempotency: explicit enable; requires stable producer_name + monotonic sequence_id
 6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual
+7. Produce batching: BatchSend on by default; single Send only when DisableBatching / disable_batching is set
 ```
 
 Bare protocol clients without default retry must be marked “advanced / bring your own retry” in docs.

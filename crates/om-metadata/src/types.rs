@@ -101,6 +101,17 @@ pub struct IdemValue {
     pub receipts: std::collections::HashMap<String, MsgId>,
 }
 
+/// Topic partition metadata for a logical base topic (design/05; Admin PUT/GET partitions).
+///
+/// Every logical topic has `partitions >= 1`. Physical ML names are always
+/// `{logical}-partition-{0..n-1}` (there is no separate "non-partitioned" physical name).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionMetaValue {
+    /// Number of physical partitions (`{topic}-partition-{0..n-1}`); minimum 1.
+    pub partitions: i32,
+}
+
 /// Topic schema registry value (design/02 SchemaStore; Admin register/get).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

@@ -102,7 +102,7 @@ Four goals: [34](./34-architecture-goals.md).
 | Stage | Allowed | Still must be production grade |
 |---|---|---|
 | **M0** | Stubs, local unit tests | Contract and ban wording; do not label stubs as production |
-| **M1** | Qa=1, direct debug, partial runbooks | Design+test+honest user semantics for claimed capabilities; Drain path design complete |
+| **M1** | Qa=1, partial runbooks; protocol self-test on fixtures | Design+test+honest user semantics for claimed capabilities; Drain path design complete; **user entry locked to Proxy** |
 | **M2** | Some Standby not yet up | Proxy, same-Owner idempotency, semi-auto LoadManager, reconciliation draft→executable; ops alert→runbook chain |
 | **M3** | — | Four subscriptions, AR, Standby, Offload, cross-failover idempotency, Backup drills |
 | **Claim production HA** | — | [28 §7](./28-design-audit-requirements.md) all items + six-role [36] this table signed |

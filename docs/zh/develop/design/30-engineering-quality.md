@@ -25,7 +25,7 @@
 - Meta 写 QPS ≪ 消息 QPS（owner 缓存 + cursor **合并刷盘**）。  
 - 单 OPEN ledger：**单 writer**；吞吐受 1 Broker 核 + Qw journal 限制；水平扩展靠 **partition × bundle**。  
 - Append：并行写 Qw、等 Qa；pipeline 允许多 in-flight，**LAC/Receipt 连续释放**。  
-- 读：EntryCache 优先；禁止热路径全表扫 Meta。
+- 读：EntryCache 优先；禁止热路径全表扫 Meta。Dispatcher 有界预取 + 异步 ReadEntry，避免每条消费串行等 Bookie RTT。
 
 ### 1.2 实现必须做
 

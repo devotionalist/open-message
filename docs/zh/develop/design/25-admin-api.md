@@ -31,8 +31,10 @@
 | `DELETE /admin/v1/tenants/{t}` | 删租户（有下属 ns/topic 时 409；`?force=true` 级联） |
 | `PUT .../namespaces/{tenant}/{ns}` | 策略：persistence E/Qw/Qa、retention、quota（Namespace 挂在租户下） |
 | `DELETE .../namespaces/{tenant}/{ns}` | 删 ns（有 topic/ownership 时 409；`?force=true` 级联） |
-| `PUT .../topics/{topic}` | 建逻辑 topic / partitions |
-| `DELETE .../topics/{topic}` | 关闭写 → 等 cursor → trim → 删 Index |
+| `PUT .../topics/{topic}` | 建逻辑 topic（默认 N=1，物理 `{topic}-partition-0`） |
+| `PUT .../topics/{topic}/partitions?n=N` | 持久化分区元数据并 ensure `{topic}-partition-{0..N-1}`（N≥1）；禁止缩小 N |
+| `GET .../topics/{topic}/partitions` | 读分区数 `{ "partitions": N }`（缺省/未写 meta 为 `1`） |
+| `DELETE .../topics/{topic}` | 删逻辑 topic 下全部物理分区 Index，并清 `part/`；也可直接删 `{topic}-partition-{i}` |
 | `GET .../topics/{topic}/stats` | 吞吐摘要、积压、owner、链长（不含全量 ledger 列表） |
 | `GET .../topics/{topic}/internalStats` | 单 topic 有序 `ledgers[]`（Pulsar stats-internal；按需） |
 | `GET .../brokers` | NodeStore 列表 |
@@ -98,7 +100,7 @@ BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
 | `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership） |
 | `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index；链非空须 `.../force` 或先 trim） |
-| Topic partitions ensure / orphan reconcile | **已实现** |
+| Topic partitions ensure / GET meta / orphan reconcile | **已实现**（Meta `part/`；PUT 禁 shrink） |
 | `GET .../topics/{topic}/stats` | **已实现**（owner + 链长 + open LAC + 本地 load；非完整吞吐直方图；**不含**全量 `ledgerIds`） |
 | `GET .../topics/{topic}/internalStats` | **已实现**（按需返回有序 `ledgers[]`；entries/size 待 OL 暴露） |
 | `GET /api/v1/catalog` topics | **摘要**：`ledgerCount` + `openLedgerId`（对齐 Pulsar list，不内嵌全链） |

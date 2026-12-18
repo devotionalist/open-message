@@ -8,6 +8,7 @@
 
 use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
+use futures::future::join_all;
 use om_metadata::Position;
 use om_wire::modes;
 use parking_lot::Mutex;
@@ -15,6 +16,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Default prefetched ledger entries per dispatcher when `OM_DISPATCH_PREFETCH` is unset.
+const DEFAULT_DISPATCH_PREFETCH: usize = 32;
+
+fn dispatch_prefetch_depth() -> usize {
+    std::env::var(broker_env::DISPATCH_PREFETCH)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_DISPATCH_PREFETCH)
+}
+
+/// Next `(ledger_id, entry_id)` to fetch after `fetch` / `started`.
+fn next_fetch_ids(fetch: &Position, started: bool, ids: &[u64]) -> Option<(u64, u64)> {
+    if ids.is_empty() {
+        return None;
+    }
+    if !started {
+        return Some((ids[0], 0));
+    }
+    if fetch.entry_id < 0 {
+        return Some((fetch.ledger_id.max(ids[0]), 0));
+    }
+    Some((fetch.ledger_id, (fetch.entry_id + 1) as u64))
+}
 
 /// One message handed to a consumer's delivery channel (wire `Message` payload).
 ///
@@ -83,6 +109,11 @@ struct DispState {
     /// Subscription read head (markDelete); next dispatch is after this position.
     read_head: Position,
     read_started: bool,
+    /// Last ledger position successfully read into [`Self::prefetch`] (may lead `read_head`).
+    fetch_head: Position,
+    fetch_started: bool,
+    /// Prefetched ledger entries not yet handed to a consumer (FIFO).
+    prefetch: std::collections::VecDeque<Delivered>,
     /// Nack / ackTimeout redelivery queue (front first).
     redelivery: std::collections::VecDeque<Delivered>,
     /// Remaining sub-messages from a packed entry already advanced past `read_head`.
@@ -174,6 +205,8 @@ pub struct Dispatcher {
     stopped: std::sync::atomic::AtomicBool,
     /// When set, Shared/Key_Shared pending older than this is redelivered (design 18 ackTimeout).
     ack_timeout: Option<Duration>,
+    /// Max ledger entries held in the prefetch queue (pipeline depth).
+    prefetch_depth: usize,
 }
 
 impl Dispatcher {
@@ -202,12 +235,19 @@ impl Dispatcher {
                     entry_id: -1,
                 },
                 read_started: false,
+                fetch_head: Position {
+                    ledger_id: 0,
+                    entry_id: -1,
+                },
+                fetch_started: false,
+                prefetch: std::collections::VecDeque::new(),
                 redelivery: std::collections::VecDeque::new(),
                 batch_tail: std::collections::VecDeque::new(),
             }),
             notify: tokio::sync::Notify::new(),
             stopped: std::sync::atomic::AtomicBool::new(false),
             ack_timeout: ack_timeout_from_env(),
+            prefetch_depth: dispatch_prefetch_depth(),
         });
         let d2 = Arc::clone(&d);
         tokio::spawn(async move { d2.loop_run().await });
@@ -222,15 +262,19 @@ impl Dispatcher {
     /// Purpose: Seed the read head from CursorStore `markDelete` (Subscribe path).
     ///
     /// Steps:
-    /// 1. Under lock, set `read_head = mark` and `read_started = true` so the next
-    ///    entry is strictly after `mark` (entry_id+1, or ledger roll).
-    /// 2. Wake the loop.
+    /// 1. Under lock, set `read_head` / `fetch_head` to `mark` and both started flags
+    ///    so the next entry is strictly after `mark` (entry_id+1, or ledger roll).
+    /// 2. Drop any stale prefetch (subscription restore must not deliver past mark).
+    /// 3. Wake the loop.
     ///
     /// Call once when the subscription runtime is created / restored.
     pub fn seed_read_head(&self, mark: Position) {
         let mut st = self.state.lock();
-        st.read_head = mark;
+        st.read_head = mark.clone();
         st.read_started = true;
+        st.fetch_head = mark;
+        st.fetch_started = true;
+        st.prefetch.clear();
         drop(st);
         self.notify.notify_one();
     }
@@ -243,11 +287,7 @@ impl Dispatcher {
     /// 3. Else push onto the redelivery deque and wake the loop.
     ///
     /// Returns `Ok(())` when queued; `Err(Delivered)` when the caller should DLQ.
-    pub fn nack_redeliver(
-        &self,
-        mut d: Delivered,
-        max_redeliveries: u32,
-    ) -> Result<(), Delivered> {
+    pub fn nack_redeliver(&self, mut d: Delivered, max_redeliveries: u32) -> Result<(), Delivered> {
         d.redelivery = d.redelivery.saturating_add(1);
         if d.redelivery > max_redeliveries {
             return Err(d);
@@ -346,8 +386,21 @@ impl Dispatcher {
     /// Hot path: memory only so Shared ack QPS does not become Meta QPS.
     pub fn ack_individual_pending(&self, pos: Position) {
         let mut st = self.state.lock();
-        st.pending
-            .remove(&(pos.ledger_id, pos.entry_id as u64));
+        st.pending.remove(&(pos.ledger_id, pos.entry_id as u64));
+    }
+
+    /// Purpose: Clear Shared/Key_Shared pending entries up to a cumulative ack position.
+    ///
+    /// Steps:
+    /// 1. Under the state lock, drop every `(ledger, entry)` that is not strictly after `pos`
+    ///    (see [`retain_pending_after_cumulative`]).
+    /// 2. Durable Meta write is **not** done here — caller enqueues [`CursorFlusher`].
+    ///
+    /// Design 18 prefers individual ack for Shared; clearing on cumulative still prevents
+    /// ackTimeout redelivery when a client sends only cumulative frames.
+    pub fn ack_cumulative_pending(&self, pos: Position) {
+        let mut st = self.state.lock();
+        retain_pending_after_cumulative(&mut st.pending, &pos);
     }
 
     /// Purpose: Background loop that drains available entries until stopped.
@@ -355,7 +408,7 @@ impl Dispatcher {
     /// Steps:
     /// 1. Wake on 500ms tick or [`Self::poke`] / flow / produce notify.
     /// 2. Sweep Shared/Key_Shared ackTimeout pending into the redelivery queue.
-    /// 3. Dispatch until no more work.
+    /// 3. Prefetch ledger entries up to [`Self::prefetch_depth`], then dispatch until idle.
     async fn loop_run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
@@ -367,6 +420,9 @@ impl Dispatcher {
                 break;
             }
             self.sweep_ack_timeout().await;
+            // Drain already-prefetched entries before waiting on the next OL read window.
+            while self.dispatch_one().await {}
+            self.fill_prefetch().await;
             while self.dispatch_one().await {}
         }
     }
@@ -420,7 +476,8 @@ impl Dispatcher {
     ///
     /// Steps:
     /// 1. Under lock, ensure consumers exist and at least one has permits.
-    /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else read next ledger entry.
+    /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else pop a prefetched ledger entry
+    ///    (filling the prefetch window first when empty).
     /// 3. If ledger/redelivery payload is `OMB1`-packed, expand: deliver first, queue rest on `batch_tail`.
     /// 4. Advance `read_head` when taking a new ledger entry (before draining `batch_tail`).
     /// 5. Pick consumer (Key_Shared hashes the **first** sub-message body); decrement permit.
@@ -460,54 +517,17 @@ impl Dispatcher {
             st.batch_tail.pop_front()
         } {
             (d, DispatchSrc::BatchTail)
+        } else if let Some(d) = {
+            let mut st = self.state.lock();
+            st.prefetch.pop_front()
+        } {
+            (d, DispatchSrc::Ledger)
         } else {
-            let (read, started) = {
-                let st = self.state.lock();
-                (st.read_head.clone(), st.read_started)
+            self.fill_prefetch().await;
+            let Some(d) = self.state.lock().prefetch.pop_front() else {
+                return false;
             };
-            let ids = match self.ml.ledger_ids().await {
-                Ok(ids) if !ids.is_empty() => ids,
-                _ => return false,
-            };
-            let (mut lid, mut eid) = if !started {
-                (ids[0], 0u64)
-            } else if read.entry_id < 0 {
-                (read.ledger_id.max(ids[0]), 0u64)
-            } else {
-                (read.ledger_id, (read.entry_id + 1) as u64)
-            };
-            let payload = match self.ml.read_entry(lid, eid).await {
-                Ok(p) => p,
-                Err(_) => {
-                    let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
-                    let past = last >= 0 && (eid as i64) > last;
-                    if !past {
-                        return false;
-                    }
-                    let Some(i) = ids.iter().position(|id| *id == lid) else {
-                        return false;
-                    };
-                    if i + 1 >= ids.len() {
-                        return false;
-                    }
-                    lid = ids[i + 1];
-                    eid = 0;
-                    match self.ml.read_entry(lid, eid).await {
-                        Ok(p) => p,
-                        Err(_) => return false,
-                    }
-                }
-            };
-            (
-                Delivered {
-                    ledger_id: lid,
-                    entry_id: eid,
-                    payload,
-                    redelivery: 0,
-                    batch_index: None,
-                },
-                DispatchSrc::Ledger,
-            )
+            (d, DispatchSrc::Ledger)
         };
 
         // Expand packed ledger/redelivery payloads once (batch_tail items are already single msgs).
@@ -615,6 +635,134 @@ impl Dispatcher {
         let _ = tx.send(d).await;
         true
     }
+
+    /// Purpose: Fill [`DispState::prefetch`] with concurrent OL reads up to [`Self::prefetch_depth`].
+    ///
+    /// Steps:
+    /// 1. Snapshot fetch cursor and current prefetch length; return when already full.
+    /// 2. Cap the window by LAC / last entry id so we never ReadEntry past the confirmed tail.
+    /// 3. `join_all` [`ManagedLedger::read_entry`] for that window (async bookie reads).
+    /// 4. Push successes in entry order and advance `fetch_head`. Stop at the first miss.
+    /// 5. When the fetch cursor is past LAC, roll only if a successor ledger exists; otherwise wait.
+    ///
+    /// Does not deliver to consumers; [`Self::dispatch_one`] pops the queue. Prefetch may run
+    /// with zero permits so Flow credit can be served from memory. No-op when no consumer is attached.
+    async fn fill_prefetch(&self) {
+        loop {
+            let (started, fetch, have) = {
+                let st = self.state.lock();
+                if st.is_empty() {
+                    return;
+                }
+                (st.fetch_started, st.fetch_head.clone(), st.prefetch.len())
+            };
+            if have >= self.prefetch_depth {
+                return;
+            }
+            let need = self.prefetch_depth - have;
+            let mut ids = match self.ml.ledger_ids().await {
+                Ok(ids) if !ids.is_empty() => ids,
+                _ => return,
+            };
+            let Some((lid, eid)) = next_fetch_ids(&fetch, started, &ids) else {
+                return;
+            };
+            let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+            if last < 0 || (eid as i64) > last {
+                // Past this ledger's confirmed tail: advance only when a successor exists.
+                if let Some((nlid, neid)) = self.next_ledger_after_miss(lid, eid, &mut ids).await {
+                    let mut st = self.state.lock();
+                    st.fetch_head = Position {
+                        ledger_id: nlid,
+                        entry_id: neid as i64 - 1,
+                    };
+                    st.fetch_started = true;
+                    continue;
+                }
+                return;
+            }
+            let room_in_ledger = (last as u64).saturating_sub(eid).saturating_add(1) as usize;
+            let take = need.min(room_in_ledger).max(1);
+            let mut batch = Vec::with_capacity(take);
+            for i in 0..take {
+                batch.push((lid, eid + i as u64));
+            }
+            let reads = batch.iter().map(|&(l, e)| {
+                let ml = Arc::clone(&self.ml);
+                async move {
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        ml.read_entry(l, e),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("read timeout")));
+                    (l, e, res)
+                }
+            });
+            let results = join_all(reads).await;
+            let mut progressed = false;
+            for (lid, eid, res) in results {
+                match res {
+                    Ok(payload) => {
+                        let mut st = self.state.lock();
+                        st.prefetch.push_back(Delivered {
+                            ledger_id: lid,
+                            entry_id: eid,
+                            payload,
+                            redelivery: 0,
+                            batch_index: None,
+                        });
+                        st.fetch_head = Position {
+                            ledger_id: lid,
+                            entry_id: eid as i64,
+                        };
+                        st.fetch_started = true;
+                        progressed = true;
+                    }
+                    Err(_) => {
+                        // Confirmed range miss: retry on the next tick; do not skip or roll.
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    /// Purpose: When `read_entry(lid, eid)` missed, decide whether the dispatcher should roll ledgers.
+    ///
+    /// Steps:
+    /// 1. Load LAC / last entry id; if the ledger is non-empty and `eid` is not past it,
+    ///    the entry is not readable yet → `None`. Empty ledgers (`last < 0`) may still roll.
+    /// 2. Find `lid` in `ids`; if it is the cached tip, [`ManagedLedger::refresh_ledger_ids`] once.
+    /// 3. Return `(next_ledger, 0)` when a successor exists; else `None` (tip: wait for more appends).
+    async fn next_ledger_after_miss(
+        &self,
+        lid: u64,
+        eid: u64,
+        ids: &mut Vec<u64>,
+    ) -> Option<(u64, u64)> {
+        let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+        if last >= 0 && (eid as i64) <= last {
+            return None;
+        }
+        let mut i = ids.iter().position(|id| *id == lid)?;
+        if i + 1 >= ids.len() {
+            match self.ml.refresh_ledger_ids().await {
+                Ok(fresh) if fresh.len() > ids.len() => {
+                    *ids = fresh;
+                    i = ids.iter().position(|id| *id == lid)?;
+                }
+                _ => return None,
+            }
+        }
+        if i + 1 >= ids.len() {
+            return None;
+        }
+        Some((ids[i + 1], 0))
+    }
 }
 
 fn pick_active(st: &mut DispState) {
@@ -679,6 +827,19 @@ fn fnv1a32(data: &[u8]) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
+}
+
+/// Keep only pending entries strictly after `pos` (ledger then entry order).
+fn retain_pending_after_cumulative(pending: &mut HashMap<(u64, u64), Instant>, pos: &Position) {
+    pending.retain(|&(lid, eid), _| {
+        om_metadata::position_after(
+            &Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            },
+            pos,
+        )
+    });
 }
 
 #[cfg(test)]
@@ -756,6 +917,48 @@ mod tests {
         let st = d.state.lock();
         assert_eq!(st.active, 1);
         assert!(Arc::ptr_eq(&st.cons[1], &c2));
+    }
+
+    #[test]
+    fn next_fetch_ids_starts_at_first_ledger() {
+        let ids = [7u64, 9];
+        let p = Position {
+            ledger_id: 0,
+            entry_id: -1,
+        };
+        assert_eq!(next_fetch_ids(&p, false, &ids), Some((7, 0)));
+        assert_eq!(
+            next_fetch_ids(
+                &Position {
+                    ledger_id: 7,
+                    entry_id: 3
+                },
+                true,
+                &ids
+            ),
+            Some((7, 4))
+        );
+    }
+
+    #[test]
+    fn cumulative_ack_clears_shared_pending_up_to_pos() {
+        let mut pending = HashMap::new();
+        let now = Instant::now();
+        pending.insert((1, 0), now);
+        pending.insert((1, 1), now);
+        pending.insert((1, 2), now);
+        pending.insert((2, 0), now);
+        retain_pending_after_cumulative(
+            &mut pending,
+            &Position {
+                ledger_id: 1,
+                entry_id: 1,
+            },
+        );
+        assert!(!pending.contains_key(&(1, 0)));
+        assert!(!pending.contains_key(&(1, 1)));
+        assert!(pending.contains_key(&(1, 2)));
+        assert!(pending.contains_key(&(2, 0)));
     }
 
     #[tokio::test]

@@ -17,7 +17,13 @@ fn require_ol() -> Option<Arc<RemoteOl>> {
     }
 }
 
-fn broker(id: &str, listen: &str, advertise: &str, meta: Arc<Store>, ol: Arc<RemoteOl>) -> Arc<Broker> {
+fn broker(
+    id: &str,
+    listen: &str,
+    advertise: &str,
+    meta: Arc<Store>,
+    ol: Arc<RemoteOl>,
+) -> Arc<Broker> {
     Broker::new(
         Config {
             broker_id: id.into(),
@@ -140,10 +146,7 @@ async fn cas_advance_does_not_skip_individual_holes() {
         cur.value.mark_delete
     );
     assert!(
-        cur.value
-            .individual_acks
-            .iter()
-            .any(|p| p.entry_id == 1),
+        cur.value.individual_acks.iter().any(|p| p.entry_id == 1),
         "individual ack for 1 must remain"
     );
 }
@@ -196,14 +199,6 @@ async fn cas_flush_acks_batches_individuals_one_cas() {
         .await
         .unwrap();
     assert_eq!(cur.value.mark_delete.entry_id, 2);
-    assert!(cur
-        .value
-        .individual_acks
-        .iter()
-        .any(|p| p.entry_id == 4));
-    assert!(!cur
-        .value
-        .individual_acks
-        .iter()
-        .any(|p| p.entry_id <= 2));
+    assert!(cur.value.individual_acks.iter().any(|p| p.entry_id == 4));
+    assert!(!cur.value.individual_acks.iter().any(|p| p.entry_id <= 2));
 }

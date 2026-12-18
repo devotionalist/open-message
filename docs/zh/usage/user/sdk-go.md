@@ -24,14 +24,14 @@ replace github.com/devotionalist/open-message-client-go => /absolute/path/to/ope
 import om "github.com/devotionalist/open-message-client-go"
 
 c, err := om.Connect(ctx, om.Config{
-  ServiceURL: "om://proxy.example:6650", // 生产默认 Proxy 绝对地址；勿枚举 Broker
+  ServiceURL: "om://proxy.example:6650", // 必须是 Proxy；禁止直连 Broker 数据面
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   MaxPending: 1000,
   MaxRetries: 8,
 })
 ```
 
-`ServiceURL` 填 **Proxy** 绝对地址 `om://host:port`（亦接受裸 `host:port`；SDK 拨号剥掉 scheme 后 TCP）。勿写各 Broker 地址。
+`ServiceURL` **必须**填 **Proxy** 绝对地址 `om://host:port`（亦接受裸 `host:port`；SDK 拨号剥掉 scheme 后 TCP）。**禁止**写 Broker 数据面地址。
 
 ## 生产
 
@@ -59,7 +59,7 @@ _ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
 | Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) | `examples/produce-consume` |
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) | `examples/produce_consume` |
 
-Go / Rust 对本地 Broker 一键验收（主机 port-forward `broker-0`；因无法解析集群内 Owner DNS）：
+Go / Rust 一键验收（应走 Proxy；主机侧脚本若临时 port-forward，仍须把 `ServiceURL` 指到 Proxy，不得写成产品直连 Broker）：
 
 ```bash
 ./scripts/sdk-accept-all.sh
@@ -70,7 +70,7 @@ Go / Rust 对本地 Broker 一键验收（主机 port-forward `broker-0`；因�
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh   # 集群内 Go 镜像 → Proxy
-./scripts/sdk-accept-all.sh        # 主机侧 Go/Rust SDK → broker-0
+./scripts/sdk-accept-all.sh        # 主机侧 Go/Rust SDK → Proxy（或经 Proxy 可达入口）
 ```
 
 期望输出含 `customer-acceptance: PASS` / `sdk-accept-all: PASS`。

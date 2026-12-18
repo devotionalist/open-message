@@ -21,7 +21,7 @@
 
 ## 你需要知道的底线
 
-1. **生产默认连 Proxy**（一个 URL），不要写死每台 Broker。  
+1. **必须连 Proxy**（一个 URL）；**禁止**直连 Broker 数据面。  
 2. **只有拿到 SendReceipt 才算发送成功**；未 Receipt = 不确定。  
 3. **切主时短暂失败是正常的**；靠重试 + Lookup，不要当集群永久坏了。架构上「运维/故障对用户无感」= **你不用人工改应用去修集群**，不是进程日志永远零错误（见 [34 §4](../../develop/design/34-architecture-goals.md)）。  
 4. **不要假设默认 exactly-once**；见 [投递语义](./delivery-semantics.md)。

@@ -237,6 +237,8 @@ loop:
 - **SubscriptionRuntime** = 固定 `mode` + 一个 **Dispatcher**（对齐 PersistentSubscription）；Exclusive busy **按 subscription**，不是按 topic。
 - Subscribe：`ensure_cursor` 从 CursorStore 恢复 / 按 `initialPosition`（Earliest|Latest）创建；`seed_read_head(markDelete)`。
 - Produce：`poke` 该 topic 下 **全部** subscription dispatcher。
+- Dispatcher 对托管账本做有界预取（默认 32 条，`OM_DISPATCH_PREFETCH`），与 Produce pipeline 对称，避免每条消息串行等一次 Bookie Read RTT。
+- OL 读走异步 `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。
 - Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
 
 ## 10. 不变量

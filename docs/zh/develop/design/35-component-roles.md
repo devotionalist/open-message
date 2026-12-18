@@ -66,20 +66,21 @@ flowchart TB
 | | |
 |---|---|
 | **职能** | Connect/Lookup；Produce/Consume/Ack；默认可重试；可选幂等；Flow 背压 |
-| **做** | 持有 Proxy（或调试直连）URL；未 Receipt 当不确定；NotOwner → Lookup |
-| **不做** | 解析 Bundle epoch / Bookie 列表 / Orphan；当集群运维面 |
+| **做** | 持有 Proxy URL + **逻辑 topic**；未 Receipt 当不确定；可重试错误有限退避（不自管分区） |
+| **不做** | 解析 Bundle epoch / Bookie 列表 / Orphan；当集群运维面；**直连 Broker 数据面** |
 | **权威状态** | 无（本地 pending/permits 可丢） |
-| **协作** | → Proxy 或 Broker；错误语义见 [21](./21-wire-protocol.md)、[33](./33-customer-usage.md) |
+| **协作** | → **仅 Proxy**；错误语义见 [21](./21-wire-protocol.md)、[33](./33-customer-usage.md) |
 
 ### 1.2 Proxy
 
 | | |
 |---|---|
-| **职能** | 生产默认统一入口；Lookup 缓存；帧转发到 Owner |
-| **做** | TLS/鉴权终结或透传；限长校验；Owner 变更时清缓存重 Lookup |
-| **不做** | 持久消息/cursor；赋序；改 `sequence_id`/`request_id`；替代 Bookie |
-| **权威状态** | 无（缓存可丢） |
-| **协作** | Client ↔ Owner；读 OM Ownership（[14](./14-proxy.md)） |
+| **职能** | **唯一用户入口**；**逻辑 topic → 分区路由**；Lookup；扇出转发到各物理分区 Owner |
+| **做** | 读 `part/` 得 N；key/RR 选分区；每分区上游到 Owner；感知 N↑ 热扩；TLS/鉴权；NotOwner 清缓存重 Lookup |
+| **不做** | 持久消息/cursor；赋序；改 `sequence_id`/`request_id`；替代 Bookie；要求用户感知分区 |
+| **权威状态** | 无（路由/上游缓存可丢；Client 重连即可） |
+| **协作** | Client（逻辑）↔ 多 Owner；读 Ownership + `part/`（[14](./14-proxy.md)） |
+| **为何存在** | 哑透传解决不了「加分区用户无感」；地址爆炸 + 分区隐藏必须落在入口层 |
 
 ### 1.3 业务应用（Customer）
 

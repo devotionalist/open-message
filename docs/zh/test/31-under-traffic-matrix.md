@@ -41,7 +41,7 @@
 
 ## 一、接口测试
 
-**在测什么**：客户端经 Proxy（或直连）连上集群后，建连、查找 Owner、生产、订阅、授信、收消息、确认/拒绝、四种订阅模式、负面边界与幂等是否符合设计。
+**在测什么**：客户端**经 Proxy**连上集群后，建连、查找 Owner、生产、订阅、授信、收消息、确认/拒绝、四种订阅模式、负面边界与幂等是否符合设计（用户路径禁止直连 Broker）。
 
 **最近结论（2026-12-17）**：`modes` 25/25、fault 运维项、以及总门禁 G-API **已通过**（`client-api-gate-20261217-153632.json`；Bookie 扩容 `bookie-scale-out-20261217-154141.json`）。M3 / 半写 / 分面注入专项 **已通过**（`inject-verify-20261217-173057.md`：`C-M3X`/`C-Combo`/`C-Roll`/`C-Facet-OM`/`C-Facet-OL`）。Broker 已启用 `OM_ACK_TIMEOUT_MS=3000`、`PERSIST_IDEM`；`OM_FAULT_INJECT` 默认关闭，跑半写/分面注入前由矩阵脚本临时打开。
 

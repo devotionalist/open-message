@@ -1,9 +1,9 @@
 //! Remote open-ledger via [open-ledger-client](https://github.com/devotionalist/open-ledger-client-rust)
 //! `GrpcBookie` + Oxia LedgerMeta (`OXIA_ADDR`, prefix `/open-ledger/`).
 //!
-//! Hot path: cached [`LedgerMeta`] + [`append_entry_async`] on the broker Tokio
-//! runtime (true await AddEntry); Qa durable Receipt. Dial / recover / fence stay
-//! on blocking edges (`spawn_blocking` / dedicated threads).
+//! Hot path: cached [`LedgerMeta`] + [`append_entry_async`] / [`read_entry_async`]
+//! on the broker Tokio runtime (true await AddEntry / ReadEntry); Qa durable Receipt.
+//! Dial / recover / fence stay on blocking edges (`spawn_blocking` / dedicated threads).
 
 use crate::bookie_pool::{spawn_reconcile_loop, BookiePool, BookiePoolStats};
 use crate::oxia_meta::OxiaLedgerMetaStore;
@@ -11,7 +11,7 @@ use crate::oxia_registry::OxiaBookieRegistry;
 use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
 use open_ledger_client::BookieRegistry;
 use open_ledger_client::{
-    advance_lac, append_entry_async, bookie_refs, close_ledger, create_open_ledger, read_entry,
+    advance_lac, append_entry_async, close_ledger, create_open_ledger, read_entry_async,
     recover_ledger, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore, Quorum,
 };
 use parking_lot::Mutex;
@@ -438,29 +438,33 @@ impl RemoteOl {
     ///
     /// Steps:
     /// 1. Snapshot cached `LedgerMeta` from the writer slot if present.
-    /// 2. Blocking: else `metas.get`; then `read_entry` via bookie refs.
-    /// 3. Return entry payload.
+    /// 2. Else load meta on a blocking task (`metas.get`).
+    /// 3. [`read_entry_async`] on this Tokio runtime (true gRPC await; no OS pipe pool).
+    /// 4. Return entry payload.
     pub async fn read(&self, ledger_id: u64, entry_id: u64) -> Result<Vec<u8>> {
         let meta = {
             let writers = self.inner.writers.lock();
             writers.get(&ledger_id).map(|s| s.meta.clone())
         };
-        let inner = Arc::clone(&self.inner);
-        blocking(move || {
-            let meta = match meta {
-                Some(m) => m,
-                None => inner
-                    .metas
-                    .as_ref()
-                    .get(ledger_id as LedgerId)
-                    .map_err(map_err)?,
-            };
-            let bookies = inner.pool.conns_arc();
-            let refs = bookie_refs(bookies.as_ref());
-            let e = read_entry(&refs, &meta, entry_id).map_err(map_err)?;
-            Ok(e.payload)
-        })
-        .await
+        let meta = match meta {
+            Some(m) => m,
+            None => {
+                let inner = Arc::clone(&self.inner);
+                blocking(move || {
+                    inner
+                        .metas
+                        .as_ref()
+                        .get(ledger_id as LedgerId)
+                        .map_err(map_err)
+                })
+                .await?
+            }
+        };
+        let bookies = self.inner.pool.conns_arc();
+        let e = read_entry_async(bookies.as_ref(), &meta, entry_id)
+            .await
+            .map_err(map_err)?;
+        Ok(e.payload)
     }
 
     /// Mark orphan locally and persist best-effort on Oxia.

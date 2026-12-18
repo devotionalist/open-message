@@ -24,14 +24,14 @@ replace github.com/devotionalist/open-message-client-go => /absolute/path/to/ope
 import om "github.com/devotionalist/open-message-client-go"
 
 c, err := om.Connect(ctx, om.Config{
-  ServiceURL: "om://proxy.example:6650", // absolute Proxy URL; do not enumerate Brokers
+  ServiceURL: "om://proxy.example:6650", // must be Proxy; never dial Broker data plane
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   MaxPending: 1000,
   MaxRetries: 8,
 })
 ```
 
-`ServiceURL` is the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). Do not hard-code Broker addresses.
+`ServiceURL` **must** be the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). **Do not** point it at Broker data-plane ports.
 
 ## Produce
 
@@ -59,7 +59,7 @@ _ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
 | Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) | `examples/produce-consume` |
 | Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) | `examples/produce_consume` |
 
-Go / Rust one-shot acceptance against local Broker (host port-forward `broker-0`; cannot resolve in-cluster Owner DNS):
+Go / Rust one-shot acceptance (must use Proxy; if a host script temporarily port-forwards, `ServiceURL` still targets Proxy — never document user-direct Broker):
 
 ```bash
 ./scripts/sdk-accept-all.sh
@@ -70,7 +70,7 @@ Go / Rust one-shot acceptance against local Broker (host port-forward `broker-0`
 ```bash
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh   # in-cluster Go image → Proxy
-./scripts/sdk-accept-all.sh        # host-side Go/Rust SDKs → broker-0
+./scripts/sdk-accept-all.sh        # host-side Go/Rust SDKs → Proxy (reachable entry)
 ```
 
 Expected output includes `customer-acceptance: PASS` / `sdk-accept-all: PASS`.

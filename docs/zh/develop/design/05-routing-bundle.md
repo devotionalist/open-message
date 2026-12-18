@@ -21,7 +21,7 @@ Tenant / Namespace
 ```
 
 - `hash`：稳定 32-bit（如 murmur3）；升级算法需版本化，禁止默默变更。  
-- 非分区 topic：一个 ML。  
+- **单一模型**：每个逻辑 topic 至少 1 个物理分区；物理名永远 `{logical}-partition-{i}`（默认 N=1 → 仅 `…-partition-0`）。**不**再保留「逻辑名即物理名」的非分区岔路。  
 - 分区数变更（M2+）：只影响新生产路由；旧 partition 保留至消费完（禁止瞬时丢 partition 数据）。
 
 ## 3. Lookup 正常路径
@@ -68,7 +68,9 @@ RTO：秒～数十秒级（Recover 链尾 ledger + 加载热 topic）。
 ### 5.3 加 Partition
 
 - 提高单逻辑 topic 写并行；Client 按 key 路由。  
-- 与加 Broker 正交：分区多但 bundle 粗仍会挤在少数 Broker → 需同时够 bundle 数。
+- 与加 Broker 正交：分区多但 bundle 粗仍会挤在少数 Broker → 需同时够 bundle 数。  
+- **元数据**：Admin `PUT/GET .../topics/{topic}/partitions`；Meta key `part/{tenant}/{ns}/{topic}` → `{ partitions: N }`（N≥1；缺省/未写 meta 视为 1）。缩小 N 在 v1 **禁止**。`PUT .../topics/{topic}` 等价 ensure N=1。  
+- **用户路径（唯一）**：Client **只经 Proxy**、只认**逻辑 topic**；**分区路由与 Owner 扇出在 Proxy**（[14](./14-proxy.md) §3.1）。运维加 N 后 Proxy 热扩上游，应用无感。**禁止**用户 SDK 直连 Broker。
 
 ## 6. LoadManager（已定：M2 退出条件）
 
@@ -106,3 +108,4 @@ RTO：秒～数十秒级（Recover 链尾 ledger + 加载热 topic）。
 | 半自动 Unload | **已实现**：renew 环内若超 `MAX_BUNDLES_PER_BROKER` 或 `local > cluster_min+1`（带冷却）Unload 一个 bundle |
 | LoadManager↔Broker 控制面 | **已做（Admin HTTP 转发）**：`POST .../load?broker=` → 查 NodeStore `admin_http` → 对端本地 `/load`（`X-OM-Load-Forwarded` 防环）；**不**引入专用 gRPC |
 | Console hop | 按拓扑 `owned` 选最闲 + 409 `preferredBroker` 重试 |
+| 分区元数据 | **已实现**：`part/` Meta；`PUT/GET .../partitions`；SDK 自动发现 N（Go/Rust） |

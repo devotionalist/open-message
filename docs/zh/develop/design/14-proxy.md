@@ -8,20 +8,17 @@
 
 | 问 | 答 |
 |---|---|
-| 问题 | 数据面须打到 Owner，但 Client 不能枚举全部 Broker（云/K8s/公网） |
-| 选型 | Proxy 统一入口 + Lookup 缓存 + 帧转发；无持久消息 |
-| 放弃 | 「无状态就不需要网关」；Proxy 赋序/落盘 |
-| 代价 | 多一跳延迟；缓存陈旧靠 NotOwner 纠正 |
-| 验收 | 14 验收；Client 只配 Proxy URL 可收发 |
+| 问题 | ① Client 不能枚举全部 Broker；② 分区扩容要对**用户无感**、对**运维友好**——纯透传 Proxy 解决不了② |
+| 选型 | Proxy = **统一入口 + 分区路由 + Owner 扇出转发**；无持久消息、不赋序 |
+| 放弃 | 「无状态就不需要网关」；「只做字节透传的哑 Proxy」；「分区路由放在 SDK、加分区要重建 Producer」；Proxy 赋序/落盘 |
+| 代价 | 多一跳；Proxy CPU/会话状态↑；缓存陈旧靠 NotOwner 纠正 |
+| 验收 | Client **只配 Proxy URL + 逻辑 topic** 可收发；运维加分区后**无需改应用/重建 Producer** 即可打到新分区（生产路径） |
 
-Broker 无消息数据状态，但 **数据面仍必须打到 topic/bundle 的 owner**。因此：
+Broker 无消息数据状态，但 **数据面仍必须打到物理分区的 owner**。
 
-| 模式 | 客户端行为 | 适用 |
-|---|---|---|
-| **直连 Broker** | Lookup 后自行连 owner；能访问全部 Broker 地址 | 开发、内网平坦网络 |
-| **经 Proxy** | 只连 Proxy（或 LB→Proxy）；由 Proxy 查 owner 并转发 | **云 / K8s / 安全隔离 / 公网** —— **生产默认需要** |
+**已定（硬约束）**：应用 / SDK **禁止**直连 Broker 数据面；**必须**经 Proxy（或 LB→Proxy）。Broker `:6650` 仅供 Proxy（及同集群内部组件）拨入，不对用户暴露。
 
-结论：**架构上 Proxy 是一等入口组件**；不是「有了无状态 Broker 就不需要网关」。无状态解决的是扩容不搬数据，不解决「客户端不能直连所有 Broker」和「连接地址爆炸」。
+结论：**Proxy 是唯一用户入口，且必须「聪明」**。无状态解决扩容不搬数据；Proxy 解决地址爆炸 + **分区对用户隐藏、对运维可见**。
 
 ## 2. 职责边界
 
@@ -30,22 +27,26 @@ flowchart LR
   C[Client] --> LB[LoadBalancer_optional]
   LB --> P1[Proxy]
   LB --> P2[Proxy]
-  P1 -->|Lookup_Ownership| Meta[(Metadata)]
-  P1 -->|forward_binary| Own[OwnerBroker]
-  Own --> BK[(Bookies)]
+  P1 -->|part_meta_N| Meta[(Metadata)]
+  P1 -->|Lookup_per_partition| Meta
+  P1 -->|fanout| O0[Owner_p0]
+  P1 -->|fanout| O1[Owner_p1]
+  O0 --> BK[(Bookies)]
+  O1 --> BK
 ```
 
 | Proxy **做** | Proxy **不做** |
 |---|---|
 | 接受 Client 长连接（单一 service URL） | 持久化消息、cursor、ownership 权威 |
-| 读 Metadata 做 Lookup / 缓存 owner | 成为第二个排序 writer（禁止本地赋序落盘） |
-| 将 Produce/Consume/Ack **转发**到当前 owner | 替代 Bookie |
-| TLS 终结、可选认证透传 / 校验 | 跨 bundle 的业务聚合（非首期） |
-| Owner 变更时重解析并切后端连接 | 永久本地会话状态（进程可丢，Client 重连即可） |
+| 读 `part/` 得 N；key/`RR` 选物理 `{topic}-partition-{i}` | 成为第二个排序 writer（禁止本地赋序落盘） |
+| 每物理分区维护到 Owner 的上游；Produce/Consume/Ack **扇出转发** | 替代 Bookie |
+| 感知 N↑（watch/轮询 Admin 或 Meta），热扩上游 | 要求 Client 重建 Producer 才认新分区（生产默认路径禁止） |
+| TLS 终结、可选认证透传 / 校验 | 永久本地会话状态（进程可丢，Client 重连即可） |
+| Owner 变更时重 Lookup 并切该分区上游 | 跨逻辑 topic 的业务聚合 |
 
-Proxy **也是无持久消息状态**的；可水平加实例，前面挂 LB。
+Proxy **无持久消息状态**；可水平加实例，前面挂 LB。会话内可有**可丢的**路由/上游连接缓存。
 
-## 3. 数据面时序（经 Proxy）
+## 3. 数据面时序（经 Proxy · 逻辑 topic）
 
 ```mermaid
 sequenceDiagram
@@ -53,47 +54,62 @@ sequenceDiagram
   participant C as Client
   participant P as Proxy
   participant Meta as Metadata
-  participant Own as OwnerBroker
-  participant BK as Bookies
+  participant O0 as Owner_p0
+  participant O1 as Owner_p1
 
   C->>P: Connect(om://proxy:6650)
+  C->>P: Producer(logical_topic)
+  P->>Meta: get part/ N
+  P->>Meta: Lookup logical-partition-0..N-1
+  P->>O0: Producer(physical_0)
+  P->>O1: Producer(physical_1)
+  P-->>C: ProducerSuccess
 
-  C->>P: Producer(topic) / Send
-  P->>Meta: GetOwner(bundle)  Note: cached
-  P->>Own: forward Send
-  Own->>BK: Append Qa
-  Own-->>P: SendReceipt
+  C->>P: Send / SendWithKey
+  Note over P: route key%N or RR
+  P->>O1: forward Send
+  O1-->>P: SendReceipt
   P-->>C: SendReceipt
 
-  Note over Own: failover to Own2
-  C->>P: Send
-  P->>Own: forward
-  Own-->>P: NotOwner_or_fail
-  P->>Meta: Lookup refresh
-  P->>Own2: forward Send
-  Own2-->>P: Receipt
-  P-->>C: Receipt
+  Note over Meta: Ops PUT partitions n=N+1
+  P->>Meta: refresh part/
+  P->>Meta: Lookup new partition
+  Note over P: open upstream; no Client recreate
 ```
 
-对 Client：**始终只看见 Proxy 地址**；切主由 Proxy 消化（或返回可重试错误，由 Client 重试同一 Proxy）。
+对 Client：**只看见 Proxy + 逻辑 topic**；分区、Owner、切主由 Proxy 消化（或返回可重试错误，Client 重试同一 Proxy）。
 
-## 4. 与「直连」双模式
+### 3.1 分区路由（已定）
 
-| | 直连 | Proxy |
-|---|---|---|
-| Client 配置 | 种子 Broker 列表 + 跟随 redirect | 单个（或 LB）URL |
-| 网络 | Client ↔ 所有 Broker | Client ↔ Proxy；Proxy ↔ Broker（内网） |
-| 多一跳 | 无 | 有（延迟/吞吐代价） |
-| 扩 Broker | Client 需能解析新节点地址 | Client 无感；Proxy 拉 NodeStore/Lookup |
+| 项 | 约定 |
+|---|---|
+| 物理名 | 永远 `{logical}-partition-{i}`（默认 N=1） |
+| 生产路由 | 有 key → `FNV-1a32(key)%N`；无 key → RR（batching 时 linger 粘滞） |
+| 扇出 | **一个 Client 会话** → Proxy 内 **N 条 Owner 上游** |
+| 加分区 | 运维 `PUT .../partitions?n=N`；Proxy 感知后开新上游；**应用无感** |
+| 缩分区 | v1 禁止 |
+| 消费 | Subscribe 逻辑名；Proxy 订 N 路、合并推送、**Flow 许可按路上游各记一份**（非 ÷N，避免抽干被最慢分片串行化）、按来源 Ack |
+| 用户直连 Broker | **禁止**（数据面） |
 
-**已定**：产品形态以 Proxy 为默认接入；集成测试可直连加快调试。
+## 4. 唯一用户入口
+
+| | 约定 |
+|---|---|
+| Client `ServiceURL` | **仅** Proxy（或 LB→Proxy） |
+| 分区 / Owner | Proxy 内完成；Client 不感知 Broker 地址 |
+| 网络 | Client ↔ Proxy；Proxy ↔ Broker（内网） |
+| 扩 Broker / 加分区 | Client 无感 |
+| Admin HTTP | 运维面（Console/BFF）；**不是**消息数据面入口 |
+| 单测 / CI | 可用 loopback 假 Broker 夹具；**不**构成对用户开放的直连模式 |
+
+**已定**：取消「直连 Broker」产品双模式。
 
 ## 5. 故障与自愈
 
 | 故障 | 自愈 |
 |---|---|
 | 单 Proxy 挂 | LB 切到其它 Proxy；Client 重连；无消息丢失（未 Receipt 重试） |
-| Owner 挂 | Proxy 收到错误 → 刷新 Lookup → 转发新 owner（同直连语义） |
+| Owner 挂 | Proxy 收到错误 → 刷新 Lookup → 转发新 owner（Client 侧仅重试未 Receipt） |
 | Proxy 缓存旧 owner | NotOwner → 失效缓存 → 重 Lookup |
 | Meta 抖动 | Lookup 退避；已建立的转发连接可继续直至 owner 变更 |
 
@@ -152,18 +168,24 @@ sequenceDiagram
 ## 8. 不变量
 
 1. Proxy 不得在本地对消息赋序并当作成功（成功仅当 owner 返回 Receipt）。  
-2. 同一 Client 逻辑流仍落到单一 owner 排序（经 Proxy 转发不改变 single-writer）。  
-3. Proxy 崩溃不丢已确认数据；未确认由 Client 重试。
+2. **每个物理分区**仍单一 owner 排序；Proxy 只做路由/扇出，不合并多分区写序。  
+3. Proxy 崩溃不丢已确认数据；未确认由 Client 重试。  
+4. Client **不**需要知道 N、物理分区名或 Broker 地址。  
+5. 用户数据面 **不得**绕过 Proxy 直连 Broker。
 
 ## 9. 阶段
 
 | 阶段 | 交付 |
 |---|---|
-| M1 | 直连验证协议语义；Proxy **设计保留** |
-| M2 | Proxy 转发 + owner 缓存 + LB 部署文档 |
-| M3 | 认证透传、多协议、可观测 |
+| M1 | 协议语义（历史可曾直连调试；**不再作为产品选项**） |
+| M2 | Proxy 转发 + owner 缓存 + LB；**哑透传可跑通** |
+| M2.1 | **分区元数据感知 + 生产扇出路由**；Client 逻辑 Producer 单连接（**已落地**） |
+| M2.2 | 消费侧合并 Subscribe / Flow / Ack（**已落地**） |
+| M3 | 认证透传、多协议、可观测；Broker 数据面网络策略加固（NetworkPolicy 等） |
+
+**实现状态（对照代码）**：M2 哑转发已有；**M2.1/M2.2 已落地**（扇出 + 合并）。**加分区热扩**：Send/Flow 懒探测 Admin N（1s TTL）+ **`part/` Oxia watch** 立即失效缓存；N↑ 开新上游，无需重建 Producer/Consumer。Lookup 对客户端回写 **Proxy**。K8s：Broker Service 仅 headless/内网；用户入口为 Proxy。SDK/`ServiceURL` **只指向 Proxy**。
 
 ## 10. 文档关系修正
 
-Proxy **必做**。M1 可用直连 Broker 调试；**M2 落地 Proxy 进程**。生产默认入口以本章为准，不从交付范围删除。  
-与 Broker 共用帧格式：[21-wire-protocol.md](./21-wire-protocol.md)。
+Proxy **必做：唯一用户入口 + 分区路由**。纯透传、用户直连 Broker 均不满足契约。  
+与 Broker 共用帧格式：[21-wire-protocol.md](./21-wire-protocol.md)；分区物理模型：[05](./05-routing-bundle.md)。

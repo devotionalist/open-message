@@ -38,4 +38,8 @@ pub mod kv {
     pub const NS_POLICY_PREFIX: &str = "ns/policy/";
     /// Schema registry: `schema/{tenant}/{ns}/{topic}` (design/02 placeholder → L3).
     pub const SCHEMA_PREFIX: &str = "schema/";
+    /// Partitioned-topic metadata: `part/{tenant}/{ns}/{topic}` (logical base name).
+    pub const PART_PREFIX: &str = "part/";
+    /// Infix between logical topic leaf and partition index (`{topic}-partition-{i}`).
+    pub const PARTITION_NAME_INFIX: &str = "-partition-";
 }

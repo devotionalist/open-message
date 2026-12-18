@@ -31,8 +31,10 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 | `DELETE /admin/v1/tenants/{t}` | Delete tenant (409 if children remain; `?force=true` cascades) |
 | `PUT .../namespaces/{tenant}/{ns}` | Policy: persistence E/Qw/Qa, retention, quota (namespace is under tenant) |
 | `DELETE .../namespaces/{tenant}/{ns}` | Delete ns (409 if topics/ownership remain; `?force=true` cascades) |
-| `PUT .../topics/{topic}` | Create logical topic / partitions |
-| `DELETE .../topics/{topic}` | Close writes → wait cursors → trim → delete Index |
+| `PUT .../topics/{topic}` | Create logical topic (default N=1, physical `{topic}-partition-0`) |
+| `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused |
+| `GET .../topics/{topic}/partitions` | Read partition count `{ "partitions": N }` (missing meta → `1`) |
+| `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`; or delete `{topic}-partition-{i}` directly |
 | `GET .../topics/{topic}/stats` | Throughput summary, backlog, owner, chain length (no full ledger list) |
 | `GET .../topics/{topic}/internalStats` | Per-topic ordered `ledgers[]` (Pulsar stats-internal; on demand) |
 | `GET .../brokers` | NodeStore list |
@@ -98,7 +100,7 @@ BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONS
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership) |
 | `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
-| Topic partitions ensure / orphan reconcile | **Implemented** |
+| Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
 | `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load; not full throughput histograms; **no** full `ledgerIds`) |
 | `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; entries/size pending OL) |
 | `GET /api/v1/catalog` topics | **Summary**: `ledgerCount` + `openLedgerId` (Pulsar-style list; no embedded chain) |

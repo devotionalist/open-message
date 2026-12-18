@@ -118,6 +118,9 @@ BatchSendReceipt {
   producer_id
   results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // 同 lid/eid + batchIndex 0..N-1
 }
+// header_len 为 u16（≤65535）。N 较大（如 1000）时 results[] 整段放进 header 会超限：
+// 此时 header body 只留 producer_id，results JSON 数组改走该帧 payload。
+// Client：header.body.results 存在则用 header；否则把 payload 当 results 数组解析。
 BatchSendError {
   producer_id, sequence_id, code, message
   results: [ ... ]                             // 失败时通常为空（整 entry 未提交）
@@ -125,6 +128,8 @@ BatchSendError {
 ```
 
 **BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（`OMB1` magic + 条数 + 各 `len‖bytes`），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`。消费侧拆包按 `batchIndex` 投递 `Message`。Proxy 透传整帧、不解析 payload。与 `Send.num_messages`（单 Send 帧内打包）正交。
+
+**为何 results 可改走 payload**：问题是 `header_len` 只有 u16，N=1000 的完整 `results[]`（每条含 lid/eid/batchIndex）会超过 65535，Broker 写不出回执，生产侧一直等。选型是保留小批次 header 形态，仅超限时把同一 JSON 数组放到 payload。放弃把 `header_len` 改成 u32（破现有帧布局）以及砍掉每条 lid/eid（改已定 schema）。代价是 Client 必须兼容两种回执位置。验收：N=32 仍走 header；N=1000 回执可编码且压测能收到 BatchSendReceipt。
 
 **已放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨；见 37）。
 
@@ -182,6 +187,7 @@ Position { ledger_id, entry_id, batch_index? }
 | 项 | 默认（可配） |
 |---|---|
 | 单帧 `total_len` 上限 | 与 `max_message_size` + header 一致（如 5MiB） |
+| `header_len` | `u16`，JSON header ≤65535 字节；超限的 BatchSendReceipt `results[]` 改走 payload |
 | 单连接最大 pending Send | 与 Client pending 队列对齐 |
 | 空闲超时 | 30s 无 Ping/业务 → 断开 |
 

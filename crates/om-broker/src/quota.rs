@@ -113,9 +113,7 @@ impl Policy {
             return Ok(());
         }
         if e == 0 || qw == 0 || qa == 0 {
-            return Err(
-                "persistence E/Qw/Qa must all be 0 (broker default) or all >= 1".into(),
-            );
+            return Err("persistence E/Qw/Qa must all be 0 (broker default) or all >= 1".into());
         }
         if !(e >= qw && qw >= qa) {
             return Err(format!(
@@ -161,11 +159,7 @@ impl Limiter {
     ///
     /// Steps: lock policies → clone entry or return default (unlimited).
     pub fn policy(&self, ns: &str) -> Policy {
-        self.policies
-            .lock()
-            .get(ns)
-            .cloned()
-            .unwrap_or_default()
+        self.policies.lock().get(ns).cloned().unwrap_or_default()
     }
 
     /// Purpose: Consume one message token (and enforce per-message byte cap when set).

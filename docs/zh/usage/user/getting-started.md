@@ -23,7 +23,7 @@
 3. 可选：带 auth_token / 启用 TLS
 ```
 
-直连某一 Broker 仅适合平坦内网调试；**公网 / K8s / 多故障域生产默认走 Proxy**。
+**必须**经 Proxy（单一 `ServiceURL`）；**禁止**应用直连 Broker 数据面。
 
 ## 3. 最小收发
 

@@ -66,20 +66,21 @@ flowchart TB
 | | |
 |---|---|
 | **Function** | Connect/Lookup; Produce/Consume/Ack; default retryable; optional idempotency; Flow backpressure |
-| **Does** | Holds Proxy (or debug direct) URL; treat no Receipt as uncertain; NotOwner → Lookup |
-| **Does not** | Parse Bundle epoch / Bookie lists / Orphan; act as cluster ops plane |
+| **Does** | Holds Proxy URL + **logical topic**; treat no Receipt as uncertain; bounded retries on retryable errors (does not self-manage partitions) |
+| **Does not** | Parse Bundle epoch / Bookie lists / Orphan; act as cluster ops plane; **dial Broker data plane** |
 | **Authoritative state** | None (local pending/permits disposable) |
-| **Collaborates** | → Proxy or Broker; error semantics in [21](./21-wire-protocol.md), [33](./33-customer-usage.md) |
+| **Collaborates** | → **Proxy only**; error semantics in [21](./21-wire-protocol.md), [33](./33-customer-usage.md) |
 
 ### 1.2 Proxy
 
 | | |
 |---|---|
-| **Function** | Production default unified entry; Lookup cache; frame forward to Owner |
-| **Does** | TLS/auth terminate or passthrough; length checks; on Owner change clear cache and re-Lookup |
-| **Does not** | Persist messages/cursor; assign order; alter `sequence_id`/`request_id`; replace Bookie |
-| **Authoritative state** | None (cache disposable) |
-| **Collaborates** | Client ↔ Owner; reads OM Ownership ([14](./14-proxy.md)) |
+| **Function** | **Sole user entry**; **logical topic → partition routing**; Lookup; fan-out to each physical partition Owner |
+| **Does** | Read `part/` for N; key/RR pick partition; per-partition Owner upstream; sense N↑ and hot-expand; TLS/auth; NotOwner → invalidate + re-Lookup |
+| **Does not** | Persist messages/cursor; assign order; alter `sequence_id`/`request_id`; replace Bookie; require users to know partitions |
+| **Authoritative state** | None (routing/upstream caches disposable; Client reconnects) |
+| **Collaborates** | Client (logical) ↔ many Owners; reads Ownership + `part/` ([14](./14-proxy.md)) |
+| **Why it exists** | Dumb forward cannot make “add partitions” user-transparent; address explosion + hiding partitions must live at the entry layer |
 
 ### 1.3 Business application (Customer)
 

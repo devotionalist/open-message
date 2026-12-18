@@ -33,6 +33,8 @@ pub mod fail {
     pub const INJECT_OL: &str = "injected ol unavailable";
     /// Packed BatchSend idempotency mixed hit / framing error.
     pub const INVALID_FRAME: &str = "invalid frame";
+    /// Admin PUT partitions with `n` smaller than stored count (v1: shrink forbidden).
+    pub const PARTITION_SHRINK: &str = "partition shrink not allowed";
 }
 
 /// Topic / bundle defaults.
@@ -83,6 +85,8 @@ pub mod env {
     pub const PRODUCE_CONN_BUDGET: &str = "OM_PRODUCE_CONN_BUDGET";
     /// Shared/Key_Shared unacked redelivery timeout in milliseconds (`0` disables).
     pub const ACK_TIMEOUT_MS: &str = "OM_ACK_TIMEOUT_MS";
+    /// Max prefetched ledger entries per subscription dispatcher (default 32).
+    pub const DISPATCH_PREFETCH: &str = "OM_DISPATCH_PREFETCH";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";
@@ -223,6 +227,8 @@ pub mod admin {
     pub const PREFERRED_BROKER: &str = "preferredBroker";
     pub const PREFERRED_ADDR: &str = "preferredAddr";
     pub const NOT_PREFERRED_MSG: &str = "not preferred for placement";
+    /// Admin refused to lower partition count.
+    pub const PARTITION_SHRINK_MSG: &str = "partition shrink not allowed";
     pub const OWNED_BUNDLES: &str = "ownedBundles";
     /// Debug fault inject JSON fields.
     pub const ACTION: &str = "action";

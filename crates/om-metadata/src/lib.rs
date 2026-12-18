@@ -12,6 +12,7 @@ mod node;
 mod ns_policy;
 mod ownership;
 mod oxia_store;
+mod partition;
 mod schema;
 mod tenant;
 mod types;
@@ -32,6 +33,7 @@ pub use node::*;
 pub use ns_policy::*;
 pub use ownership::*;
 pub use oxia_store::{OxiaKv, OxiaStore};
+pub use partition::*;
 pub use schema::*;
 pub use tenant::*;
 pub use types::*;
@@ -187,6 +189,13 @@ pub fn schema_key(tenant: &str, ns: &str, topic: &str) -> String {
 
 pub fn idem_key(tenant: &str, ns: &str, topic: &str, producer: &str) -> String {
     format!("{}/{tenant}/{ns}/{topic}/{producer}", meta_kv::IDEM)
+}
+
+/// Key for partitioned-topic metadata (logical base name).
+///
+/// Steps: format `part/{tenant}/{ns}/{topic}`.
+pub fn partition_key(tenant: &str, ns: &str, topic: &str) -> String {
+    partition_meta_key(tenant, ns, topic)
 }
 
 /// Get JSON value + version from the raw store.

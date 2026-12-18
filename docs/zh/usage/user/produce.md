@@ -29,14 +29,14 @@ SDK 维护 in-flight 窗口（`maxPending`）：
 
 ## 3.1 客户端攒批（BatchSend）
 
-可将多条消息合成一条 **BatchSend** 帧发出；Broker 把 N 条打进 **同一个** ledger entry（一次 Append）。
+SDK **默认**将多条消息合成一条 **BatchSend** 帧发出；Broker 把 N 条打进 **同一个** ledger entry（一次 Append）。显式 `DisableBatching` / `disable_batching` 可关闭攒批。
 
 | 项 | 约定 |
 |---|---|
 | Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError`（见设计 21） |
 | MessageID | `(ledgerId, entryId, batchIndex)` |
 | 背压 | 一批占 **1** 个 pending / pipeline 槽 |
-| SDK 默认 | `linger` + 条数/字节上限；也可显式组批 |
+| SDK 默认 | **默认开启** BatchSend（linger≈10ms、max≈32）；`DisableBatching` / `disable_batching` 强制单条 `Send` |
 | 失败 | 整批失败整批重试（无部分耐久前缀） |
 
 压测：`OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES`（`omstress`）。
@@ -62,6 +62,12 @@ sequence_id        = 从 0 或续传点起单调递增（每条 Send 一个）
 - 单分区内：同一 Producer 的发送顺序在成功路径上保持。  
 - 多分区：按路由键/分区策略并行；**跨分区不保证全局顺序**。  
 - 需要按业务 key 有序并行：消费侧用 Key_Shared（[consume](./consume.md)）。
+
+### 5.1 分区 Topic（SDK）
+
+每个逻辑 topic **至少 1 个物理分区**（默认 `…-partition-0`）。扩容由运维 `PUT .../topics/{logical}/partitions?n=N`（只增不减）。
+
+应用**必须**连 Proxy、只认**逻辑名**；`CreateProducer` / `Send` / `SendWithKey` 即可。分区路由与加分区后的扇出由 Proxy 处理——**不必重建 Producer**。**禁止**把 `ServiceURL` 指到 Broker。
 
 ## 6. 与 Proxy / 切主
 

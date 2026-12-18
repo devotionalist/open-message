@@ -25,8 +25,8 @@ fn node_broker_abs_prefix(oxia_prefix: &str) -> String {
 /// Spawn a background watch that pings `notify` when NodeStore broker keys change.
 ///
 /// Steps:
-/// 1. Dedicated OS thread + Tokio runtime; connect Oxia at `addr`.
-/// 2. Subscribe to cluster notifications.
+/// 1. Dedicated OS thread + **compio** runtime (`oxia-client` is not Tokio-native).
+/// 2. Connect Oxia at `addr` and subscribe to cluster notifications.
 /// 3. On KeyCreated/Modified/Deleted under `{prefix}node/broker/`, `try_send` ping.
 /// 4. On stream end / error: warn, sleep, reconnect.
 ///
@@ -49,10 +49,8 @@ fn run_watch_once(
     key_prefix: &str,
     notify: &SyncSender<()>,
 ) -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Same bridge pattern as `om_metadata::oxia_store`: OxiaClient must live on compio.
+    let rt = compio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async {
         let client = OxiaClient::connect(addr)
             .await

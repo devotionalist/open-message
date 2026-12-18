@@ -23,7 +23,7 @@ Local playground topology (dev/test, not production): [local-k8s.md](../../zh/te
 3. Optional: auth_token / enable TLS
 ```
 
-Direct Broker is only for flat-intranet debugging; **public / K8s / multi-fault-domain production defaults to Proxy**.
+Apps **must** use Proxy (single `ServiceURL`); **do not** dial Broker data-plane ports.
 
 ## 3. Minimal produce/consume
 

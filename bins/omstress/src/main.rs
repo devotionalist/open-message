@@ -12,6 +12,8 @@
 //!   OM_BATCH_MAX_MESSAGES     max messages per BatchSend (default 32 when batching)
 //!   OM_BATCH_MAX_BYTES        max payload bytes per BatchSend (default unlimited)
 //!   OM_CONSUME                1 = drain consume after produce
+//!   OM_CONSUME_EXPECT         override consume expect count (default = produce ok);
+//!                             with `OM_MSG_COUNT=0` drains backlog without producing
 //!   OM_REPORT                 JSON summary path
 //!   OM_OWNER_MAP              rewrite owner host, e.g.
 //!                             `broker-0=127.0.0.1:16651,broker-1=127.0.0.1:16652`
@@ -19,8 +21,8 @@
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
 use om_wire::{
-    batch_send_messages_json, client_msg, env, err, fields, modes, pack_batch_payload, read_frame,
-    retryable, types, write_frame, BatchSendItem, Header,
+    batch_send_messages_json, batch_send_receipt_results, client_msg, env, err, fields, modes,
+    pack_batch_payload, read_frame, retryable, types, write_frame, BatchSendItem, Header,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -39,6 +41,9 @@ const ENV_MSG_BYTES: &str = "OM_MSG_BYTES";
 const ENV_CONCURRENCY: &str = "OM_CONCURRENCY";
 const ENV_PIPELINE: &str = "OM_PIPELINE";
 const ENV_CONSUME: &str = "OM_CONSUME";
+const ENV_CONSUME_EXPECT: &str = "OM_CONSUME_EXPECT";
+/// Subscribe mode for drain (`Shared` default; avoids Exclusive busy on reconnect).
+const ENV_SUB_MODE: &str = "OM_SUB_MODE";
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -163,15 +168,7 @@ async fn main() -> anyhow::Result<()> {
         let payload = payload.clone();
         handles.push(tokio::spawn(async move {
             produce_worker(
-                &bootstrap,
-                &owner_map,
-                &topic,
-                &auth,
-                i as u64,
-                n,
-                &payload,
-                pipeline,
-                batch,
+                &bootstrap, &owner_map, &topic, &auth, i as u64, n, &payload, pipeline, batch,
             )
             .await
         }));
@@ -201,13 +198,17 @@ async fn main() -> anyhow::Result<()> {
     let mut consume_secs = 0.0f64;
     let mut consume_qps = 0.0f64;
     if do_consume {
+        let expect = std::env::var(ENV_CONSUME_EXPECT)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(ok);
         let t1 = Instant::now();
-        consume_ok = consume_all(&bootstrap, &owner_map, &topic, &auth, ok).await?;
+        consume_ok = consume_all(&bootstrap, &owner_map, &topic, &auth, expect).await?;
         consume_secs = t1.elapsed().as_secs_f64().max(1e-9);
         consume_qps = consume_ok as f64 / consume_secs;
         println!("consume ok={consume_ok} secs={consume_secs:.3} qps={consume_qps:.1}");
-        if consume_ok < ok {
-            bail!("consume shortfall: got {consume_ok} want {ok}");
+        if consume_ok < expect {
+            bail!("consume shortfall: got {consume_ok} want {expect}");
         }
     }
 
@@ -514,14 +515,7 @@ async fn produce_session(
                 linger_deadline = None;
                 req += 1;
                 let t = Instant::now();
-                write_batch_send(
-                    w.clone(),
-                    worker_id + 1,
-                    req,
-                    &batch_seqs,
-                    payload,
-                )
-                .await?;
+                write_batch_send(w.clone(), worker_id + 1, req, &batch_seqs, payload).await?;
                 in_flight.insert(req, (batch_seqs, t));
                 in_flight_frames += 1;
             } else {
@@ -580,7 +574,7 @@ async fn produce_session(
         match fr.header.type_.as_str() {
             types::SEND_RECEIPT | types::BATCH_SEND_RECEIPT => {
                 let done = if fr.header.type_ == types::BATCH_SEND_RECEIPT {
-                    parse_batch_result_seqs(fr.header.body.as_ref()).unwrap_or(seqs)
+                    parse_batch_result_seqs(&fr).unwrap_or(seqs)
                 } else {
                     seqs
                 };
@@ -594,7 +588,7 @@ async fn produce_session(
                 if retryable(code) {
                     return Err(anyhow!("retryable send error: {code}"));
                 }
-                let ok_seqs = parse_batch_result_seqs(fr.header.body.as_ref()).unwrap_or_default();
+                let ok_seqs = parse_batch_result_seqs(&fr).unwrap_or_default();
                 for seq in &ok_seqs {
                     remove_pending(pending, &mut send_idx, *seq);
                     stats.ok += 1;
@@ -644,9 +638,19 @@ fn remove_pending(pending: &mut Vec<u64>, send_idx: &mut usize, seq: u64) {
     }
 }
 
-/// Read `results[].sequenceId` from a BatchSendReceipt / Error body.
-fn parse_batch_result_seqs(body: Option<&serde_json::Value>) -> Option<Vec<u64>> {
-    let arr = body?.get(fields::RESULTS)?.as_array()?;
+/// Read `results[].sequenceId` from a BatchSendReceipt / Error frame.
+///
+/// Steps:
+/// 1. Prefer header `body.results` (small batches).
+/// 2. If absent, parse receipt payload JSON (large N overflow path).
+/// 3. Collect each element's `sequenceId`.
+fn parse_batch_result_seqs(fr: &om_wire::Frame) -> Option<Vec<u64>> {
+    let results = if fr.header.type_ == types::BATCH_SEND_RECEIPT {
+        batch_send_receipt_results(&fr.header, &fr.payload).ok()?
+    } else {
+        fr.header.body.as_ref()?.get(fields::RESULTS)?.clone()
+    };
+    let arr = results.as_array()?;
     Some(
         arr.iter()
             .filter_map(|el| el.get(fields::SEQUENCE_ID)?.as_u64())
@@ -777,7 +781,7 @@ async fn consume_all(
     expect: u64,
 ) -> anyhow::Result<u64> {
     let got = Arc::new(AtomicU64::new(0));
-    let sub_name = format!("stress-sub-{}", chrono_like());
+    let mode = std::env::var(ENV_SUB_MODE).unwrap_or_else(|_| modes::SHARED.to_string());
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut session_failures = 0u32;
 
@@ -785,6 +789,9 @@ async fn consume_all(
         if Instant::now() > deadline {
             break;
         }
+        // Fresh subscription name each attempt so Exclusive reconnect is not blocked by a
+        // lingering prior consumer (Proxy Owner TCP may close slightly after client drop).
+        let sub_name = format!("stress-sub-{}-{}", chrono_like(), session_failures);
         let owner = lookup_owner(bootstrap, auth, topic).await?;
         let addr = rewrite_owner(&owner, owner_map);
         match consume_session(
@@ -792,6 +799,7 @@ async fn consume_all(
             topic,
             auth,
             &sub_name,
+            &mode,
             expect,
             deadline,
             Arc::clone(&got),
@@ -818,6 +826,7 @@ async fn consume_session(
     topic: &str,
     auth: &str,
     sub_name: &str,
+    mode: &str,
     expect: u64,
     deadline: Instant,
     got: Arc<AtomicU64>,
@@ -858,7 +867,7 @@ async fn consume_session(
                 (fields::TOPIC): topic,
                 (fields::SUBSCRIPTION): sub_name,
                 (fields::CONSUMER_ID): 1,
-                (fields::MODE): modes::EXCLUSIVE,
+                (fields::MODE): mode,
                 (fields::INITIAL_POSITION): om_wire::initial_position::EARLIEST,
             })),
         },
@@ -891,6 +900,51 @@ async fn consume_session(
         )
         .await?;
     }
+
+    // Pipelined acks: never block the read loop on Ack RTT (was ~1 msg / RTT ≈ 10–20 qps).
+    // Shared/Key_Shared need individual acks to clear dispatcher pending; Exclusive uses cumulative.
+    let ack_individual = mode == modes::SHARED || mode == modes::KEY_SHARED;
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(u64, i64)>(8192);
+    let ack_w = Arc::clone(&w);
+    let ack_task = tokio::spawn(async move {
+        while let Some((lid, eid)) = ack_rx.recv().await {
+            let body = if ack_individual {
+                json!({
+                    (fields::CONSUMER_ID): 1,
+                    (fields::INDIVIDUAL): [{
+                        (fields::LEDGER_ID): lid,
+                        (fields::ENTRY_ID): eid
+                    }]
+                })
+            } else {
+                json!({
+                    (fields::CONSUMER_ID): 1,
+                    (fields::CUMULATIVE): {
+                        (fields::LEDGER_ID): lid,
+                        (fields::ENTRY_ID): eid
+                    }
+                })
+            };
+            let mut wg = ack_w.lock().await;
+            if write_frame(
+                &mut *wg,
+                &Header {
+                    type_: types::ACK.into(),
+                    request_id: 0,
+                    correlation: None,
+                    broker_err: None,
+                    body: Some(body),
+                },
+                &[],
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+
     let flow_w = Arc::clone(&w);
     let flow = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -923,6 +977,7 @@ async fn consume_session(
         }
         if flow.is_finished() {
             flow.abort();
+            ack_task.abort();
             bail!("flow writer ended; reconnect");
         }
         let wait = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut r)).await;
@@ -944,26 +999,13 @@ async fn consume_session(
                     .and_then(|b| b.get(fields::ENTRY_ID))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                let mut wg = w.lock().await;
-                write_frame(
-                    &mut *wg,
-                    &Header {
-                        type_: types::ACK.into(),
-                        request_id: 0,
-                        correlation: None,
-                        broker_err: None,
-                        body: Some(json!({
-                            (fields::CONSUMER_ID): 1,
-                            (fields::CUMULATIVE): {
-                                (fields::LEDGER_ID): lid,
-                                (fields::ENTRY_ID): eid
-                            }
-                        })),
-                    },
-                    &[],
-                )
-                .await?;
-                if n % 100 == 0 {
+                // Backpressure only when the ack queue is saturated.
+                if ack_tx.send((lid, eid)).await.is_err() {
+                    flow.abort();
+                    ack_task.abort();
+                    bail!("ack writer ended; reconnect");
+                }
+                if n % 1000 == 0 {
                     tracing::info!(n, expect, "consume progress");
                 }
             }
@@ -972,23 +1014,28 @@ async fn consume_session(
                 if let Some(code) = fr.header.broker_err.as_deref() {
                     if retryable(code) {
                         flow.abort();
+                        ack_task.abort();
                         bail!("broker signal {code}");
                     }
                 }
             }
             Ok(Err(e)) => {
                 flow.abort();
+                ack_task.abort();
                 return Err(anyhow!(e));
             }
             Err(_) => {
                 idle_timeouts = idle_timeouts.saturating_add(1);
                 if idle_timeouts >= 5 {
                     flow.abort();
+                    ack_task.abort();
                     bail!("idle reconnect after {idle_timeouts} timeouts");
                 }
             }
         }
     }
     flow.abort();
+    drop(ack_tx);
+    let _ = ack_task.await;
     Ok(())
 }

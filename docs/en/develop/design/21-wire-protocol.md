@@ -117,6 +117,9 @@ BatchSendReceipt {
   producer_id
   results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // same lid/eid + batchIndex 0..N-1
 }
+// header_len is u16 (≤65535). Large N (e.g. 1000) makes results[] too big for the header:
+// then the header body keeps only producer_id and the results JSON array rides in the frame payload.
+// Client: use header.body.results when present; otherwise parse payload as the results array.
 BatchSendError {
   producer_id, sequence_id, code, message
   results: [ ... ]                             // usually empty on failure (whole entry not committed)
@@ -124,6 +127,8 @@ BatchSendError {
 ```
 
 **BatchSend semantics**: Broker encodes N bodies into **one** ledger payload (`OMB1` magic + count + each `len‖bytes`), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`. Consume unpacks and delivers `Message` with `batchIndex`. Proxy forwards the whole frame without parsing payload. Orthogonal to `Send.num_messages`.
+
+**Why results may ride in payload**: `header_len` is u16, so a full `results[]` for N=1000 (each item carrying lid/eid/batchIndex) exceeds 65535 and the Broker cannot write the receipt; producers wait forever. Small batches keep results in the header; only the overflow path puts the same JSON array in the payload. Rejected: widening `header_len` to u32 (breaks the current frame layout) and dropping per-item lid/eid (changes the decided schema). Cost: clients must accept both receipt placements. Acceptance: N=32 still uses the header; N=1000 receipts encode and stress receives BatchSendReceipt.
 
 **Rejected**: BatchSend → N×Append (message QPS barely rose; see 37).
 
@@ -181,6 +186,7 @@ Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 | Item | Default (configurable) |
 |---|---|
 | Per-frame `total_len` cap | Align with `max_message_size` + header (e.g. 5MiB) |
+| `header_len` | `u16`; JSON header ≤65535 bytes; oversized BatchSendReceipt `results[]` move to payload |
 | Max pending Send per connection | Align with Client pending queue |
 | Idle timeout | 30s without Ping/traffic → disconnect |
 

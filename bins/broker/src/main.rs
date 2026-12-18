@@ -4,8 +4,9 @@
 //!   BROKER_ID / HOSTNAME     broker identity (default `broker-0`)
 //!   ADVERTISE_ADDR           advertised client address
 //!   ADVERTISE_SUFFIX         suffix when deriving advertise from id (default `:6650`)
-//!   LISTEN_ADDR              wire listen (`:6650` → `0.0.0.0:6650`)
-//!   ADMIN_ADDR               admin HTTP listen
+//!   LISTEN_ADDR              wire listen (`:6650` → `0.0.0.0:6650`); **data plane is Proxy-only** —
+//!                            in production bind an internal interface / ClusterIP, do not expose to apps
+//!   ADMIN_ADDR               admin HTTP listen (ops plane; not the user message path)
 //!   AUTH_TOKEN               optional shared auth token
 //!   OL_E / OL_QW / OL_QA     open-ledger quorum
 //!   MIN_BOOKIES / MIN_BROKERS readiness floors

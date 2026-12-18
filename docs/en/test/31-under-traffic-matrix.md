@@ -39,7 +39,7 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 
 ## 1. API tests
 
-**What:** Connect, Lookup, Produce, Subscribe, Flow, Message, Ack/Nack, four modes, negative boundaries, idempotency.
+**What:** Client connects **via Proxy** only, then Connect, Lookup, Produce, Subscribe, Flow, Message, Ack/Nack, four modes, negative boundaries, idempotency (user path must not dial Broker).
 
 **Recent (2026-12-17):** modes 25/25, fault/ops rows, and full G-API gate **Pass** (`client-api-gate-20261217-153632.json`; Bookie scale `bookie-scale-out-20261217-154141.json`). M3 / half-write / facet inject **Pass** (`inject-verify-20261217-173057.md`: `C-M3X`/`C-Combo`/`C-Roll`/`C-Facet-OM`/`C-Facet-OL`). Brokers run with `OM_ACK_TIMEOUT_MS=3000`, `PERSIST_IDEM`; `OM_FAULT_INJECT` defaults off and is enabled temporarily by the matrix script for half-write / facet inject rows.
 

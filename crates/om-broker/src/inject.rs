@@ -29,9 +29,7 @@ impl FaultInject {
     /// Steps: parse env; if `1`/`true`, set `enabled`; counters start at 0.
     pub fn from_env() -> Self {
         let enabled = match std::env::var(env::FAULT_INJECT) {
-            Ok(v) => {
-                v == env::PERSIST_IDEM_ONE || v.eq_ignore_ascii_case(env::PERSIST_IDEM_TRUE)
-            }
+            Ok(v) => v == env::PERSIST_IDEM_ONE || v.eq_ignore_ascii_case(env::PERSIST_IDEM_TRUE),
             Err(_) => false,
         };
         Self {

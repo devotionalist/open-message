@@ -1291,6 +1291,7 @@ name = "om-ol"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "compio",
  "om-metadata",
  "open-ledger-client",
  "oxia-client",
@@ -1307,6 +1308,8 @@ name = "om-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "compio",
+ "om-metadata",
  "om-wire",
  "oxia-client",
  "parking_lot",

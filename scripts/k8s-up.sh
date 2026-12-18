@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# colima often lives under ~/.local/bin (not always on non-interactive PATH).
+export PATH="${HOME}/.local/bin:/usr/local/bin:/opt/homebrew/bin:${PATH}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT="$(cd "$ROOT/.." && pwd)"
 cd "$ROOT"

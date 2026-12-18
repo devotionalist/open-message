@@ -16,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAGIC: u16 = 0x4F4D;
 /// Current wire protocol version byte.
 pub const VERSION: u8 = 1;
+/// Max JSON header bytes: on-wire `header_len` is a `u16`.
+pub const HEADER_JSON_MAX: usize = 0xffff;
 
 /// On-wire `Header.type` string values (JSON `"type"` field).
 ///
@@ -78,6 +80,9 @@ pub mod env {
     /// Max total payload bytes per BatchSend frame (default `max_messages × msg_bytes` in tools).
     pub const BATCH_MAX_BYTES: &str = "OM_BATCH_MAX_BYTES";
     pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
+    /// Proxy (or Broker) address returned to clients in Lookup `brokerUrl`.
+    /// When unset, Proxy falls back to the bound listen address (often `0.0.0.0:port`).
+    pub const ADVERTISE_ADDR: &str = "ADVERTISE_ADDR";
     pub const DEFAULT_BROKER: &str = "DEFAULT_BROKER";
     /// Seconds between Proxy Broker-roster refresh passes (design/14 §6.1; default 5).
     /// Watch pings still trigger immediate refresh when Oxia is configured.
@@ -126,6 +131,8 @@ pub mod fields {
     pub const SERVER_VERSION: &str = "serverVersion";
     pub const TOPIC: &str = "topic";
     pub const BROKER_URL: &str = "brokerUrl";
+    /// Optional Send / BatchSend per-message routing key (Proxy: `FNV-1a32(key) % N`).
+    pub const PARTITION_KEY: &str = "partitionKey";
     pub const PRODUCER_NAME: &str = "producerName";
     pub const ENABLE_IDEMPOTENCY: &str = "enableIdempotency";
     pub const PRODUCER_ID: &str = "producerId";
@@ -244,7 +251,7 @@ pub fn retryable(code: &str) -> bool {
 /// Failure: JSON serialize → `Invalid`; oversized header → `Invalid("header too large")`.
 pub fn encode(header: &Header, payload: &[u8]) -> Result<Vec<u8>> {
     let hb = serde_json::to_vec(header).map_err(|e| Error::Invalid(e.to_string()))?;
-    if hb.len() > 0xffff {
+    if hb.len() > HEADER_JSON_MAX {
         return Err(Error::Invalid("header too large".into()));
     }
     let total = 2 + hb.len() + payload.len();
@@ -323,8 +330,8 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawFrame>
     if hlen + 2 > body.len() {
         return Err(Error::Invalid("bad header_len".into()));
     }
-    let header: Header = serde_json::from_slice(&body[2..2 + hlen])
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let header: Header =
+        serde_json::from_slice(&body[2..2 + hlen]).map_err(|e| Error::Invalid(e.to_string()))?;
     let payload = body[2 + hlen..].to_vec();
     let mut raw = Vec::with_capacity(7 + total);
     raw.extend_from_slice(&pref);
@@ -438,6 +445,89 @@ pub fn batch_send_messages_json(items: &[BatchSendItem]) -> Value {
     )
 }
 
+/// Build a [`types::BATCH_SEND_RECEIPT`] header and payload that fit `header_len`.
+///
+/// Steps:
+/// 1. Put `producerId` + `results` in the header body when the encoded header is
+///    ≤ [`HEADER_JSON_MAX`].
+/// 2. If that JSON would exceed the `u16` header cap (large N, e.g. 1000), keep
+///    only `producerId` in the header and serialize the `results` array as the
+///    frame payload (UTF-8 JSON).
+///
+/// Clients: read `results` from the header body when present; otherwise parse
+/// the payload as the `results` JSON array. Proxy passthrough of raw bytes
+/// stays valid either way.
+///
+/// Returns `Invalid` if header JSON still exceeds [`HEADER_JSON_MAX`] after the
+/// overflow path, or if `results` is not an array.
+pub fn batch_send_receipt_parts(
+    request_id: u64,
+    producer_id: u64,
+    results: Value,
+) -> Result<(Header, Vec<u8>)> {
+    if !results.is_array() {
+        return Err(Error::Invalid(
+            "BatchSendReceipt results must be an array".into(),
+        ));
+    }
+    let header_with_results = Header {
+        type_: types::BATCH_SEND_RECEIPT.into(),
+        request_id,
+        correlation: None,
+        broker_err: None,
+        body: Some(json!({
+            (fields::PRODUCER_ID): producer_id,
+            (fields::RESULTS): results.clone(),
+        })),
+    };
+    let hb = serde_json::to_vec(&header_with_results).map_err(|e| Error::Invalid(e.to_string()))?;
+    if hb.len() <= HEADER_JSON_MAX {
+        return Ok((header_with_results, Vec::new()));
+    }
+    let payload = serde_json::to_vec(&results).map_err(|e| Error::Invalid(e.to_string()))?;
+    let header = Header {
+        type_: types::BATCH_SEND_RECEIPT.into(),
+        request_id,
+        correlation: None,
+        broker_err: None,
+        body: Some(json!({
+            (fields::PRODUCER_ID): producer_id,
+        })),
+    };
+    let slim = serde_json::to_vec(&header).map_err(|e| Error::Invalid(e.to_string()))?;
+    if slim.len() > HEADER_JSON_MAX {
+        return Err(Error::Invalid("header too large".into()));
+    }
+    Ok((header, payload))
+}
+
+/// Read BatchSendReceipt `results[]` from the header body, or from payload JSON.
+///
+/// Steps:
+/// 1. If `header.body.results` is an array, return it.
+/// 2. Else if `payload` is non-empty, parse it as a JSON array.
+/// 3. Else return `Invalid`.
+pub fn batch_send_receipt_results(header: &Header, payload: &[u8]) -> Result<Value> {
+    if let Some(arr) = header
+        .body
+        .as_ref()
+        .and_then(|b| b.get(fields::RESULTS))
+        .filter(|v| v.is_array())
+    {
+        return Ok(arr.clone());
+    }
+    if payload.is_empty() {
+        return Err(Error::Invalid("BatchSendReceipt missing results".into()));
+    }
+    let v: Value = serde_json::from_slice(payload).map_err(|e| Error::Invalid(e.to_string()))?;
+    if !v.is_array() {
+        return Err(Error::Invalid(
+            "BatchSendReceipt payload results must be an array".into(),
+        ));
+    }
+    Ok(v)
+}
+
 /// Ledger payload magic for in-entry batch: ASCII `"OMB1"` as big-endian `u32`.
 pub const ENTRY_BATCH_MAGIC: u32 = 0x4F4D_4231;
 
@@ -496,9 +586,9 @@ pub fn try_unpack_entry_payload(payload: &[u8]) -> Result<Option<Vec<Vec<u8>>>> 
             )));
         };
         off += 4;
-        let end = off.checked_add(len).ok_or_else(|| {
-            Error::Invalid(format!("entry batch overflow at message {i}"))
-        })?;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| Error::Invalid(format!("entry batch overflow at message {i}")))?;
         if end > payload.len() {
             return Err(Error::Invalid(format!(
                 "entry batch short body at message {i}: need {end}, have {}",
@@ -558,6 +648,47 @@ mod tests {
     }
 
     #[test]
+    fn batch_receipt_keeps_small_results_in_header() {
+        let results = json!([{
+            (fields::SEQUENCE_ID): 1,
+            (fields::LEDGER_ID): 9,
+            (fields::ENTRY_ID): 3,
+            (fields::BATCH_INDEX): 0,
+        }]);
+        let (h, payload) = batch_send_receipt_parts(7, 2, results.clone()).unwrap();
+        assert!(payload.is_empty());
+        assert_eq!(
+            h.body.as_ref().unwrap().get(fields::RESULTS).unwrap(),
+            &results
+        );
+        let parsed = batch_send_receipt_results(&h, &payload).unwrap();
+        assert_eq!(parsed, results);
+    }
+
+    #[test]
+    fn batch_receipt_moves_1000_results_to_payload() {
+        let results = Value::Array(
+            (0..1000)
+                .map(|i| {
+                    json!({
+                        (fields::SEQUENCE_ID): i as u64 + 1,
+                        (fields::LEDGER_ID): 5654,
+                        (fields::ENTRY_ID): 100,
+                        (fields::BATCH_INDEX): i,
+                    })
+                })
+                .collect(),
+        );
+        let (h, payload) = batch_send_receipt_parts(11, 1, results.clone()).unwrap();
+        assert!(!payload.is_empty());
+        assert!(h.body.as_ref().unwrap().get(fields::RESULTS).is_none());
+        encode(&h, &payload).unwrap();
+        let parsed = batch_send_receipt_results(&h, &payload).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1000);
+        assert_eq!(parsed, results);
+    }
+
+    #[test]
     fn batch_payload_rejects_trailing() {
         let items = vec![BatchSendItem {
             sequence_id: 1,
@@ -584,5 +715,4 @@ mod tests {
         assert!(try_unpack_entry_payload(b"hello").unwrap().is_none());
         assert!(try_unpack_entry_payload(&[]).unwrap().is_none());
     }
-
 }

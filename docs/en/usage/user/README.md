@@ -21,7 +21,7 @@ Audience: **application developers / SDK integrators**. Align external wording w
 
 ## Bottom lines you need
 
-1. **Production default: connect to Proxy** (one URL); do not hardcode each Broker.  
+1. **Must connect to Proxy** (one URL); **do not** dial Broker data plane.  
 2. **Only a SendReceipt counts as a successful send**; no Receipt = uncertain.  
 3. **Brief failures during failover are normal**; retry + Lookup — do not treat the cluster as permanently broken. “User-transparent ops” means **you do not manually change the app to fix the cluster**, not that logs are forever zero-error (see [architecture goals](../../zh/develop/design/34-architecture-goals.md)).  
 4. **Do not assume default exactly-once**; see [delivery semantics](./delivery-semantics.md).

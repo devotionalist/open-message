@@ -17,8 +17,8 @@ use crate::{derive_admin_http, BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::RemoteOl;
 use om_wire::{
-    defaults, env as wire_env, err, fields, initial_position, modes, read_frame, types, write_frame,
-    Frame, Header,
+    batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
+    read_frame, types, write_frame, Frame, Header,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -232,7 +232,7 @@ impl BatchProduceJob {
         } = self;
         let seqs: Vec<u64> = messages.iter().map(|(s, _)| *s).collect();
         let parts: Vec<&[u8]> = messages.iter().map(|(_, p)| p.as_slice()).collect();
-        let header = match broker
+        let (header, payload) = match broker
             .produce_packed(&topic, &name, &seqs, idem, &parts)
             .await
         {
@@ -249,35 +249,38 @@ impl BatchProduceJob {
                         })
                     })
                     .collect();
-                wire_reply(
-                    types::BATCH_SEND_RECEIPT,
-                    req_id,
-                    None,
-                    Some(json!({
-                        (fields::PRODUCER_ID): pid,
-                        (fields::RESULTS): results,
-                    })),
-                )
+                match batch_send_receipt_parts(req_id, pid, Value::Array(results)) {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        tracing::error!(error=%e, req_id, "BatchSendReceipt encode failed");
+                        return;
+                    }
+                }
             }
             Err(e) => {
                 let code = send_fail_code(&e);
                 let seq0 = seqs.first().copied().unwrap_or(0);
-                wire_reply(
-                    types::BATCH_SEND_ERROR,
-                    req_id,
-                    Some(code),
-                    Some(json!({
-                        (fields::PRODUCER_ID): pid,
-                        (fields::SEQUENCE_ID): seq0,
-                        (fields::CODE): code,
-                        (fields::MESSAGE): e.to_string(),
-                        (fields::RESULTS): Value::Array(vec![]),
-                    })),
+                (
+                    wire_reply(
+                        types::BATCH_SEND_ERROR,
+                        req_id,
+                        Some(code),
+                        Some(json!({
+                            (fields::PRODUCER_ID): pid,
+                            (fields::SEQUENCE_ID): seq0,
+                            (fields::CODE): code,
+                            (fields::MESSAGE): e.to_string(),
+                            (fields::RESULTS): Value::Array(vec![]),
+                        })),
+                    ),
+                    Vec::new(),
                 )
             }
         };
         let mut w = write.lock().await;
-        let _ = write_frame(&mut *w, &header, &[]).await;
+        if let Err(e) = write_frame(&mut *w, &header, &payload).await {
+            tracing::warn!(error=%e, req_id, "BatchSend reply write failed");
+        }
     }
 }
 
@@ -725,7 +728,9 @@ impl Broker {
                 return Ok(rt);
             }
         }
-        let quorum = self.policy(&tn.tenant, &tn.namespace).quorum_or(self.cfg.quorum);
+        let quorum = self
+            .policy(&tn.tenant, &tn.namespace)
+            .quorum_or(self.cfg.quorum);
         let ml = Arc::new(ManagedLedger::new(
             &tn.tenant,
             &tn.namespace,
@@ -766,7 +771,6 @@ impl Broker {
         mode: &str,
         initial: &str,
     ) -> anyhow::Result<Arc<SubscriptionRuntime>> {
-
         // 获取订阅运行时
         if let Some(existing) = rt.get_sub(sub) {
             // 模式不匹配
@@ -878,9 +882,7 @@ impl Broker {
             let keys: Vec<_> = topics
                 .iter()
                 .filter(|(_, rt)| {
-                    rt.bundle == bundle_id
-                        && rt.name.tenant == tenant
-                        && rt.name.namespace == ns
+                    rt.bundle == bundle_id && rt.name.tenant == tenant && rt.name.namespace == ns
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -967,23 +969,69 @@ impl Broker {
         Ok(())
     }
 
-    /// Purpose: Ensure ownership and load for every partition of a base topic (`base-partition-{0..n-1}`).
+    /// Purpose: Persist partition count for a logical topic, then load every physical partition.
     ///
     /// Steps:
-    /// 1. Parse the base topic name.
-    /// 2. For `i` in `0..n`, build `{topic}-partition-{i}` and [`Self::get_or_load_topic`].
-    /// 3. Stop on the first load/ownership failure.
+    /// 1. Parse the logical base topic name.
+    /// 2. CAS-write Meta `part/{tenant}/{ns}/{topic}` to `n` (clamp ≥1; refuse shrink; no-op if equal).
+    /// 3. For `i` in `0..n`, build `{topic}-partition-{i}` and [`Self::get_or_load_topic`].
+    /// 4. Stop on the first load/ownership failure (Meta already holds `n` so peers can finish load).
+    ///
+    /// Failure: Meta `CasRejected` → shrink refused; ownership/`not preferred` propagate as today.
     pub async fn ensure_partitioned_topic(&self, base: &str, n: i32) -> anyhow::Result<()> {
         let tn = TopicName::parse(base).map_err(|e| anyhow::anyhow!(e))?;
+        let n = n.max(1);
+        self.meta
+            .put_partition_meta(&tn.tenant, &tn.namespace, &tn.topic, n)
+            .await
+            .map_err(|e| match e {
+                om_metadata::Error::CasRejected => {
+                    anyhow::anyhow!("{}", fail::PARTITION_SHRINK)
+                }
+                other => other.into(),
+            })?;
         for i in 0..n {
             let pt = TopicName {
                 tenant: tn.tenant.clone(),
                 namespace: tn.namespace.clone(),
-                topic: format!("{}-partition-{i}", tn.topic),
+                topic: om_metadata::physical_partition_leaf(&tn.topic, i),
             };
             self.get_or_load_topic(&pt).await?;
         }
         Ok(())
+    }
+
+    /// Purpose: Return partition metadata JSON for Admin GET (`{ "partitions": N }`).
+    ///
+    /// Steps:
+    /// 1. Parse logical base topic.
+    /// 2. `get_partition_meta`; `NotFound` → `{ "partitions": 1 }` (default single shard).
+    pub async fn get_partition_meta_json(&self, base: &str) -> anyhow::Result<serde_json::Value> {
+        use crate::keys::admin;
+        let tn = TopicName::parse(base).map_err(|e| anyhow::anyhow!(e))?;
+        let n = match self
+            .meta
+            .get_partition_meta(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(rec) => rec.value.partitions.max(1),
+            Err(om_metadata::Error::NotFound) => 1,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(json!({ (admin::PARTITIONS): n }))
+    }
+
+    /// Resolve partition count for a logical base (default 1 when meta missing).
+    async fn partition_count(&self, tn: &TopicName) -> anyhow::Result<i32> {
+        match self
+            .meta
+            .get_partition_meta(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(rec) => Ok(rec.value.partitions.max(1)),
+            Err(om_metadata::Error::NotFound) => Ok(1),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Purpose: Mark candidate ledger ids as OL orphans when they are absent from the topic index.
@@ -1051,8 +1099,7 @@ impl Broker {
         ns: &str,
         p: Policy,
     ) -> anyhow::Result<()> {
-        p.validate_persistence()
-            .map_err(|e| anyhow::anyhow!(e))?;
+        p.validate_persistence().map_err(|e| anyhow::anyhow!(e))?;
         self.meta.put_ns_policy(tenant, ns, &p.to_meta()).await?;
         self.set_policy(tenant, ns, p);
         Ok(())
@@ -1183,9 +1230,7 @@ impl Broker {
                 {
                     let _ = self.unload_bundle(tenant, ns, bundle).await;
                 }
-                self.meta
-                    .force_clear_ownership(tenant, ns, bundle)
-                    .await?;
+                self.meta.force_clear_ownership(tenant, ns, bundle).await?;
             }
         }
 
@@ -1226,8 +1271,7 @@ impl Broker {
         if self.status.lock().as_str() != status::SERVING {
             anyhow::bail!("{}", fail::DRAINING);
         }
-        let remote = target_broker
-            .filter(|t| !t.is_empty() && *t != self.cfg.broker_id.as_str());
+        let remote = target_broker.filter(|t| !t.is_empty() && *t != self.cfg.broker_id.as_str());
         if let Some(t) = remote {
             if already_forwarded {
                 anyhow::bail!("{}", admin::REMOTE_FORWARD_LOOP);
@@ -1277,11 +1321,17 @@ impl Broker {
     ) -> anyhow::Result<()> {
         use crate::keys::admin;
         let rec = self.meta.get_node(target_id).await.map_err(|e| match e {
-            om_metadata::Error::NotFound => anyhow::anyhow!("{}: {target_id}", admin::REMOTE_UNAVAILABLE),
+            om_metadata::Error::NotFound => {
+                anyhow::anyhow!("{}: {target_id}", admin::REMOTE_UNAVAILABLE)
+            }
             other => other.into(),
         })?;
         if rec.value.status != status::SERVING {
-            anyhow::bail!("{}: {target_id} status={}", admin::REMOTE_UNAVAILABLE, rec.value.status);
+            anyhow::bail!(
+                "{}: {target_id} status={}",
+                admin::REMOTE_UNAVAILABLE,
+                rec.value.status
+            );
         }
         let base = rec
             .value
@@ -1295,7 +1345,12 @@ impl Broker {
                     Some(derive_admin_http(&rec.value.addr, ":8080"))
                 }
             })
-            .ok_or_else(|| anyhow::anyhow!("{}: {target_id} missing admin_http", admin::REMOTE_UNAVAILABLE))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: {target_id} missing admin_http",
+                    admin::REMOTE_UNAVAILABLE
+                )
+            })?;
         let url = format!(
             "{}/admin/v1/namespaces/{}/{}/bundles/{}/load",
             base.trim_end_matches('/'),
@@ -1369,13 +1424,12 @@ impl Broker {
         }
     }
 
-    /// Purpose: Ensure a non-partitioned topic is owned and loaded on this broker (Admin PUT).
+    /// Purpose: Ensure a logical topic exists with the default single physical shard (Admin PUT).
     ///
-    /// Steps: parse topic → [`Self::get_or_load_topic`].
+    /// Steps: delegate to [`Self::ensure_partitioned_topic`] with `n=1`
+    /// (`{topic}-partition-0` only — no separate non-partitioned physical name).
     pub async fn ensure_topic(&self, topic: &str) -> anyhow::Result<()> {
-        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
-        self.get_or_load_topic(&tn).await?;
-        Ok(())
+        self.ensure_partitioned_topic(topic, 1).await
     }
 
     /// Load topic index, treating missing as `None`.
@@ -1394,17 +1448,41 @@ impl Broker {
         }
     }
 
-    
-    /// Purpose: Delete topic index after closing the open ledger (Admin DELETE lifecycle).
+    /// Purpose: Delete a topic after closing open ledgers (Admin DELETE lifecycle).
     ///
     /// Steps:
-    /// 1. Parse topic; if loaded locally, fence + `close_for_unload` and drop runtime.
+    /// 1. Parse the path. Physical `{…}-partition-{i}` → delete that shard only.
+    /// 2. Logical base → resolve N (default 1) and delete each `{topic}-partition-{i}`, then `part/` meta.
+    pub async fn delete_topic(&self, topic: &str, force: bool) -> anyhow::Result<()> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if om_metadata::is_physical_partition_leaf(&tn.topic) {
+            return self.delete_physical_topic(&tn, force).await;
+        }
+        let n = self.partition_count(&tn).await?;
+        for i in 0..n {
+            let pt = TopicName {
+                tenant: tn.tenant.clone(),
+                namespace: tn.namespace.clone(),
+                topic: om_metadata::physical_partition_leaf(&tn.topic, i),
+            };
+            self.delete_physical_topic(&pt, force).await?;
+        }
+        let _ = self
+            .meta
+            .delete_partition_meta(&tn.tenant, &tn.namespace, &tn.topic)
+            .await;
+        Ok(())
+    }
+
+    /// Purpose: Delete one physical topic index after closing the open ledger.
+    ///
+    /// Steps:
+    /// 1. If loaded locally, fence + `close_for_unload` and drop runtime.
     /// 2. Load index; if open id set, OL close + `clear_open_ledger`.
     /// 3. Without `force`: refuse when `ledger_ids` still non-empty (trim not run).
     /// 4. With `force`: `mark_orphan` each remaining id, then `delete_index`.
-    /// 5. When chain already empty, delete the index key.
-    pub async fn delete_topic(&self, topic: &str, force: bool) -> anyhow::Result<()> {
-        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+    /// 5. When chain already empty / missing, return Ok.
+    async fn delete_physical_topic(&self, tn: &TopicName, force: bool) -> anyhow::Result<()> {
         let key = tn.as_str();
         // Drop the topics mutex before any `.await` (parking_lot guards are !Send;
         // do not fold into `if let … = self.topics.lock()…` or the guard spans the await).
@@ -1415,7 +1493,7 @@ impl Broker {
             rt.stop_all();
             let _ = rt.ml.close_for_unload().await;
         }
-        let Some(rec) = self.get_index_opt(&tn).await? else {
+        let Some(rec) = self.get_index_opt(tn).await? else {
             return Ok(());
         };
         if let Some(open) = rec.value.open_ledger_id {
@@ -1426,7 +1504,7 @@ impl Broker {
                 .await;
         }
         // Re-read after clear_open_ledger so delete_index uses the current version.
-        let Some(rec) = self.get_index_opt(&tn).await? else {
+        let Some(rec) = self.get_index_opt(tn).await? else {
             return Ok(());
         };
         if !rec.value.ledger_ids.is_empty() && !force {
@@ -1531,7 +1609,11 @@ impl Broker {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         let now = self.meta.clock.now_unix_milli();
         let bundle_id = tn.bundle_id(self.cfg.num_bundles);
-        let owner = match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
+        let owner = match self
+            .meta
+            .lookup(&tn.tenant, &tn.namespace, &bundle_id)
+            .await
+        {
             Ok(rec) if !rec.broker_id.is_empty() && now <= rec.lease_expire_at => Some(json!({
                 (ts::BROKER_ID): rec.broker_id,
                 (ts::BROKER_ADDR): rec.broker_addr,
@@ -1636,7 +1718,11 @@ impl Broker {
         let bundle_id = tn.bundle_id(self.cfg.num_bundles);
         let now = self.meta.clock.now_unix_milli();
         let hb_grace_ms = (self.cfg.lease_ttl.as_millis() as i64).saturating_mul(2);
-        let live_owner = match self.meta.lookup(&tn.tenant, &tn.namespace, &bundle_id).await {
+        let live_owner = match self
+            .meta
+            .lookup(&tn.tenant, &tn.namespace, &bundle_id)
+            .await
+        {
             Ok(rec) if !rec.broker_id.is_empty() && now <= rec.lease_expire_at => {
                 let node_ok = match self.meta.get_node(&rec.broker_id).await {
                     Ok(n)
@@ -1740,11 +1826,7 @@ impl Broker {
                 return;
             }
         };
-        let cluster_min = loads
-            .iter()
-            .map(|l| l.owned_bundles)
-            .min()
-            .unwrap_or(0);
+        let cluster_min = loads.iter().map(|l| l.owned_bundles).min().unwrap_or(0);
         if !self.load.should_unload(
             local_owned,
             self.cfg.max_bundles_per_broker as usize,
@@ -1792,7 +1874,6 @@ impl Broker {
         idempotent: bool,
         payload: &[u8],
     ) -> anyhow::Result<(u64, u64)> {
-
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
@@ -1812,7 +1893,8 @@ impl Broker {
         }
 
         // 确保 backlog 和 发布速率配额
-        if !self.quota.backlog_ok(&tn.ns_id()) || !self.quota.allow_publish(&tn.ns_id(), payload.len())
+        if !self.quota.backlog_ok(&tn.ns_id())
+            || !self.quota.allow_publish(&tn.ns_id(), payload.len())
         {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::QUOTA);
@@ -1836,7 +1918,7 @@ impl Broker {
             e
         })?;
 
-        // 添加 backlog 
+        // 添加 backlog
         self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
@@ -1905,7 +1987,8 @@ impl Broker {
         } else {
             om_wire::pack_entry_payload(parts)
         };
-        if !self.quota.backlog_ok(&tn.ns_id()) || !self.quota.allow_publish(&tn.ns_id(), packed.len())
+        if !self.quota.backlog_ok(&tn.ns_id())
+            || !self.quota.allow_publish(&tn.ns_id(), packed.len())
         {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::QUOTA);
@@ -2103,7 +2186,11 @@ impl Broker {
     /// 1. Read optional `authToken` from the Connect body.
     /// 2. If a broker token is configured and does not match, reply AuthFailed with no body.
     /// 3. Otherwise reply Connected with protocol / max size / server version.
-    async fn on_connect(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+    async fn on_connect(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
         let body = frame_body(fr);
         let token = body_str(&body, fields::AUTH_TOKEN, "");
         let auth_ok = self.cfg.auth_token.is_empty() || token == self.cfg.auth_token;
@@ -2192,7 +2279,8 @@ impl Broker {
                 broker_err = Some(err::PRODUCER_BUSY);
             } else {
                 // 插入生产者ID
-                sess.producers.insert(pid, (topic.into(), name.into(), idem));
+                sess.producers
+                    .insert(pid, (topic.into(), name.into(), idem));
                 // 记录生产者ID
                 sess.note_producer_id(pid);
             }
@@ -2517,8 +2605,10 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Resolve consumer / topic / subscription when present (missing state skips enqueue).
-    /// 2. Enqueue cumulative and/or individual positions; clear Shared pending for individuals.
-    /// 3. Always reply AckResponse for the request id.
+    /// 2. Cumulative: enqueue cursor advance; clear Shared/Key_Shared pending ≤ that position.
+    /// 3. Individual: clear each pending entry and enqueue individual cursor updates.
+    /// 4. Reply `AckResponse` only when `request_id != 0` (fire-and-forget acks skip the reply
+    ///    so the client does not decode a useless twin frame per message).
     async fn on_ack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
         let body = frame_body(fr);
         let cid = body_u64(&body, fields::CONSUMER_ID);
@@ -2528,13 +2618,12 @@ impl Broker {
                 if let Ok(rt) = self.get_or_load_topic(&tn).await {
                     let sr = rt.get_sub(&sub);
                     if let Some(cum) = body.get(fields::CUMULATIVE) {
-                        self.flush.enqueue(
-                            &tn.tenant,
-                            &tn.namespace,
-                            &tn.topic,
-                            &sub,
-                            position_from_json(cum),
-                        );
+                        let pos = position_from_json(cum);
+                        if let Some(sr) = &sr {
+                            sr.disp.ack_cumulative_pending(pos.clone());
+                        }
+                        self.flush
+                            .enqueue(&tn.tenant, &tn.namespace, &tn.topic, &sub, pos);
                     }
                     if let Some(inds) = body.get(fields::INDIVIDUAL).and_then(|v| v.as_array()) {
                         for ind in inds {
@@ -2555,6 +2644,10 @@ impl Broker {
             }
         }
 
+        // request_id 0 = unassociated / pipelined fire-and-forget (wire 21); no AckResponse.
+        if fr.header.request_id == 0 {
+            return Ok(());
+        }
         sess.write_header(&wire_reply(
             types::ACK_RESPONSE,
             fr.header.request_id,

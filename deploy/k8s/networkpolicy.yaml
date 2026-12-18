@@ -1,0 +1,32 @@
+# Broker data plane is Proxy-only (design/14). Admin remains reachable from Console.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-data-plane-internal
+  namespace: open-message
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    # OM wire (:6650) — only Proxy
+    - from:
+        - podSelector:
+            matchLabels:
+              app: proxy
+      ports:
+        - protocol: TCP
+          port: 6650
+    # Admin HTTP (:8080) — Proxy (roster) + Console BFF
+    - from:
+        - podSelector:
+            matchLabels:
+              app: proxy
+        - podSelector:
+            matchLabels:
+              app: console
+      ports:
+        - protocol: TCP
+          port: 8080

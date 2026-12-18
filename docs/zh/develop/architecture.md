@@ -33,7 +33,7 @@
 
 - **`docs/zh/develop/design/*` 已定能力全部落地**，没有「设计了但不做 / 可选砍掉」。
 - 只允许 **按里程碑分期**（M0→M3…），不允许用「非目标」裁掉细章。
-- M1 可用直连调试 Broker，但 **Proxy、四订阅模式、AutoRecovery、Warm Standby、冷层 offload** 均在总交付清单内，按计划实现。
+- **用户数据面必须经 Proxy**（禁止直连 Broker）；**四订阅模式、AutoRecovery、Warm Standby、冷层 offload** 均在总交付清单内，按计划实现。
 - 架构约束（仍须遵守，不是「不做功能」）：单 partition 单 writer；消息体不落 Broker 盘；主写不是对象存储。
 
 一句话：**设计范围内的能力都要做；分期是顺序，不是范围缩减。**
@@ -555,7 +555,7 @@ flowchart TB
 
 产品边界外 / 远期另章：Functions、IO、SQL、跨 topic 事务、Geo。  
 下列为 **分期交付（非砍项）**：LoadManager **半自动（M2 退出条件）** / 自动 split（M3）、open-ledger AutoRecovery 集成验收、Tiered offload、双 Meta 对账（[design/27](./design/27-dual-meta-ops.md)）。  
-**Proxy：生产默认入口，必做；M1 可用直连调试，M2 落地进程**（[14-proxy.md](./design/14-proxy.md)）。
+**Proxy：唯一用户入口，必做；带分区路由**（[14-proxy.md](./design/14-proxy.md)）。
 
 ---
 
@@ -778,7 +778,7 @@ partitioned: persistent://{tenant}/{namespace}/{topic}-partition-{i}
 ```
 
 - **Tenant / Namespace**：多租户与策略边界（§18）。  
-- **Topic**：逻辑名；非分区 topic 一个 ManagedLedger。  
+- **Topic**：逻辑名；物理 ML 为 `{topic}-partition-{i}`（默认 N=1）。  
 - **Partitioned topic**：N 个独立 partition，**每个 partition 自有 ML / ledger 链 / ownership**（与 Pulsar 一致）。
 
 ### 16.2 Bundle（调度单位）
@@ -1000,7 +1000,7 @@ Tenant → Namespace → Topic / Bundle
 | [design/11-ledger-recovery-deep.md](./design/11-ledger-recovery-deep.md) | **深挖** Fence 法定人数、Recover 伪代码、诈尸/双 Recover |
 | [design/12-cross-failure-scenarios.md](./design/12-cross-failure-scenarios.md) | **深挖** 跨组件组合故障与自愈层 |
 | [design/13-flows-and-diagrams.md](./design/13-flows-and-diagrams.md) | **流程与设计图总册**：目录 G0–UX + 跨文档图索引 |
-| [design/14-proxy.md](./design/14-proxy.md) | **Proxy** 生产默认入口；转发到 owner；与直连双模式 |
+| [design/14-proxy.md](./design/14-proxy.md) | **Proxy** 唯一用户入口；分区路由 + 转发到 owner |
 | [design/15-availability-failover-window.md](./design/15-availability-failover-window.md) | **可用性** 切主不可用窗口；优雅重启 vs 崩溃；重试/Proxy/幂等缓解 |
 | [design/16-warm-standby.md](./design/16-warm-standby.md) | **Warm Standby** 软状态同步、Promote+Fence、短路径 Recover、阶段 |
 | [design/17-storage-vs-bookkeeper.md](./design/17-storage-vs-bookkeeper.md) | 主存 vs BookKeeper；账本 Meta 在 open-ledger |

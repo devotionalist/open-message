@@ -116,7 +116,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 
 | Role | If absent | Why this function | Rejected alternative |
 |---|---|---|---|
-| **Proxy** | Address storms; hard to expose Owners on public net | Unified entry + forward; no durable messages | “Stateless ⇒ no gateway needed” |
+| **Proxy** | Address storms; hard to expose Owners; **add-partition must be user-transparent** | Unified entry + **partition routing fan-out**; no durable messages; no assign-order | “Stateless ⇒ no gateway”; “dumb transparent Proxy is enough”; “keep routing in SDK (recreate Producer when N grows)” |
 | **Owner** | Dual-write forks | Single-writer ordering + Qa Receipt | Multi-active successful writes |
 | **Standby** | Long cold-cut window | Warm-up shortens RTO; still Fence | Dual Primary |
 | **ManagedLedger** | Business entangled with storage | Only orchestrates chain + assigns order; Meta in OL | Broker self-manages LedgerMeta |

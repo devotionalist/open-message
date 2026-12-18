@@ -66,11 +66,12 @@
 
 | 项 | 约定摘要 |
 |---|---|
-| 入口 | **生产默认经 Proxy**（单一 service URL）；直连 Broker 仅内网/开发 |
+| 入口 | **必须经 Proxy**（单一 service URL）；**禁止**用户直连 Broker 数据面 |
 | Lookup | 地址变化靠 Lookup / SDK 自动刷新；勿写死 Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`；BatchSend Receipt 同 entry + `batchIndex` |
 | 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配）；BatchSend 占 **1** 槽 |
-| 客户端攒批 | `BatchSend`（多消息一 entry）；SDK 可 linger；见 [produce](../../usage/user/produce.md) |
+| 客户端攒批 | `BatchSend` **默认开启**（多消息一 entry）；须显式关闭才走单条 `Send`；见 [produce](../../usage/user/produce.md) |
+| 分区 topic | 默认 N=1；Admin 可增 N；应用只认逻辑名（路由在 Proxy）；跨分区无全局序 |
 | 消费背压 | `Flow(permits)`；无许可不推送 |
 | 订阅模式 | Exclusive / Failover / Shared / Key_Shared |
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
@@ -91,6 +92,7 @@
 4. 未 Receipt：不向业务回调「成功」
 5. 幂等：显式 enable；要求稳定 producer_name + 单调 sequence_id
 6. 消费：Subscribe 后发 Flow；处理完再 Ack；Shared 用 individual
+7. 生产攒批：默认 BatchSend；仅当用户显式 DisableBatching / disable_batching 时单条 Send
 ```
 
 无默认重试的「裸协议客户端」须在文档标明「高级 / 自建重试」。
