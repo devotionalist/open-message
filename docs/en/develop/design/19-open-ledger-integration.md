@@ -54,6 +54,7 @@ Full component role catalog (all roles inside/outside Broker): [35-component-rol
 | Broker node registry | open-message Metadata · NodeStore | Broker | Own job |
 | Fence + Recover algorithm | open-ledger Client + its Metadata | Client executes | On Owner switch **calls** Client Recover/Close/Create, then updates LedgerIndex |
 | **MarkOrphan** | open-ledger LedgerMeta | **OL Client** | Call when attach-to-chain permanently fails; see [20](./20-broker-openledger-contract.md), [22](./22-orphan-gc.md); ban Broker self-scanning disks to delete |
+| **Trim schedule** | OM Index / Cursor / NS retention | **Owner Broker** | Decide eligibility and unlink Index first; OL only `Delete`; see [41](./41-trim.md) |
 | OffloadLocation | open-ledger LedgerMeta | OL / offload worker | Broker does not write; read via Client |
 | ledgerId allocation / ensemble | open-ledger Client | Client | Only passes E/Qw/Qa etc. policy; see [20](./20-broker-openledger-contract.md) |
 

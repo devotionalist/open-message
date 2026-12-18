@@ -144,6 +144,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | WS | Promote | Shorten window, still single primary | Early detect+CAS+Fence | Wait full TTL or skip Fence |
 | OR | MarkOrphan | Prevent disk leak without false delete | Explicit mark+grace | Sample Index then delete |
 | OF | Offload | Hot path does not write object store | Unload after CLOSED; location in OL | Primary-write object store |
+| TR | Trim | Consumed CLOSED reclaimable without dropping unacked | Owner decides → unlink Index → OL Delete | OL reads Cursor; Delete then unlink |
 | DM | Dual-Meta reconcile | Gaps discoverable in non-atomic world | Full-ref diff | Pretend two Metas are atomic |
 | UX | User-transparent | Apps do not manually fix cluster | SDK retry+Proxy | Require apps change Owner IP |
 | S1–S3/SI | Scale in/out | Add nodes raise concurrency without moving history | Migrate ownership / new ledgers | Move historical message bodies |

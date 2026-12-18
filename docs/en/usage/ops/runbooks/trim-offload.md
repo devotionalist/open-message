@@ -2,7 +2,7 @@
 
 > Language: [中文](../../../ops/runbooks/trim-offload.md) | **English**
 
-Spec: [32-operations.md](../../../zh/develop/design/32-operations.md) §8.2. Design: [01](../../../zh/develop/design/01-ledger.md) Trim, [24](../../../zh/develop/design/24-offload.md).
+Spec: [32-operations.md](../../../develop/design/32-operations.md) §8.2. Design: [41](../../../develop/design/41-trim.md) owner trim, [24](../../../develop/design/24-offload.md).
 
 ## 1. Symptoms
 
@@ -19,10 +19,11 @@ Aggressive Trim makes history unreadable; Offload failures keep consuming disk.
 
 ## 4. Steps
 
-1. Confirm Cursor/retention watermark allows Trim.  
-2. Run Trim (Admin/automatic).  
-3. Offload: write OffloadLocation → verify readable → then delete hot replicas (design order).  
-4. Watch disk and read latency.
+1. Confirm **every** durable cursor has passed the CLOSED prefix and namespace retention has elapsed. With no durable subscription the owner **does not** auto-delete.  
+2. Owner automatic Trim: Cas-unlink `LedgerIndex`, then `Client.Delete`; Delete failure becomes MarkOrphan. Watch `trimDeleted` / `ledgerRolls` on `/admin/v1/stats`.  
+3. To reclaim disk sooner, wait for the next `OM_TRIM_EVERY_MS` tick (default 10s). Consumed data still on OPEN rolls first (size default 4096, or fully-acked roll).  
+4. Offload: write OffloadLocation → verify readable → then delete hot replicas (design order). Do not delete hot copies before verify.  
+5. Watch disk and read latency.
 
 ## 5. Verification
 

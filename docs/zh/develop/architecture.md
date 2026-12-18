@@ -230,7 +230,7 @@ stateDiagram-v2
 | **Append** | 唯一 writer 经 Client 追加；并行 Qw、等 Qa；更新内存 LAC |
 | **Close/Seal（正常）** | Client Close → OL LedgerMeta `CLOSED`+lastEntryId；之后只读 |
 | **Fence + Recovery（故障）** | Client Fence/Recover → OL Meta 钉尾；见下节 |
-| **Delete** | cursor 越过且 retention 允许后：Index 摘链 + Client.Delete（OL） |
+| **Delete** | cursor 越过且 retention 允许后：Owner 先 Index 摘链再 Client.Delete（OL）；见 [41](./design/41-trim.md) |
 
 **为何滚动多个 ledger**：  
 1）故障后旧 ledger 只能关闭，必须开新本续写；  
@@ -761,7 +761,7 @@ Cursor = {
 ### 15.3 语义摘要
 
 - 新订阅默认 **latest**；可配置 earliest。  
-- 删账本：该 topic **全部** cursor 越过且 retention 允许。  
+- 删账本：该 topic **全部** cursor 越过且 retention 允许；Owner 自动调度见 [41](./design/41-trim.md)。  
 - Nack / ackTimeout / DLQ：M2+。  
 - Cursor 刷盘与消息 QPS 解耦；崩溃窗口 at-least-once。  
 - 切主：重建 Dispatcher，未 ack 重投。
@@ -1011,6 +1011,7 @@ Tenant → Namespace → Topic / Bundle
 | [design/22-orphan-gc.md](./design/22-orphan-gc.md) | **Orphan ledger GC**：与 OL 协作、grace、验收 |
 | [design/23-producer-idempotency.md](./design/23-producer-idempotency.md) | **生产幂等** producerName+sequenceId |
 | [design/24-offload.md](./design/24-offload.md) | Offload；OffloadLocation 仅 OL LedgerMeta |
+| [design/41-trim.md](./design/41-trim.md) | **OM Owner trim**：CLOSED 前缀、全 cursor、retention、先摘 Index |
 | [design/25-admin-api.md](./design/25-admin-api.md) | Admin HTTP：topic/bundle/unload |
 | [design/26-standby-wire.md](./design/26-standby-wire.md) | Warm Standby Broker↔Broker 同步流 |
 | [design/27-dual-meta-ops.md](./design/27-dual-meta-ops.md) | **双 Meta** 对账、分面故障、耦合发布 |

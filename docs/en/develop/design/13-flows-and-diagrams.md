@@ -32,6 +32,7 @@ Coverage: Client/Proxy produce/consume → Lookup/backpressure/idempotency → O
 | WS | **Warm Standby Promote** | §13 | 16, 26 |
 | OR | **Ledger-roll failure → MarkOrphan** | §14 | 02, 22 |
 | OF | **Offload cold tier** | §15 | 24 |
+| TR | **Owner trim** | §15.1 | 41, 04 |
 | DM | **Dual-Meta reconcile** | §16 | 27 |
 | SI | **Scale-in Broker** | §17 | 05, 32 |
 | UX | **User-transparent path (Client view)** | §18 | 15, 33, 34 |
@@ -820,6 +821,31 @@ sequenceDiagram
 
 ---
 
+## 15.1 Owner trim (TR)
+
+Authority: [41](./41-trim.md). Schedule on the OM owner; OL only executes Delete.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Own as OwnerBroker
+  participant Idx as LedgerIndex
+  participant Cur as CursorStore
+  participant OL as open_ledger
+
+  Own->>Cur: flush + list durable cursors
+  Own->>Own: roll OPEN if size/time/fully-acked
+  Own->>OL: LedgerMeta CLOSED? lastEntryId
+  Note over Own: no subscription / any cursor behind / OPEN → stop
+  Own->>Idx: CAS unlink CLOSED prefix
+  Own->>OL: Client.Delete(L)
+  alt Delete fails
+    Own->>OL: MarkOrphan(L)
+  end
+```
+
+---
+
 ## 16. Dual-Meta reconcile (DM)
 
 Authority: [27](./27-dual-meta-ops.md).
@@ -935,7 +961,7 @@ Diagrams not redrawn here but required for review:
 | Receive / four modes | §2, §12 |
 | Primary down / warm standby | §3, §4, §13 |
 | Add/shrink Broker, Bookie, Meta | §6–§8, §17 |
-| Under-replication / Offload / Orphan | §9, §14, §15 |
+| Under-replication / Offload / Orphan / Trim | §9, §14, §15, §15.1 |
 | Dual Meta | §16 |
 | Why users feel transparent | §18 |
 | Other whole-repo diagrams | §19 |

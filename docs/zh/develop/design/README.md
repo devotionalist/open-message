@@ -57,6 +57,7 @@ L4  28 →（开发 30 / 测试 31 / 运维 32 / 客户 33）→ 36
 | 19 | [19-open-ledger-integration.md](./19-open-ledger-integration.md) |
 | 20 | [20-broker-openledger-contract.md](./20-broker-openledger-contract.md) |
 | 24 | [24-offload.md](./24-offload.md) |
+| 41 | [41-trim.md](./41-trim.md) |
 
 ### B · 元数据与所有权
 

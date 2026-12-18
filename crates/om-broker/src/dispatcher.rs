@@ -37,7 +37,11 @@ fn next_fetch_ids(fetch: &Position, started: bool, ids: &[u64]) -> Option<(u64, 
         return Some((ids[0], 0));
     }
     if fetch.entry_id < 0 {
-        return Some((fetch.ledger_id.max(ids[0]), 0));
+        // Chain order, not numeric id: a trimmed mark must resume at the new head.
+        if ids.iter().any(|id| *id == fetch.ledger_id) {
+            return Some((fetch.ledger_id, 0));
+        }
+        return Some((ids[0], 0));
     }
     Some((fetch.ledger_id, (fetch.entry_id + 1) as u64))
 }
@@ -664,6 +668,25 @@ impl Dispatcher {
                 Ok(ids) if !ids.is_empty() => ids,
                 _ => return,
             };
+            // After trim, markDelete may still name a deleted ledger; resume at the new head.
+            if started && !ids.iter().any(|id| *id == fetch.ledger_id) {
+                match self.ml.refresh_ledger_ids().await {
+                    Ok(fresh) if !fresh.is_empty() => ids = fresh,
+                    _ => return,
+                }
+                if !ids.iter().any(|id| *id == fetch.ledger_id) {
+                    let mut st = self.state.lock();
+                    st.fetch_head = Position {
+                        ledger_id: ids[0],
+                        entry_id: -1,
+                    };
+                    st.read_head = Position {
+                        ledger_id: ids[0],
+                        entry_id: -1,
+                    };
+                    continue;
+                }
+            }
             let Some((lid, eid)) = next_fetch_ids(&fetch, started, &ids) else {
                 return;
             };
@@ -748,7 +771,19 @@ impl Dispatcher {
         if last >= 0 && (eid as i64) <= last {
             return None;
         }
-        let mut i = ids.iter().position(|id| *id == lid)?;
+        let mut i = match ids.iter().position(|id| *id == lid) {
+            Some(i) => i,
+            None => {
+                match self.ml.refresh_ledger_ids().await {
+                    Ok(fresh) if !fresh.is_empty() => {
+                        *ids = fresh;
+                    }
+                    _ => return None,
+                }
+                // Trimmed ledger: continue at the current chain head.
+                return Some((ids[0], 0));
+            }
+        };
         if i + 1 >= ids.len() {
             match self.ml.refresh_ledger_ids().await {
                 Ok(fresh) if fresh.len() > ids.len() => {
@@ -937,6 +972,17 @@ mod tests {
                 &ids
             ),
             Some((7, 4))
+        );
+        assert_eq!(
+            next_fetch_ids(
+                &Position {
+                    ledger_id: 99,
+                    entry_id: -1
+                },
+                true,
+                &ids
+            ),
+            Some((7, 0))
         );
     }
 

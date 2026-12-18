@@ -1,0 +1,77 @@
+# Ledger trim scheduling (OM)
+
+> Language: [中文](../../../zh/develop/design/41-trim.md) | **English**
+
+Upstream: [01](./01-ledger.md), [04](./04-cursor-subscription.md), [07](./07-multitenancy.md), [19](./19-open-ledger-integration.md), [22](./22-orphan-gc.md), [24](./24-offload.md).  
+Rationale template: [37](./37-design-rationale.md).
+
+## 0. Why this is reasonable
+
+| Question | Answer |
+|---|---|
+| Problem | CLOSED ledgers keep disk after consume if nothing schedules deletion |
+| Choice | **Schedule on the OM Broker owner**: Index + cursors + retention; unlink Index, then `Client.Delete` |
+| Rejected | Schedule inside OL (OL does not interpret topics/subscriptions); Broker disk scan; Delete before Index unlink |
+| Cost | Need CLOSED prefix via roll; retention>0 needs durable `fullyAckedAt`; unlink-then-delete failure becomes orphan |
+| Accept | No subscription → keep; any lagging cursor → keep; never trim OPEN; Index before OL Delete; unit tests in `trim` / `unlink_trim_prefix` |
+
+## 1. Boundary
+
+| Role | Does | Does not |
+|---|---|---|
+| **OM Broker owner** | Periodic scan of owned topics; eligibility; Cas-unlink `LedgerIndex`; call OL Delete | Scan Bookie directories; delete OPEN; delete with no durable subscription |
+| **OM Meta** | Index chain, `truncatedBefore`, `fullyAckedAt`; cursor markDelete | Store entry bytes |
+| **OL Client / Bookie** | `Delete`; `MarkOrphan` after delete failure | Read `/om/` cursors or decide retention |
+| **Nondurable reader** | — | Does not enter the trim gate ([40](./40-nondurable-reader.md)) |
+
+## 2. Eligibility
+
+A ledger may be trimmed only when:
+
+1. It is a prefix member of the Index chain **before OPEN**;
+2. OL LedgerMeta is **CLOSED** (authoritative; Index hint is unused);
+3. The topic has **at least one** durable cursor, and **every** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`);
+4. Namespace `retention_ms<=0` (unset: delete as soon as fully acked), or `now >= fullyAckedAt + retention_ms`.
+
+`fullyAckedAt` is written on the Index the first time every durable cursor is observed past the ledger, so a broker restart does not reset the retention clock.
+
+## 3. Steps (one topic)
+
+```text
+Owner tick
+  → flush Cursor
+  → roll when needed:
+       size `OM_ROLL_MAX_ENTRIES` default 4096 (0 disables)
+       time `ROLL_EVERY` seconds (0 disables)
+       or OPEN is non-empty and every durable cursor has passed that OPEN
+  → no durable subscription? stop
+  → for each CLOSED prefix ledger: CLOSED? every cursor past? retention?
+  → re-read cursors; any lag stops the unlink
+  → Cas-unlink Index prefix (must not include OPEN)
+  → Client.Delete; MarkOrphan on failure
+  → refresh local ledger chain; Dispatcher resumes at the new chain head if mark still names a trimmed ledger
+```
+
+Fixed order: **Index unlink first, then OL Delete**. The reverse leaves Index pointing at a deleted ledger (`index_ledger_missing_ol`).
+
+## 4. Roll
+
+Trim deletes CLOSED ledgers only. Consumed data still on OPEN must Close first. On the same tick the owner:
+
+- rolls when OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES` (`0` disables size roll);
+- or `ROLL_EVERY>0`, the last-roll clock elapsed, and OPEN is non-empty;
+- or the topic has at least one durable cursor and every durable cursor has passed the non-empty OPEN ledger.
+
+## 5. Config
+
+| Env | Default | Meaning |
+|---|---|---|
+| `OM_TRIM_EVERY_MS` | 10000 | Owner scan period |
+| `OM_ROLL_MAX_ENTRIES` | 4096 | Size roll; 0 disables |
+| `ROLL_EVERY` | unset / 0 | Time-roll seconds |
+
+Metrics: `trimDeleted`, `ledgerRolls` (`/admin/v1/stats`).
+
+## 6. Phases
+
+- This version: automatic trim schedule plus size/time/fully-acked roll. Offload state machine remains [24](./24-offload.md) (do not delete hot copies before verify).

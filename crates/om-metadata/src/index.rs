@@ -28,13 +28,7 @@ impl Store {
         expect: u64,
         v: &LedgerIndexValue,
     ) -> Result<u64> {
-        cas_json(
-            self.raw.as_ref(),
-            &index_key(tenant, ns, topic),
-            expect,
-            v,
-        )
-        .await
+        cas_json(self.raw.as_ref(), &index_key(tenant, ns, topic), expect, v).await
     }
 
     /// Append `new_id` to the chain and mark it as the sole open ledger (idempotent re-entry).
@@ -122,9 +116,7 @@ impl Store {
         topic: &str,
         expect: u64,
     ) -> Result<()> {
-        self.raw
-            .delete(&index_key(tenant, ns, topic), expect)
-            .await
+        self.raw.delete(&index_key(tenant, ns, topic), expect).await
     }
 
     /// List topic ledger indexes.
@@ -158,5 +150,155 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// CAS-remove a prefix of CLOSED ledger ids after trim eligibility is decided.
+    ///
+    /// Steps:
+    /// 1. Load the index (fail if missing).
+    /// 2. Require `trim_ids` to be a prefix of `ledger_ids` and not contain `open_ledger_id`.
+    /// 3. Drop those ids, set `truncated_before` to the first remaining id (or last trimmed),
+    ///    and remove matching `fully_acked_at` entries.
+    /// 4. CAS at the loaded version; retry up to 16 times on conflict.
+    ///
+    /// Returns the new index value. Failure: `NotFound`, prefix mismatch, or exhausted CAS.
+    pub async fn unlink_trim_prefix(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        trim_ids: &[u64],
+    ) -> Result<LedgerIndexValue> {
+        if trim_ids.is_empty() {
+            return self.get_index(tenant, ns, topic).await.map(|r| r.value);
+        }
+        let key = index_key(tenant, ns, topic);
+        for _ in 0..16 {
+            let rec = get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await?;
+            let mut v = rec.value;
+            if v.ledger_ids.len() < trim_ids.len() || v.ledger_ids[..trim_ids.len()] != *trim_ids {
+                return Err(Error::Other(anyhow::anyhow!("trim prefix mismatch")));
+            }
+            if let Some(open) = v.open_ledger_id {
+                if trim_ids.iter().any(|id| *id == open) {
+                    return Err(Error::Other(anyhow::anyhow!(
+                        "trim refused: open ledger in prefix"
+                    )));
+                }
+            }
+            v.ledger_ids.drain(..trim_ids.len());
+            for id in trim_ids {
+                v.fully_acked_at.remove(id);
+            }
+            v.truncated_before = v
+                .ledger_ids
+                .first()
+                .copied()
+                .or_else(|| trim_ids.last().copied());
+            match cas_json(self.raw.as_ref(), &key, rec.version, &v).await {
+                Ok(_) => return Ok(v),
+                Err(Error::VersionConflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::VersionConflict)
+    }
+
+    /// Record first-seen fully-acked timestamps for retention, without unlinking.
+    ///
+    /// Steps:
+    /// 1. Load index; retry CAS up to 16 times.
+    /// 2. Insert `now_ms` for each id in `ledger_ids` that has no clock yet.
+    /// 3. Skip CAS when every id already has a timestamp.
+    pub async fn mark_fully_acked_at(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        ledger_ids: &[u64],
+        now_ms: i64,
+    ) -> Result<()> {
+        if ledger_ids.is_empty() {
+            return Ok(());
+        }
+        let key = index_key(tenant, ns, topic);
+        for _ in 0..16 {
+            let rec = get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await?;
+            let mut v = rec.value;
+            let mut dirty = false;
+            for id in ledger_ids {
+                if v.fully_acked_at.get(id).is_none() {
+                    v.fully_acked_at.insert(*id, now_ms);
+                    dirty = true;
+                }
+            }
+            if !dirty {
+                return Ok(());
+            }
+            match cas_json(self.raw.as_ref(), &key, rec.version, &v).await {
+                Ok(_) => return Ok(()),
+                Err(Error::VersionConflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::VersionConflict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Store;
+
+    #[tokio::test]
+    async fn unlink_trim_prefix_drops_head_and_sets_truncated_before() {
+        let s = Store::with_memory();
+        s.append_open_ledger("public", "default", "t", 1)
+            .await
+            .unwrap();
+        s.clear_open_ledger("public", "default", "t", 1)
+            .await
+            .unwrap();
+        s.append_open_ledger("public", "default", "t", 2)
+            .await
+            .unwrap();
+        let v = s
+            .unlink_trim_prefix("public", "default", "t", &[1])
+            .await
+            .unwrap();
+        assert_eq!(v.ledger_ids, vec![2]);
+        assert_eq!(v.truncated_before, Some(2));
+        assert_eq!(v.open_ledger_id, Some(2));
+    }
+
+    #[tokio::test]
+    async fn unlink_refuses_open_ledger() {
+        let s = Store::with_memory();
+        s.append_open_ledger("public", "default", "t", 7)
+            .await
+            .unwrap();
+        let err = s
+            .unlink_trim_prefix("public", "default", "t", &[7])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("open ledger"));
+    }
+
+    #[tokio::test]
+    async fn unlink_refuses_non_prefix() {
+        let s = Store::with_memory();
+        s.append_open_ledger("public", "default", "t", 1)
+            .await
+            .unwrap();
+        s.clear_open_ledger("public", "default", "t", 1)
+            .await
+            .unwrap();
+        s.append_open_ledger("public", "default", "t", 2)
+            .await
+            .unwrap();
+        let err = s
+            .unlink_trim_prefix("public", "default", "t", &[2])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("prefix mismatch"));
     }
 }

@@ -15,6 +15,7 @@ mod managed;
 mod quota;
 mod server;
 mod topic;
+mod trim;
 
 pub use inject::FaultInject;
 
@@ -41,6 +42,10 @@ pub struct Config {
     /// How often the renew loop refreshes node heartbeat and bundle leases.
     pub renew_every: Duration,
     pub roll_every: Option<Duration>,
+    /// Close the OPEN ledger after this many entries (`0` disables size roll).
+    pub roll_max_entries: u64,
+    /// Period of the owner trim scan.
+    pub trim_every: Duration,
     pub quorum: QuorumPolicy,
     /// Persist producer idempotency receipts in metadata (in addition to memory).
     pub persist_idem: bool,
@@ -65,6 +70,8 @@ impl Default for Config {
             lease_ttl: Duration::from_secs(15),
             renew_every: Duration::from_secs(3),
             roll_every: None,
+            roll_max_entries: 4096,
+            trim_every: Duration::from_secs(10),
             quorum: QuorumPolicy::default(),
             persist_idem: true,
             min_brokers: 1,
@@ -144,6 +151,19 @@ pub fn env_config() -> Config {
     }
     if let Some(secs) = env_parse::<u64>(env::REBALANCE_COOLDOWN_SECS) {
         c.rebalance_cooldown = Duration::from_secs(secs);
+    }
+    if let Some(secs) = env_parse::<u64>(env::ROLL_EVERY) {
+        c.roll_every = if secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(secs))
+        };
+    }
+    if let Some(n) = env_parse::<u64>(env::ROLL_MAX_ENTRIES) {
+        c.roll_max_entries = n;
+    }
+    if let Some(ms) = env_parse::<u64>(env::TRIM_EVERY_MS) {
+        c.trim_every = Duration::from_millis(ms.max(1));
     }
     c
 }

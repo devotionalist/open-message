@@ -98,6 +98,7 @@ Broker **只**调用 `Client.Recover(ledgerId)`（及随后 Create + Cas LedgerI
 2. CLOSED ledger 内容对所有读者相同。  
 3. 已向 Client 确认的 entry 已在至少 Qa 个 bookie durable。  
 4. MessageID `(ledgerId,entryId)` 在集群生命周期内唯一不复用。  
+5. CLOSED 前缀删除由 Owner trim 调度（[41](./41-trim.md)）：全 durable cursor 越过且 retention 允许；先摘 Index 再 `Client.Delete`。OPEN 不删。
 
 ## 7. 阶段
 

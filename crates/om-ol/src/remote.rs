@@ -75,7 +75,10 @@ impl RemoteOl {
             .filter(|s| !s.is_empty())
             .collect();
         if addrs.is_empty() {
-            return Err(Error::Unavailable(format!("{} empty", ol_env::BOOKIE_ADDRS)));
+            return Err(Error::Unavailable(format!(
+                "{} empty",
+                ol_env::BOOKIE_ADDRS
+            )));
         }
         let ids: Vec<BookieId> = match std::env::var(ol_env::BOOKIE_IDS) {
             Ok(v) => v
@@ -134,8 +137,7 @@ impl RemoteOl {
                 .map_err(|e| Error::Unavailable(format!("oxia ledger meta: {e}")))?,
         );
 
-        let registry: Arc<dyn BookieRegistry> =
-            Arc::new(OxiaBookieRegistry::new(metas.kv()));
+        let registry: Arc<dyn BookieRegistry> = Arc::new(OxiaBookieRegistry::new(metas.kv()));
         let isolation = std::env::var(ol_env::OL_ISOLATION_GROUP)
             .ok()
             .map(|s| s.trim().to_string())
@@ -521,7 +523,28 @@ impl RemoteOl {
             inner.writers.lock().remove(&ledger_id);
             inner.offload.lock().remove(&ledger_id);
             // Orphan mark + local orphan cache cleared inside delete_ledger_records.
-            inner.metas.delete_ledger_records(ledger_id).map_err(map_err)
+            inner
+                .metas
+                .delete_ledger_records(ledger_id)
+                .map_err(map_err)
+        })
+        .await
+    }
+
+    /// True when OL LedgerMeta state is CLOSED (authoritative; Index hint is not used).
+    ///
+    /// Steps: blocking `metas.get` → compare `MetaState::Closed`.
+    ///
+    /// Failure: missing meta or store errors. OPEN / IN_RECOVERY return `false`.
+    pub async fn ledger_is_closed(&self, ledger_id: u64) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            let meta = inner
+                .metas
+                .as_ref()
+                .get(ledger_id as LedgerId)
+                .map_err(map_err)?;
+            Ok(meta.state == open_ledger_client::MetaState::Closed)
         })
         .await
     }

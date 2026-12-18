@@ -178,7 +178,7 @@ Against [00 §4](./00-principles.md).
 | `owner-crash` | Cold failover | Wait detection/Acquire; watch failover_duration |
 | `bookie-down` | Disk loss/decommission | AR/underreplicated; Qa risk |
 | `orphan-gc` | Disk leak | MarkOrphan; forbid sampling deletes |
-| `trim` / `offload` | Space/cold tier | State-machine order; forbid deleting hot without verify |
+| `trim` / `offload` | Space/cold tier | Owner unlinks Index then OL Delete ([41](./41-trim.md)); Offload forbids deleting hot without verify |
 | `backup-restore` | DR | See §9 |
 
 Structure per book: [ops/README](../../zh/usage/ops/README.md).

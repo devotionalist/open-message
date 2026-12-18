@@ -145,6 +145,7 @@
 | WS | Promote | 缩窗口仍单主 | 早探测+CAS+Fence | 等满 TTL 或跳 Fence |
 | OR | MarkOrphan | 防盘泄漏且不误删 | 显式标记+grace | 抽样 Index 就删 |
 | OF | Offload | 热路径不写对象存储 | CLOSED 后卸；location 在 OL | 主写对象存储 |
+| TR | Trim | 已消费 CLOSED 可回收且不误删未 ack | Owner 判定→摘 Index→OL Delete | OL 读 Cursor；先 Delete 再摘链 |
 | DM | 双 Meta 对账 | 非原子世界可发现缺口 | 全量引用 diff | 假装两套 Meta 原子 |
 | UX | 用户无感 | 应用不人工修集群 | SDK 重试+Proxy | 要求业务改 Owner IP |
 | S1–S3/SI | 扩缩容 | 加节点抬并发不搬历史 | 迁 ownership / 新 ledger | 搬历史消息体 |

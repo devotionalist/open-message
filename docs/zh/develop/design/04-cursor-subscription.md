@@ -75,7 +75,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 ## 6. 与积压 / 删除
 
 - Backlog ≈ 从各 cursor 到 LAC 的最大差距。  
-- 删除 ledger 条件：所有 cursor.markDelete 越过 **且** retention 到期。  
+- 删除 ledger 条件：所有 cursor.markDelete 越过 **且** retention 到期。Owner 自动调度见 [41](./41-trim.md)。  
 - TTL：到期消息可强制推进逻辑确认（实现为 dispatcher 跳过或写跳过标记，细则 M2）。
 
 ## 7. 不变量

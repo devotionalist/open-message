@@ -71,6 +71,13 @@ impl ManagedLedger {
         }
     }
 
+    /// Current open ledger id, if loaded and not cleared.
+    ///
+    /// Steps: lock inner → copy `open_id`.
+    pub fn open_id(&self) -> Option<u64> {
+        self.inner.lock().open_id
+    }
+
     /// True when appends are allowed (loaded and not locally fenced).
     ///
     /// Steps: lock inner → `ready && !fenced`.
@@ -214,7 +221,7 @@ impl ManagedLedger {
         if self.inject.take_ol_down() {
             anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
         }
-        // 追加消息
+        // Append the payload on the open ledger.
         match self.ol.append(open_id, payload.to_vec()).await {
             Ok(eid) => Ok((open_id, eid)),
             Err(om_ol::Error::Fenced)

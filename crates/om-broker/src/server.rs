@@ -63,18 +63,20 @@ struct SubscriptionRuntime {
 }
 
 /// Loaded topic: managed ledger + per-subscription dispatchers.
-struct TopicRuntime {
-    name: TopicName,
-    ml: Arc<ManagedLedger>,
+pub(crate) struct TopicRuntime {
+    pub(crate) name: TopicName,
+    pub(crate) ml: Arc<ManagedLedger>,
     /// Subscription name → runtime (independent cursor + dispatcher each).
     subs: Mutex<HashMap<String, Arc<SubscriptionRuntime>>>,
     bundle: String,
     epoch: u64,
+    /// Last successful size/time roll (trim loop).
+    pub(crate) last_roll: Mutex<std::time::Instant>,
 }
 
 impl TopicRuntime {
     /// Wake every subscription dispatcher after a successful produce.
-    fn poke_all(&self) {
+    pub(crate) fn poke_all(&self) {
         for s in self.subs.lock().values() {
             s.disp.poke();
         }
@@ -314,9 +316,9 @@ fn produce_pool_sizing() -> (usize, usize) {
 
 /// Broker process handle: lease renew, wire serve, produce path, drain/stop.
 pub struct Broker {
-    cfg: Config,
-    meta: Arc<Store>,
-    ol: Arc<RemoteOl>,
+    pub(crate) cfg: Config,
+    pub(crate) meta: Arc<Store>,
+    pub(crate) ol: Arc<RemoteOl>,
     /// Serving | Draining | Stopped.
     status: Mutex<String>,
     owned: Mutex<HashMap<String, OwnedBundle>>,
@@ -330,11 +332,13 @@ pub struct Broker {
     produce_err: AtomicU64,
     not_owner: AtomicU64,
     idempotent_hit: AtomicU64,
-    orphan_marked: Arc<AtomicU64>,
+    pub(crate) orphan_marked: Arc<AtomicU64>,
+    pub(crate) trim_deleted: AtomicU64,
+    pub(crate) ledger_rolls: AtomicU64,
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
     inject: Arc<crate::inject::FaultInject>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
-    quota: Limiter,
+    pub(crate) quota: Limiter,
     load: LoadManager,
     flush: Arc<CursorFlusher>,
     /// Fixed worker tasks + bounded multi-consumer queue for Send → produce.
@@ -371,6 +375,8 @@ impl Broker {
             not_owner: AtomicU64::new(0),
             idempotent_hit: AtomicU64::new(0),
             orphan_marked: Arc::new(AtomicU64::new(0)),
+            trim_deleted: AtomicU64::new(0),
+            ledger_rolls: AtomicU64::new(0),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
             quota: Limiter::new(),
@@ -467,6 +473,9 @@ impl Broker {
         let b = Arc::clone(self);
         tokio::spawn(async move { b.renew_loop().await });
 
+        let b = Arc::clone(self);
+        tokio::spawn(async move { b.trim_loop().await });
+
         if !self.cfg.admin_addr.is_empty() {
             let b = Arc::clone(self);
             let addr = self.cfg.admin_addr.clone();
@@ -477,6 +486,75 @@ impl Broker {
             });
         }
         Ok(())
+    }
+
+    /// True when the process is accepting produce/consume (trim/roll only then).
+    pub(crate) fn status_serving(&self) -> bool {
+        self.status.lock().as_str() == status::SERVING
+    }
+
+    /// Flush coalesced acks before a trim scan so Meta marks are current.
+    pub(crate) async fn flush_cursors_for_trim(&self) {
+        self.flush.flush_now().await;
+    }
+
+    /// Purpose: Mirror durable namespace policies into the in-memory limiter before trim.
+    ///
+    /// Steps:
+    /// 1. `list_ns_policies` from metadata.
+    /// 2. [`Self::set_policy`] each `(tenant, ns)` so `retention_ms` is current after restart.
+    ///
+    /// Failure: list errors are logged; trim continues with whatever policies are already cached.
+    pub(crate) async fn reload_ns_policies_for_trim(&self) {
+        match self.meta.list_ns_policies().await {
+            Ok(rows) => {
+                for (tenant, ns, v) in rows {
+                    self.set_policy(&tenant, &ns, crate::quota::Policy::from_meta(&v));
+                }
+            }
+            Err(e) => tracing::warn!(error=%e, "trim reload ns policies"),
+        }
+    }
+
+    /// List topic indexes for the trim scan.
+    pub(crate) async fn meta_list_indexes(
+        &self,
+    ) -> om_metadata::Result<Vec<(String, String, String, om_metadata::LedgerIndexValue)>> {
+        self.meta.list_indexes().await
+    }
+
+    /// True when this broker holds the ownership lease for `tn`'s bundle.
+    pub(crate) fn owns_topic_bundle(&self, tn: &TopicName) -> bool {
+        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bk = owned_key(&tn.tenant, &tn.namespace, &bundle_id);
+        self.owned.lock().contains_key(&bk)
+    }
+
+    /// Snapshot of locally loaded topic runtimes.
+    pub(crate) fn loaded_topics(&self) -> Vec<Arc<TopicRuntime>> {
+        self.topics.lock().values().cloned().collect()
+    }
+
+    /// Loaded runtime for `topic_key`, if present.
+    pub(crate) fn topic_runtime(&self, topic_key: &str) -> Option<Arc<TopicRuntime>> {
+        self.topics.lock().get(topic_key).cloned()
+    }
+
+    /// Purpose: Periodically roll OPEN ledgers and trim consumed CLOSED prefixes.
+    ///
+    /// Steps:
+    /// 1. Tick on `cfg.trim_every`.
+    /// 2. Exit when status is Stopped.
+    /// 3. [`crate::trim::Broker::trim_once`] while Serving.
+    async fn trim_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(self.cfg.trim_every);
+        loop {
+            tick.tick().await;
+            if self.status.lock().as_str() == status::STOPPED {
+                break;
+            }
+            self.trim_once().await;
+        }
     }
 
     /// Purpose: Keep the broker node heartbeat fresh and renew every owned-bundle lease until Stopped.
@@ -719,9 +797,9 @@ impl Broker {
     /// Subscriptions / dispatchers are created lazily via [`Self::get_or_create_subscription`].
     /// Failure: ownership or ledger load errors propagate to callers (produce / Subscribe / etc.).
     async fn get_or_load_topic(&self, tn: &TopicName) -> anyhow::Result<Arc<TopicRuntime>> {
-        // 确保所有者
+        // Ensure this broker owns the topic bundle.
         let epoch = self.ensure_owner(tn).await?;
-        // 获取主题键
+        // Resolve the topic runtime key.
         let key = tn.as_str();
         if let Some(rt) = self.topics.lock().get(&key).cloned() {
             if rt.ml.ready() {
@@ -748,6 +826,7 @@ impl Broker {
             subs: Mutex::new(HashMap::new()),
             bundle: tn.bundle_id(self.cfg.num_bundles),
             epoch,
+            last_roll: Mutex::new(std::time::Instant::now()),
         });
         self.topics.lock().insert(key, Arc::clone(&rt));
         let n = self.topics.lock().len() as i32;
@@ -771,16 +850,16 @@ impl Broker {
         mode: &str,
         initial: &str,
     ) -> anyhow::Result<Arc<SubscriptionRuntime>> {
-        // 获取订阅运行时
+        // Look up the existing subscription runtime.
         if let Some(existing) = rt.get_sub(sub) {
-            // 模式不匹配
+            // Mode mismatch
             if existing.mode != mode {
                 anyhow::bail!("{}", fail::MODE_MISMATCH);
             }
             return Ok(existing);
         }
 
-        // 计算初始标记删除
+        // Compute the initial mark-delete.
         let mark = self
             .initial_mark_delete(rt, initial)
             .await
@@ -789,7 +868,7 @@ impl Broker {
                 entry_id: -1,
             });
 
-        // 确保游标持久化
+        // Persist the cursor if missing.
         let mark = self
             .meta
             .ensure_cursor(
@@ -800,18 +879,18 @@ impl Broker {
                 mark,
             )
             .await?;
-        // 创建调度器
+        // Create the dispatcher.
         let disp = Dispatcher::new(Arc::clone(&rt.ml), mode);
-        // 种子读取头
+        // Seed the read head from the durable mark.
         disp.seed_read_head(mark);
-        // 创建订阅运行时
+        // Build the subscription runtime.
         let sr = Arc::new(SubscriptionRuntime {
             name: sub.into(),
             mode: mode.into(),
             disp,
         });
 
-        // 插入订阅运行时
+        // Insert the subscription runtime.
         let mut g = rt.subs.lock();
         // Race: another Subscribe may have inserted first.
         if let Some(existing) = g.get(sub) {
@@ -821,7 +900,7 @@ impl Broker {
             return Ok(Arc::clone(existing));
         }
 
-        // 插入订阅运行时
+        // Insert the subscription runtime.
         g.insert(sub.into(), Arc::clone(&sr));
         Ok(sr)
     }
@@ -1892,7 +1971,7 @@ impl Broker {
             }
         }
 
-        // 确保 backlog 和 发布速率配额
+        // Enforce backlog and publish-rate quota.
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), payload.len())
         {
@@ -1900,25 +1979,25 @@ impl Broker {
             anyhow::bail!("{}", fail::QUOTA);
         }
 
-        // 获取或加载主题运行时
+        // Get or load the topic runtime.
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             e
         })?;
 
-        // 确保账本准备就绪
+        // Ensure the managed ledger is ready.
         if !rt.ml.ready() {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
-        // 追加消息
+        // Append the message.
         let (lid, eid) = rt.ml.append(payload).await.map_err(|e| {
             self.produce_err.fetch_add(1, Ordering::Relaxed);
             e
         })?;
 
-        // 添加 backlog
+        // Account backlog for the published bytes.
         self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
@@ -2115,7 +2194,7 @@ impl Broker {
     /// Steps:
     /// 1. Snapshot owned-bundle count and status string under their locks.
     /// 2. Snapshot OL bookie pool known/writable (design/20 §3.1).
-    /// 3. Emit brokerId, status, owned, produce counters, topics, idempotentHit, orphanMarked, bookie pool.
+    /// 3. Emit brokerId, status, owned, produce counters, topics, idempotentHit, orphanMarked, bookie pool, trimDeleted, ledgerRolls.
     pub fn stats_json(&self) -> String {
         let owned = self.owned.lock().len();
         let status = self.status.lock().clone();
@@ -2132,6 +2211,8 @@ impl Broker {
             (stats_keys::ORPHAN_MARKED): self.orphan_marked.load(Ordering::Relaxed),
             (stats_keys::BOOKIE_KNOWN): pool.known,
             (stats_keys::BOOKIE_WRITABLE): pool.writable,
+            (stats_keys::TRIM_DELETED): self.trim_deleted.load(Ordering::Relaxed),
+            (stats_keys::LEDGER_ROLLS): self.ledger_rolls.load(Ordering::Relaxed),
         })
         .to_string()
     }
@@ -2273,20 +2354,20 @@ impl Broker {
         };
 
         if broker_err.is_none() {
-            // 分配生产者ID
+            // Allocate a producer id.
             pid = sess.take_producer_id(pid);
             if sess.producers.contains_key(&pid) {
                 broker_err = Some(err::PRODUCER_BUSY);
             } else {
-                // 插入生产者ID
+                // Insert the producer id.
                 sess.producers
                     .insert(pid, (topic.into(), name.into(), idem));
-                // 记录生产者ID
+                // Record the producer id.
                 sess.note_producer_id(pid);
             }
         }
 
-        // 写入生产者成功
+        // Write ProducerSuccess.
         sess.write_header(&wire_reply(
             types::PRODUCER_SUCCESS,
             fr.header.request_id,
@@ -2415,9 +2496,9 @@ impl Broker {
         let mut cid = body_u64(&body, fields::CONSUMER_ID);
         let req_id = fr.header.request_id;
 
-        // 解析主题名称
+        // Parse the topic name.
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
-        // 获取或加载主题运行时
+        // Get or load the topic runtime.
         let rt = match self.get_or_load_topic(&tn).await {
             Ok(rt) => rt,
             Err(e) => {
@@ -2436,7 +2517,7 @@ impl Broker {
         let broker_err = if sess.consumers.contains_key(&cid) {
             Some(err::CONSUMER_BUSY)
         } else {
-            // 创建订阅
+            // Create the subscription.
             let sub_rt = match self
                 .get_or_create_subscription(&rt, sub, mode, initial)
                 .await
@@ -2470,7 +2551,7 @@ impl Broker {
             let (tx, mut rx) = mpsc::channel::<Delivered>(4096);
             let priority = body_i64(&body, fields::PRIORITY) as i32;
             let key_ranges = parse_key_ranges(body.get(fields::KEY_RANGES));
-            // 创建消费者状态
+            // Create consumer state.
             let cs = Arc::new(Mutex::new(ConsumerState {
                 id: cid,
                 sub: sub.into(),
@@ -2486,17 +2567,17 @@ impl Broker {
                 key_ranges,
             }));
 
-            // 订阅消费者
+            // Attach the consumer.
             if sub_rt.disp.subscribe(Arc::clone(&cs)).is_err() {
                 Some(err::CONSUMER_BUSY)
             } else {
-                // 插入消费者ID
+                // Insert the consumer id.
                 sess.consumers
                     .insert(cid, (topic.into(), sub.to_string(), Arc::clone(&cs)));
-                // 记录消费者ID
+                // Record the consumer id.
                 sess.note_consumer_id(cid);
                 let write = Arc::clone(&sess.write);
-                // 启动消费者消息写入
+                // Start writing messages to the consumer.
                 tokio::spawn(async move {
                     while let Some(d) = rx.recv().await {
                         let mut body = json!({
@@ -2517,7 +2598,7 @@ impl Broker {
             }
         };
 
-        // 写入订阅成功
+        // Write SubscribeSuccess.
         sess.write_header(&wire_reply(
             types::SUBSCRIBE_SUCCESS,
             req_id,

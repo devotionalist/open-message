@@ -110,4 +110,4 @@ BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONS
 | `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
 | `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
 
-`GET /api/v1/capabilities` `gaps` is empty once the §2 minimum surface lands; cross-broker Load / automatic orphan reconcile / trim scheduling remain later milestones — **must not** pretend delivery in the UI.  
+`GET /api/v1/capabilities` `gaps` is empty once the §2 minimum surface lands; cross-broker Load / automatic orphan reconcile remain later milestones — **must not** pretend delivery in the UI. Automatic trim scheduling is in [41](./41-trim.md).  

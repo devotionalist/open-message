@@ -87,6 +87,12 @@ pub mod env {
     pub const ACK_TIMEOUT_MS: &str = "OM_ACK_TIMEOUT_MS";
     /// Max prefetched ledger entries per subscription dispatcher (default 32).
     pub const DISPATCH_PREFETCH: &str = "OM_DISPATCH_PREFETCH";
+    /// Seconds between time-based OPEN ledger rolls (`0` / unset disables).
+    pub const ROLL_EVERY: &str = "ROLL_EVERY";
+    /// Entry count that triggers a size-based roll (`0` disables; default 4096).
+    pub const ROLL_MAX_ENTRIES: &str = "OM_ROLL_MAX_ENTRIES";
+    /// Owner trim scan period in milliseconds (default 10000).
+    pub const TRIM_EVERY_MS: &str = "OM_TRIM_EVERY_MS";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";
@@ -113,6 +119,10 @@ pub mod stats {
     pub const BOOKIE_KNOWN: &str = "bookieKnown";
     /// Bookies eligible for new Create ensembles (registry-reconciled).
     pub const BOOKIE_WRITABLE: &str = "bookieWritable";
+    /// CLOSED ledgers unlinked and deleted by the trim scheduler.
+    pub const TRIM_DELETED: &str = "trimDeleted";
+    /// Successful size/time ledger rolls.
+    pub const LEDGER_ROLLS: &str = "ledgerRolls";
 }
 
 /// Admin HTTP route paths.

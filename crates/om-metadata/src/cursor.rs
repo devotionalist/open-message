@@ -1,8 +1,8 @@
 //! Subscription cursor CAS helpers (cumulative + individual ack).
 
 use crate::{
-    cas_json, cursor_key, cursor_ledger_acks_key, get_json, position_after, CursorValue, Error,
-    Position, Record, Result, Store,
+    cas_json, cursor_key, cursor_ledger_acks_key, get_json, meta_kv, position_after, CursorValue,
+    Error, Position, Record, Result, Store,
 };
 
 impl Store {
@@ -315,6 +315,39 @@ impl Store {
         }
         Ok(())
     }
+
+    /// List durable subscription cursors for one physical topic.
+    ///
+    /// Steps:
+    /// 1. `list_prefix("cur/{tenant}/{ns}/{topic}/")`.
+    /// 2. Skip per-ledger ack split keys (`…/{sub}/l/{ledgerId}`).
+    /// 3. `get_cursor` each remaining sub; skip `NotFound`.
+    ///
+    /// Used by trim to require every durable cursor past a CLOSED ledger (design 04 / 41).
+    pub async fn list_topic_cursors(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+    ) -> Result<Vec<(String, CursorValue)>> {
+        let prefix = format!("{}/{tenant}/{ns}/{topic}/", meta_kv::CUR);
+        let keys = self.raw.list_prefix(&prefix).await?;
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() || rest.contains("/l/") {
+                continue;
+            }
+            match self.get_cursor(tenant, ns, topic, rest).await {
+                Ok(rec) => out.push((rest.to_string(), rec.value)),
+                Err(Error::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Compact contiguous individual acks into `mark_delete`, then apply optional cumulative.
@@ -338,6 +371,47 @@ fn apply_compact_and_cumulative(next: &mut CursorValue, cumulative: Option<&Posi
     }
     next.individual_acks
         .retain(|p| position_after(p, &next.mark_delete));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    #[tokio::test]
+    async fn list_topic_cursors_skips_ledger_split_keys() {
+        let s = Store::with_memory();
+        s.ensure_cursor(
+            "public",
+            "default",
+            "t",
+            "sub-a",
+            Position {
+                ledger_id: 9,
+                entry_id: -1,
+            },
+        )
+        .await
+        .unwrap();
+        s.cas_advance_individual(
+            "public",
+            "default",
+            "t",
+            "sub-a",
+            Position {
+                ledger_id: 9,
+                entry_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = s
+            .list_topic_cursors("public", "default", "t")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "sub-a");
+    }
 }
 
 /// Walk mark-delete forward while the next contiguous entry is present in `acks`.

@@ -230,7 +230,7 @@ stateDiagram-v2
 | **Append** | Sole writer appends via Client; parallel Qw, wait Qa; update in-memory LAC |
 | **Close/Seal (normal)** | Client Close → OL LedgerMeta `CLOSED`+lastEntryId; then read-only |
 | **Fence + Recovery (fault)** | Client Fence/Recover → OL Meta pins tail; see next section |
-| **Delete** | After cursors past and retention allows: Index unlinks + Client.Delete (OL) |
+| **Delete** | After cursors past and retention allows: owner unlinks Index then Client.Delete (OL); see [41](./design/41-trim.md) |
 
 **Why roll multiple ledgers**:  
 1) After faults the old ledger can only close; must open a new one to continue;  
@@ -760,7 +760,7 @@ Cursor = {
 ### 15.3 Semantics summary
 
 - New subscriptions default **latest**; configurable earliest.  
-- Delete ledger: after **all** topic cursors past and retention allows.  
+- Delete ledger: after **all** topic cursors past and retention allows; owner schedule in [41](./design/41-trim.md).  
 - Nack / ackTimeout / DLQ: M2+.  
 - Cursor flush decoupled from message QPS; crash window at-least-once.  
 - Ownership switch: rebuild Dispatcher; unacked redeliver.
@@ -1010,6 +1010,7 @@ Error codes at least: `NotOwner`, `Fenced`, `Timeout`, `QuotaExceeded`, `ShardMo
 | [design/22-orphan-gc.md](./design/22-orphan-gc.md) | **Orphan ledger GC**: collaborate with OL, grace, acceptance |
 | [design/23-producer-idempotency.md](./design/23-producer-idempotency.md) | **Produce idempotency** producerName+sequenceId |
 | [design/24-offload.md](./design/24-offload.md) | Offload; OffloadLocation only in OL LedgerMeta |
+| [design/41-trim.md](./design/41-trim.md) | **OM owner trim**: CLOSED prefix, all cursors, retention, Index unlink first |
 | [design/25-admin-api.md](./design/25-admin-api.md) | Admin HTTP: topic/bundle/unload |
 | [design/26-standby-wire.md](./design/26-standby-wire.md) | Warm Standby Broker↔Broker sync stream |
 | [design/27-dual-meta-ops.md](./design/27-dual-meta-ops.md) | **Dual Meta** reconcile, per-face faults, coupled release |

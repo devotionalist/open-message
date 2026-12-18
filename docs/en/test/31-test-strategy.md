@@ -52,6 +52,7 @@ Cover `om-*` crates and forced themes in `crates/om-tests`. Also forced:
 - Before Qa → no Receipt / no LAC advance  
 - Cursor CasAdvance forbids rollback; Shared skip-hole Cas must fail (M3)  
 - MarkOrphan / ledger-rollover Cas idempotent reentry  
+- Trim: no subscription → keep; any lagging cursor → keep; OPEN stays off the prefix; Index before OL Delete; retention not elapsed → keep ([41](../develop/design/41-trim.md))
 
 ### 2.4 Gate
 

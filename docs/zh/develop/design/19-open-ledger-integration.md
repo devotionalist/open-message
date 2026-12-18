@@ -54,6 +54,7 @@ open-message Broker
 | Broker 节点注册 | open-message Metadata · NodeStore | Broker | 本职 |
 | Fence + Recover 算法 | open-ledger Client + 其 Metadata | Client 执行 | Owner 切换时 **调用** Client Recover/Close/Create，再更新 LedgerIndex |
 | **MarkOrphan** | open-ledger LedgerMeta | **OL Client** | 挂链永久失败时调用；见 [20](./20-broker-openledger-contract.md)、[22](./22-orphan-gc.md)；禁止 Broker 自扫盘删 |
+| **Trim 调度** | OM Index / Cursor / NS retention | **Owner Broker** | 判定资格并先摘 Index；OL 只 `Delete`；见 [41](./41-trim.md) |
 | OffloadLocation | open-ledger LedgerMeta | OL / offload worker | Broker 不写；读经 Client |
 | ledgerId 发号 / ensemble | open-ledger Client | Client | 只传 E/Qw/Qa 等策略；见 [20](./20-broker-openledger-contract.md) |
 

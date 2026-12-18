@@ -52,6 +52,7 @@ Unit → Flow → Integration → Fault
 - 未达 Qa → 不 Receipt / 不推进 LAC  
 - Cursor CasAdvance 禁止回退；Shared 跳洞 Cas 须失败（M3）  
 - MarkOrphan / 滚本 Cas 幂等重入  
+- Trim：无订阅不删；任一 cursor 未越过不删；OPEN 不进前缀；Index 先于 OL Delete；retention 未到期不删（[41](../develop/design/41-trim.md)）
 
 ### 2.4 门禁
 

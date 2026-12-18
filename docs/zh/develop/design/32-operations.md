@@ -178,7 +178,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | `owner-crash` | 冷切主 | 等探测/Acquire；观察 failover_duration |
 | `bookie-down` | 丢盘/下线 | AR/underreplicated；Qa 风险 |
 | `orphan-gc` | 磁盘泄漏 | MarkOrphan；禁抽样删 |
-| `trim` / `offload` | 空间/冷层 | 状态机顺序；禁未校验删热 |
+| `trim` / `offload` | 空间/冷层 | Owner 先摘 Index 再 OL Delete（[41](./41-trim.md)）；Offload 禁未校验删热 |
 | `backup-restore` | DR | 见 §9 |
 
 每本结构见 [ops/README](../../usage/ops/README.md)。

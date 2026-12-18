@@ -32,6 +32,7 @@
 | WS | **Warm Standby Promote** | §13 | 16、26 |
 | OR | **滚本失败 → MarkOrphan** | §14 | 02、22 |
 | OF | **Offload 冷层** | §15 | 24 |
+| TR | **Owner trim** | §15.1 | 41、04 |
 | DM | **双 Meta 对账** | §16 | 27 |
 | SI | **缩容 Broker** | §17 | 05、32 |
 | UX | **用户无感路径（Client 视角）** | §18 | 15、33、34 |
@@ -820,6 +821,31 @@ sequenceDiagram
 
 ---
 
+## 15.1 Owner trim（TR）
+
+权威：[41](./41-trim.md)。调度在 OM Owner；OL 只执行 Delete。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Own as OwnerBroker
+  participant Idx as LedgerIndex
+  participant Cur as CursorStore
+  participant OL as open_ledger
+
+  Own->>Cur: flush + list durable cursors
+  Own->>Own: roll OPEN if size/time/fully-acked
+  Own->>OL: LedgerMeta CLOSED? lastEntryId
+  Note over Own: 无订阅 / 任一 cursor 未越过 / OPEN → 停
+  Own->>Idx: CAS unlink CLOSED prefix
+  Own->>OL: Client.Delete(L)
+  alt Delete 失败
+    Own->>OL: MarkOrphan(L)
+  end
+```
+
+---
+
 ## 16. 双 Meta 对账（DM）
 
 权威：[27](./27-dual-meta-ops.md)。
@@ -935,7 +961,7 @@ sequenceDiagram
 | 收消息 / 四模式 | §2、§12 |
 | 主挂了 / 热备 | §3、§4、§13 |
 | 加/缩 Broker、Bookie、Meta | §6–§8、§17 |
-| 副本不够 / Offload / Orphan | §9、§14、§15 |
+| 副本不够 / Offload / Orphan / Trim | §9、§14、§15、§15.1 |
 | 双 Meta | §16 |
 | 用户为何无感 | §18 |
 | 全库其它图 | §19 |

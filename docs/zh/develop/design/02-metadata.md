@@ -20,7 +20,7 @@
 | Store | Key | Value 要点 | 分片 |
 |---|---|---|---|
 | **OwnershipStore** | `own/{tenant}/{ns}/{bundleId}` | `brokerId`；`brokerAddr`；`epoch`；`leaseExpireAt`；`isolationGroup?` | hash(bundleId) |
-| **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`；`openLedgerId?`；`openStateHint?`（非权威，权威 state 在 open-ledger）；`truncatedBefore?`；**`version`≡chainVersion** | hash(topic) |
+| **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`；`openLedgerId?`；`openStateHint?`（非权威，权威 state 在 open-ledger）；`truncatedBefore?`；`fullyAckedAt?`；**`version`≡chainVersion** | hash(topic) |
 | **CursorStore** | `cur/{tenant}/{ns}/{topic}/{sub}` | `markDelete`：`{ledgerId, entryId}`；`individualAcks` | hash(**topic**) |
 | **NodeStore** | `node/broker/{id}` | Broker：`addr`；`status`；`lastHeartbeatAt`；`isolationGroups[]`；`labels?`（**不含 Bookie**；Bookie 注册在 open-ledger） | **单分片 / 固定小集** |
 | **TenantStore** | `tenant/{tenant}` | `adminRoles[]`；`allowedClusters[]`；`resourceQuotaBytes?`（design/07 M1） | hash(tenant) |
@@ -86,6 +86,7 @@ Value: LedgerIndexValue {
   // 可选摘要，避免每次读 Meta：
   openStateHint: OPEN|IN_RECOVERY|CLOSED|NONE
   truncatedBefore: uint64?  // 已 trim 掉的前缀 ledgerId 下界（可选）
+  fullyAckedAt: map[ledgerId]unixMs?  // 全 durable cursor 首次越过该 CLOSED 本的时刻（retention 时钟）
 }
 // Record.version 即 chainVersion
 ```

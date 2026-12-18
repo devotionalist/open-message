@@ -75,7 +75,7 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 ## 6. Backlog / deletion
 
 - Backlog ≈ max gap from each cursor to LAC.  
-- Delete ledger only when all cursor.markDelete have passed **and** retention has expired.  
+- Delete ledger only when all cursor.markDelete have passed **and** retention has expired. Owner scheduling: [41](./41-trim.md).  
 - TTL: expired messages may force logical confirmation forward (implement as dispatcher skip or skip marker; details in M2).
 
 ## 7. Invariants

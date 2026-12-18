@@ -98,6 +98,7 @@ Hot spot: single-topic single-writer ceiling ≈ quorum disk capacity of one OPE
 2. CLOSED ledger content is identical for all readers.  
 3. Entries confirmed to the Client are durable on at least Qa bookies.  
 4. MessageID `(ledgerId,entryId)` is unique and never reused for the cluster lifetime.  
+5. CLOSED prefix deletion is owner trim ([41](./41-trim.md)): every durable cursor past and retention elapsed; unlink Index then `Client.Delete`. OPEN is never deleted.
 
 ## 7. Phases
 

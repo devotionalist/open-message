@@ -20,7 +20,7 @@ Every record also has a common envelope field **`version` (Cas monotonic +1)**; 
 | Store | Key | Value highlights | Shard |
 |---|---|---|---|
 | **OwnershipStore** | `own/{tenant}/{ns}/{bundleId}` | `brokerId`; `brokerAddr`; `epoch`; `leaseExpireAt`; `isolationGroup?` | hash(bundleId) |
-| **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`; `openLedgerId?`; `openStateHint?` (non-authoritative; authoritative state in open-ledger); `truncatedBefore?`; **`version`≡chainVersion** | hash(topic) |
+| **LedgerIndex** | `idx/{tenant}/{ns}/{topic}` | `ledgerIds[]`; `openLedgerId?`; `openStateHint?` (non-authoritative; authoritative state in open-ledger); `truncatedBefore?`; `fullyAckedAt?`; **`version`≡chainVersion** | hash(topic) |
 | **CursorStore** | `cur/{tenant}/{ns}/{topic}/{sub}` | `markDelete`: `{ledgerId, entryId}`; `individualAcks` | hash(**topic**) |
 | **NodeStore** | `node/broker/{id}` | Broker: `addr`; `status`; `lastHeartbeatAt`; `isolationGroups[]`; `labels?` (**no Bookie**; Bookie registry is in open-ledger) | **single shard / fixed small set** |
 | **TenantStore** | `tenant/{tenant}` | `adminRoles[]`; `allowedClusters[]`; `resourceQuotaBytes?` (design/07 M1) | hash(tenant) |
@@ -86,6 +86,7 @@ Value: LedgerIndexValue {
   // optional summary to avoid Meta read every time:
   openStateHint: OPEN|IN_RECOVERY|CLOSED|NONE
   truncatedBefore: uint64?  // lower bound of trimmed prefix ledgerIds (optional)
+  fullyAckedAt: map[ledgerId]unixMs?  // first time every durable cursor passed this CLOSED ledger (retention clock)
 }
 // Record.version is chainVersion
 ```

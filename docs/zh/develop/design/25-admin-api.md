@@ -110,4 +110,4 @@ BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 
 | `GET .../ledgers/orphans` | **已实现**（OL MarkOrphan 列表） |
 | `POST .../ledgers/{id}/delete` | **已实现**（`?confirm=delete`；经 OL Client Delete，禁扫盘） |
 
-`GET /api/v1/capabilities` 的 `gaps` 在 §2 最小集落地后为空；跨机 Load / 自动 orphan 对账 / trim 调度仍属后续里程碑，**不得**在 UI 冒充已交付。
+`GET /api/v1/capabilities` 的 `gaps` 在 §2 最小集落地后为空；跨机 Load / 自动 orphan 对账仍属后续里程碑，**不得**在 UI 冒充已交付。自动 trim 调度见 [41](./41-trim.md)。

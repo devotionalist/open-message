@@ -52,6 +52,9 @@ pub struct LedgerIndexValue {
     pub open_state_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_before: Option<u64>,
+    /// Unix-ms when every durable cursor first passed this CLOSED ledger (retention clock).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fully_acked_at: std::collections::BTreeMap<u64, i64>,
 }
 
 /// Subscription cursor: cumulative mark-delete plus optional individual acks.

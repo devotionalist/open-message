@@ -57,6 +57,7 @@ System narrative overview lives at `[architecture.md](../architecture.md)` (L2, 
 | 19 | [19-open-ledger-integration.md](./19-open-ledger-integration.md) |
 | 20 | [20-broker-openledger-contract.md](./20-broker-openledger-contract.md) |
 | 24 | [24-offload.md](./24-offload.md) |
+| 41 | [41-trim.md](./41-trim.md) |
 
 ### B · Metadata and ownership
 
@@ -76,6 +77,7 @@ System narrative overview lives at `[architecture.md](../architecture.md)` (L2, 
 | 04 | [04-cursor-subscription.md](./04-cursor-subscription.md) |
 | 07 | [07-multitenancy.md](./07-multitenancy.md) |
 | 18 | [18-dispatch-modes.md](./18-dispatch-modes.md) |
+| 40 | [40-nondurable-reader.md](./40-nondurable-reader.md) (**GAP**) |
 
 ### D · Client and entry
 
