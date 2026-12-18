@@ -9,19 +9,6 @@
 
 喜欢的话请给项目点个 🌟 star。
 
-## 它解决什么问题
-
-| 痛点 | 做法 |
-|---|---|
-| **流量翻倍，加机器却要先搬几 TB 历史** — 消息与计算绑本地盘，扩容要重均衡旧分区，IO 打满还只能低峰做 | 消息体在 open-ledger；Broker 只持有 topic 所有权。新节点注册即接新写，**历史消息不搬** |
-| **半夜节点宕机，要人登上去手工恢复** — 「高可用」依赖拷数据、改配置、重启 | Broker / Bookie / Meta 常见故障自动收敛：租约过期 → 接管 → Fence → Recover；人工只留给机房级灾难 |
-| **扩缩容 / 滚动升级，业务要改连接配置** — 每次运维变成跨团队协调 | 应用只连 Proxy（`om://host:port`）；Drain / Unload 透明，SDK 对 `NotOwner` / 超时自动 Lookup 重试 |
-| **明明发送成功，消息却丢了** — 内存成功或单副本落盘就 ack | Receipt 要求 ≥Qa 个 Bookie **Journal 落盘**（K8s 默认 Qa=2）；坏盘由 AutoRecovery 补副本 |
-| **主备切换后日志分叉成两个版本** — 旧主诈尸与新主双写 | 租约 + epoch + Fence：**至多一主**；先隔离旧主、Recover 唯一尾，再开新 ledger（有秒级窗口，无双主分叉） |
-| **元数据层成了集群天花板** — 单协调服务扛不住分区膨胀 | 业务 Meta 在可分片 Oxia；异 key 并行写，吃紧就加 shard |
-| **消费跟不上，加消费者也不快** — 单订阅只能单消费者 | Exclusive / Failover / Shared / Key_Shared：要吞吐用 Shared 或加分区，要保序用 Exclusive / Failover |
-| **接入要先啃完整架构文档** — 内部概念拦在发第一条消息之前 | 应用侧读 [docs/user](./docs/zh/usage/user/README.md) + 官方 SDK 即可；默认 **at-least-once**，不宣称 exactly-once |
-
 **能力主张（合同见 [34](./docs/zh/develop/design/34-architecture-goals.md)）**
 
 | | |

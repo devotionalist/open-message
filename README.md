@@ -9,19 +9,6 @@ A compute/storage-separated messaging system built for **very large scale, high 
 
 Please 🌟 star the project if you like it.
 
-## Problems It Solves
-
-| Pain | Approach |
-|---|---|
-| **Traffic doubles, but scaling means moving TBs of history** — messages tied to local disks; rebalance saturates I/O and needs off-peak windows | Message bodies in open-ledger; Brokers hold ownership only. New nodes take new writes immediately; **history stays put** |
-| **Node dies at 2 a.m.; on-call must fix by hand** — HA means copy data, edit config, restart | Common Broker / Bookie / Meta faults self-heal: lease expires → take over → Fence → Recover; humans only for DC-scale disasters |
-| **Scale / rolling upgrade forces apps to change endpoints** — every ops change becomes cross-team coordination | Apps use one Proxy (`om://host:port`); Drain / Unload are transparent; SDK re-Lookups and retries on `NotOwner` / timeout |
-| **Send looked successful, but the message is gone** — ack from memory or a single replica | Receipt only after ≥Qa Bookie **Journal** persistence (K8s default Qa=2); AutoRecovery rebuilds after disk loss |
-| **Failover leaves two divergent log versions** — zombie primary keeps writing beside the new one | Lease + epoch + Fence: **at most one Owner**; isolate old primary, Recover one tail, open a new ledger (seconds-long window, no split-brain) |
-| **Metadata becomes the cluster ceiling** — one coordinator chokes as partitions grow | Business Meta on shardable Oxia; different keys write in parallel; add shards under pressure |
-| **Consumers cannot keep up; adding more does not help** — one subscription, one consumer | Exclusive / Failover / Shared / Key_Shared: Shared or more partitions for throughput; Exclusive / Failover for order |
-| **Integration requires reading the full architecture first** — internal concepts block the first produce | App path: [docs/user](./docs/en/usage/user/README.md) + official SDKs; default **at-least-once**, no exactly-once claims |
-
 **Capability claims (see [34](./docs/en/develop/design/34-architecture-goals.md) for the contract)**
 
 | | |
