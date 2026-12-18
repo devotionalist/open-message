@@ -92,7 +92,10 @@ impl TopicRuntime {
     }
 }
 
-/// In-memory idempotency receipt for `(producer_name, sequence_id)`.
+/// In-memory idempotency receipt for `(topic, producer_name, sequence_id)`.
+///
+/// Key must include the topic (design 23): a bare `{producer}/{seq}` incorrectly
+/// cross-hits receipts across topics on the same Owner process.
 struct Dedup {
     seq: u64,
     ledger_id: u64,
@@ -1934,9 +1937,17 @@ impl Broker {
         Ok((lid, eid))
     }
 
+    /// In-memory / Meta idempotency map key: `{tenant}/{ns}/{topic}/{producer}/{seq}`.
+    fn idem_mem_key(tn: &TopicName, producer_name: &str, sequence_id: u64) -> String {
+        format!(
+            "{}/{}/{}/{producer_name}/{sequence_id}",
+            tn.tenant, tn.namespace, tn.topic
+        )
+    }
+
     /// Look up a producer sequence in durable metadata (when enabled) then in-memory dedup.
     ///
-    /// Steps: optional `lookup_idem` → memory `seq_dedup` key `{name}/{seq}` → `None` on miss.
+    /// Steps: optional Meta `lookup_idem` → memory `seq_dedup` (topic-scoped key) → `None` on miss.
     async fn lookup_idem(
         &self,
         tn: &TopicName,
@@ -1958,7 +1969,7 @@ impl Broker {
                 return Some((m.ledger_id, m.entry_id));
             }
         }
-        let key = format!("{producer_name}/{sequence_id}");
+        let key = Self::idem_mem_key(tn, producer_name, sequence_id);
         self.seq_dedup
             .lock()
             .get(&key)
@@ -1967,7 +1978,8 @@ impl Broker {
 
     /// Record an idempotency receipt in memory (evict if >4096) and optionally persist.
     ///
-    /// Steps: insert/replace `seq_dedup`; on overflow clear and re-insert; optional `put_idem_receipt`.
+    /// Steps: insert/replace topic-scoped `seq_dedup`; on overflow clear and re-insert;
+    /// optional `put_idem_receipt`.
     async fn record_idem(
         &self,
         tn: &TopicName,
@@ -1976,7 +1988,7 @@ impl Broker {
         lid: u64,
         eid: u64,
     ) {
-        let key = format!("{producer_name}/{sequence_id}");
+        let key = Self::idem_mem_key(tn, producer_name, sequence_id);
         {
             let mut g = self.seq_dedup.lock();
             g.insert(

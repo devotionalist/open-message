@@ -354,18 +354,32 @@ async fn stop_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
 /// Sustained produce until `stop_produce`; record receipts and window counters.
 ///
 /// Steps:
-/// 1. Loop while produce is allowed; when `pause_produce`, sleep without Sending.
-/// 2. Call `produce_one` with the next sequence.
-/// 3. On receipt: insert key, bump produce_ok, advance seq; on transient/hard fail bump err.
-/// 4. Sleep `produce_every` between attempts (plus extra backoff on hard errors).
+/// 1. Keep one Owner Producer session open (reconnect on error / NotOwner).
+///    Per-message Lookup+Connect was a connection storm that starved Exclusive
+///    consume delivery under default `PRODUCE_EVERY=80ms`.
+/// 2. When not paused, Send on the live session; on receipt record key / bump ok.
+/// 3. Sleep `produce_every` between attempts (extra backoff after session drops).
 async fn produce_loop(d: Arc<Drill>) {
     let mut seq = 1u64;
+    let mut session: Option<ProduceSession> = None;
     while !d.stop_produce.load(Ordering::Relaxed) {
         if d.pause_produce.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        match produce_one(&d, seq).await {
+        if session.is_none() {
+            match ProduceSession::open(&d).await {
+                Ok(s) => session = Some(s),
+                Err(e) => {
+                    d.window.produce_err.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error=%e, "produce session open failed; retry");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+            }
+        }
+        let sess = session.as_mut().expect("session just ensured");
+        match sess.send(seq).await {
             Ok(Some(id)) => {
                 d.receipts.insert(id.key());
                 d.window.produce_ok.fetch_add(1, Ordering::Relaxed);
@@ -373,93 +387,108 @@ async fn produce_loop(d: Arc<Drill>) {
             }
             Ok(None) => {
                 d.window.produce_err.fetch_add(1, Ordering::Relaxed);
+                session = None;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
             }
             Err(e) => {
                 d.window.produce_err.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(error=%e, "produce failed; retry after backoff");
+                tracing::warn!(error=%e, "produce send failed; drop session");
+                session = None;
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
             }
         }
         tokio::time::sleep(d.produce_every).await;
     }
 }
 
-/// One Lookup → Producer → Send; `Ok(None)` means retryable/transient failure.
-///
-/// Steps:
-/// 1. Lookup Owner, Connect, open Producer (return `None` on retryable errors).
-/// 2. Send payload `fault-{seq}` and read the response frame.
-/// 3. Map `SendReceipt` → `MsgId`; treat `SendError` / retryable as `None`.
-async fn produce_one(d: &Drill, seq: u64) -> anyhow::Result<Option<MsgId>> {
-    let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
-    let stream = connect_tcp(&owner)
-        .await
-        .with_context(|| format!("connect owner {owner}"))?;
-    let (r, mut w) = stream.into_split();
-    let mut r = BufReader::new(r);
-    connect(&mut w, &mut r, &d.auth, "faultdrill-p").await?;
-    write_frame(
-        &mut w,
-        &Header {
-            type_: types::PRODUCER.into(),
-            request_id: 2,
-            correlation: None,
-            broker_err: None,
-            body: Some(json!({
-                (fields::TOPIC): d.topic,
-                (fields::PRODUCER_NAME): "faultdrill",
-                (fields::PRODUCER_ID): 1,
-                (fields::ENABLE_IDEMPOTENCY): false,
-            })),
-        },
-        &[],
-    )
-    .await?;
-    let prod = read_frame(&mut r).await?;
-    if let Some(code) = prod.header.broker_err.as_deref() {
-        if code != err::OK && !code.is_empty() {
-            if retryable(code) {
-                return Ok(None);
+/// Long-lived Owner Producer connection used by [`produce_loop`].
+struct ProduceSession {
+    w: tokio::net::tcp::OwnedWriteHalf,
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    req: u64,
+}
+
+impl ProduceSession {
+    /// Lookup Owner, Connect, open Producer id=1 (non-idempotent).
+    ///
+    /// Steps: Lookup → dial Owner → Connect → Producer → require success (retryable → err).
+    async fn open(d: &Drill) -> anyhow::Result<Self> {
+        let owner = lookup_owner(&d.bootstrap, &d.auth, &d.topic).await?;
+        let stream = connect_tcp(&owner)
+            .await
+            .with_context(|| format!("connect owner {owner}"))?;
+        let (r, mut w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        connect(&mut w, &mut r, &d.auth, "faultdrill-p").await?;
+        write_frame(
+            &mut w,
+            &Header {
+                type_: types::PRODUCER.into(),
+                request_id: 2,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({
+                    (fields::TOPIC): d.topic,
+                    (fields::PRODUCER_NAME): "faultdrill",
+                    (fields::PRODUCER_ID): 1,
+                    (fields::ENABLE_IDEMPOTENCY): false,
+                })),
+            },
+            &[],
+        )
+        .await?;
+        let prod = read_frame(&mut r).await?;
+        if let Some(code) = prod.header.broker_err.as_deref() {
+            if code != err::OK && !code.is_empty() {
+                bail!("producer failed: {code}");
             }
-            bail!("producer failed: {code}");
         }
+        Ok(Self { w, r, req: 3 })
     }
-    let payload = format!("fault-{seq}").into_bytes();
-    write_frame(
-        &mut w,
-        &Header {
-            type_: types::SEND.into(),
-            request_id: 3,
-            correlation: None,
-            broker_err: None,
-            body: Some(json!({ (fields::PRODUCER_ID): 1, (fields::SEQUENCE_ID): seq })),
-        },
-        &payload,
-    )
-    .await?;
-    let fr = read_frame(&mut r).await?;
-    match fr.header.type_.as_str() {
-        types::SEND_RECEIPT => Ok(MsgId::from_body(fr.header.body.as_ref())),
-        types::SEND_ERROR => {
-            let code = fr
-                .header
-                .broker_err
-                .as_deref()
-                .or_else(|| {
-                    fr.header
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.get(fields::CODE))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or("");
-            if retryable(code) {
-                Ok(None)
-            } else {
-                Ok(None)
+
+    /// Send one payload on this session; `Ok(None)` = retryable broker signal (drop session).
+    async fn send(&mut self, seq: u64) -> anyhow::Result<Option<MsgId>> {
+        let payload = format!("fault-{seq}").into_bytes();
+        let req = self.req;
+        self.req = self.req.saturating_add(1);
+        write_frame(
+            &mut self.w,
+            &Header {
+                type_: types::SEND.into(),
+                request_id: req,
+                correlation: None,
+                broker_err: None,
+                body: Some(json!({ (fields::PRODUCER_ID): 1, (fields::SEQUENCE_ID): seq })),
+            },
+            &payload,
+        )
+        .await?;
+        let fr = read_frame(&mut self.r).await?;
+        match fr.header.type_.as_str() {
+            types::SEND_RECEIPT => Ok(MsgId::from_body(fr.header.body.as_ref())),
+            types::SEND_ERROR => {
+                let code = fr
+                    .header
+                    .broker_err
+                    .as_deref()
+                    .or_else(|| {
+                        fr.header
+                            .body
+                            .as_ref()
+                            .and_then(|b| b.get(fields::CODE))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                if retryable(code) {
+                    Ok(None)
+                } else {
+                    Ok(None)
+                }
             }
+            other => bail!("unexpected produce frame {other}"),
         }
-        other => bail!("unexpected produce frame {other}"),
     }
 }
 
