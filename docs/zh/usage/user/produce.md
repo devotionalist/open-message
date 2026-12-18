@@ -27,6 +27,20 @@ SDK 维护 in-flight 窗口（`maxPending`）：
 
 配额耗尽（`QuotaExceeded`）：退避后重试或降速；见 [errors-and-retries](./errors-and-retries.md)。
 
+## 3.1 客户端攒批（BatchSend）
+
+可将多条消息合成一条 **BatchSend** 帧发出；Broker 把 N 条打进 **同一个** ledger entry（一次 Append）。
+
+| 项 | 约定 |
+|---|---|
+| Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError`（见设计 21） |
+| MessageID | `(ledgerId, entryId, batchIndex)` |
+| 背压 | 一批占 **1** 个 pending / pipeline 槽 |
+| SDK 默认 | `linger` + 条数/字节上限；也可显式组批 |
+| 失败 | 整批失败整批重试（无部分耐久前缀） |
+
+压测：`OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES`（`omstress`）。
+
 ## 4. 幂等生产（推荐生产环境开启）
 
 ```text

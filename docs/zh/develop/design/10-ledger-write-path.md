@@ -140,7 +140,7 @@ Broker **不**直接写 LedgerMeta。
 
 - Broker 可 pipeline 多条 in-flight（提高吞吐）。  
 - **Receipt 仍按 entryId 连续释放**（或 Client 协议允许乱序 Receipt 但消费侧只暴露到 LAC——二选一，**已定：Receipt 连续释放**，实现简单）。  
-- 批量打包（多消息一 entry）：属 entry 内格式；失败整 entry 重试；MessageID 带 batchIndex（M2）。
+- **BatchSend（客户端攒批，多消息一 entry）**：一条帧 N 条 → 编码进 **一个** ledger payload（`OMB1`）；**一次** Append；失败整 entry 重试；MessageID 带 `batchIndex`；消费拆包投递。不改 Bookie journal/index 结构。见 [21](./21-wire-protocol.md)。
 
 ## 8. 与扩容
 

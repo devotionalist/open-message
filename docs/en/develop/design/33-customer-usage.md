@@ -68,8 +68,9 @@ Applications should depend only on:
 |---|---|
 | Entry | **Production default via Proxy** (single service URL); direct Broker only for intranet/dev |
 | Lookup | Address changes via Lookup / SDK auto-refresh; do not hardcode Owner IP |
-| MessageID | `(ledgerId, entryId[, batchIndex])`; carried on Receipt |
-| Produce backpressure | `maxPending`; full → block or fail (SDK configurable) |
+| MessageID | `(ledgerId, entryId[, batchIndex])`; BatchSend Receipt same entry + `batchIndex` |
+| Produce backpressure | `maxPending`; full → block or fail (SDK configurable); BatchSend uses **1** slot |
+| Client batching | `BatchSend` (many messages, one entry); SDK may linger; see [produce](../../usage/user/produce.md) |
 | Consume backpressure | `Flow(permits)`; no permits → no push |
 | Subscription modes | Exclusive / Failover / Shared / Key_Shared |
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
@@ -102,7 +103,8 @@ Bare protocol clients without default retry must be marked “advanced / bring y
 |---|---|
 | M1 | In-process/example send-recv; at-least-once; draft error classification |
 | M2 | Proxy connect notes; M2 idempotency bounds; Failover; error table and retries; example Produce→Consume→Ack |
-| M3 | Shared/Key_Shared selection guide; cross-failover idempotency; auth; batch/limit notes |
+| M3 | Shared/Key_Shared selection guide; cross-failover idempotency; auth; Key_Shared + BatchSend KEY_BASED split |
+| M2+ | BatchSend user notes and stress knobs |
 
 External promises match [user/](../../zh/usage/user/README.md); production grade in [36](./36-production-grade-bar.md).
 

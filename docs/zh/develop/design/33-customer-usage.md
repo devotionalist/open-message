@@ -68,8 +68,9 @@
 |---|---|
 | 入口 | **生产默认经 Proxy**（单一 service URL）；直连 Broker 仅内网/开发 |
 | Lookup | 地址变化靠 Lookup / SDK 自动刷新；勿写死 Owner IP |
-| MessageID | `(ledgerId, entryId[, batchIndex])`；Receipt 携带 |
-| 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配） |
+| MessageID | `(ledgerId, entryId[, batchIndex])`；BatchSend Receipt 同 entry + `batchIndex` |
+| 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配）；BatchSend 占 **1** 槽 |
+| 客户端攒批 | `BatchSend`（多消息一 entry）；SDK 可 linger；见 [produce](../../usage/user/produce.md) |
 | 消费背压 | `Flow(permits)`；无许可不推送 |
 | 订阅模式 | Exclusive / Failover / Shared / Key_Shared |
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
@@ -102,7 +103,8 @@
 |---|---|
 | M1 | 进程内/示例收发；at-least-once；错误分类草案 |
 | M2 | Proxy 连接说明；幂等 M2 边界；Failover；错误表与重试；示例 Produce→Consume→Ack |
-| M3 | Shared/Key_Shared 选用指南；跨切主幂等；鉴权；batch/限制说明 |
+| M3 | Shared/Key_Shared 选用指南；跨切主幂等；鉴权；Key_Shared + BatchSend KEY_BASED 分条 |
+| M2+ | BatchSend 用户说明与压测 knobs |
 
 对外承诺与 [user/](../../usage/user/README.md) 一致；生产级见 [36](./36-production-grade-bar.md)。
 

@@ -27,6 +27,20 @@ SDK maintains an in-flight window (`maxPending`):
 
 Quota exhausted (`QuotaExceeded`): backoff then retry or slow down; see [errors-and-retries](./errors-and-retries.md).
 
+## 3.1 Client batching (BatchSend)
+
+You may coalesce multiple messages into one **BatchSend** frame; the Broker packs N messages into **one** ledger entry (one Append).
+
+| Item | Convention |
+|---|---|
+| Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError` (design 21) |
+| MessageID | `(ledgerId, entryId, batchIndex)` |
+| Backpressure | A batch uses **1** pending / pipeline slot |
+| SDK default | `linger` + max messages/bytes; or explicit batching |
+| Failure | Retry the whole batch (no durable prefix) |
+
+Stress: `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` (`omstress`).
+
 ## 4. Idempotent produce (recommended in production)
 
 ```text

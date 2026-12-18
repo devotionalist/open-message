@@ -140,7 +140,7 @@ Broker does **not** write LedgerMeta directly.
 
 - Broker may pipeline multiple in-flight entries (raise throughput).  
 - **Receipt still released contiguously by entryId** (or Client protocol allows out-of-order Receipt but consume side only exposes through LAC—pick one; **decided: contiguous Receipt release**, simpler to implement).  
-- Batch packing (multiple messages per entry): in-entry format; fail retries whole entry; MessageID carries batchIndex (M2).
+- **BatchSend (client coalesce, many messages → one entry)**: one frame with N messages → **one** ledger payload (`OMB1`); **one** Append; fail retries whole entry; MessageID carries `batchIndex`; consume unpacks. Bookie journal/index schema unchanged. See [21](./21-wire-protocol.md).
 
 ## 8. With scale-out
 

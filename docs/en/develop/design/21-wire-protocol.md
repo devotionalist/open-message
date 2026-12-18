@@ -62,6 +62,7 @@ Impl convention: **Header Protobuf is self-describing**; `header_len` covers all
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
 | Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
 | Send / SendReceipt / SendError | C↔B | producer_id, sequence_id; Receipt: ledger_id, entry_id, sequence_id | message body |
+| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id; `messages[]` / `results[]` (still one ledger entry per message) | N payloads concatenated in order |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | message body |
@@ -100,13 +101,33 @@ Producer {
 }
 Send {
   producer_id, sequence_id
-  num_messages?: uint32        // batch; M3
+  num_messages?: uint32        // in-entry multi-message pack (M3; distinct from BatchSend)
 }
 SendReceipt {
   producer_id, sequence_id
   ledger_id, entry_id
 }
+
+// Client-coalesced send: one frame, N business messages → one ledger entry.
+BatchSend {
+  producer_id
+  messages: [ { sequence_id, payload_len } ]   // N≥1; frame payload = bodies concatenated in order
+}
+BatchSendReceipt {
+  producer_id
+  results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // same lid/eid + batchIndex 0..N-1
+}
+BatchSendError {
+  producer_id, sequence_id, code, message
+  results: [ ... ]                             // usually empty on failure (whole entry not committed)
+}
 ```
+
+**BatchSend semantics**: Broker encodes N bodies into **one** ledger payload (`OMB1` magic + count + each `len‖bytes`), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`. Consume unpacks and delivers `Message` with `batchIndex`. Proxy forwards the whole frame without parsing payload. Orthogonal to `Send.num_messages`.
+
+**Rejected**: BatchSend → N×Append (message QPS barely rose; see 37).
+
+**In-ledger payload (N≥2)**: `magic(u32 BE)=OMB1` | `num(u32)` | repeated `len(u32) | bytes`. Single-message / legacy entries stay raw (no magic).
 
 Duplicate `sequence_id` behavior: [23-producer-idempotency.md](./23-producer-idempotency.md).
 
@@ -179,7 +200,8 @@ Over limit: `InvalidFrame` or disconnect, anti-explosion.
 |---|---|
 | M1 | In-process API equivalent semantics; frames optional |
 | M2 | This frame format + one-language SDK + Proxy forward + idempotency fields |
-| M3 | Compression, batch, chunk, auth extensions; Key_Shared policy body |
+| M3 | Compression, in-entry batch, chunk, auth extensions; Key_Shared policy body |
+| M2+ | **BatchSend** (client coalesce, many messages → one entry) wire decided; SDK linger default |
 
 ## 10. Acceptance
 

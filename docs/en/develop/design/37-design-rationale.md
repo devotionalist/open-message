@@ -158,6 +158,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 **Chapters already with `## 1. Why sound`** (01–09 etc.): treat as pass; audit spot-checks that five questions are complete.  
 **Only “why needed / goals”** (e.g. 14, 15, 23): next edit must upgrade to five-question template, or explicitly cite the matching row in this chapter.
 
+### 8.1 BatchSend (client coalesce → many messages, one entry)
+
+1. **Problem**: One `Send` per frame costs header/scheduling; Kafka raises throughput with client batch; OM pipeline + journal group-commit alone still bottleneck on Bookie Append count.  
+2. **Choice**: `BatchSend` → N bodies in **one** entry (`OMB1`), one Append, Receipt with `batchIndex`, consume unpacks (Kafka linger–style “one write carries N”).  
+3. **Rejected**: BatchSend → N×Append (message QPS barely rose); OL batch `AddEntry` RPC (still N journal applies; far less gain than in-entry pack).  
+4. **Cost / risk**: Consume must split `batchIndex`; fail retries whole entry; Key_Shared hashes whole entry / first sub-message for now (no KEY_BASED split); mixed idempotency hits → `InvalidFrame`.  
+5. **Acceptance**: `omstress` `OM_BATCH_*`; same lid/eid + `batchIndex`; `OM_CONSUME=1` count matches; see 21 / produce.
+
 ---
 
 ## 9. Related docs

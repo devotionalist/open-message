@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// One entry handed to a consumer's delivery channel (wire `Message` payload).
+/// One message handed to a consumer's delivery channel (wire `Message` payload).
+///
+/// For packed ledger entries (`OMB1`), the dispatcher expands to N [`Delivered`]
+/// values sharing `(ledger_id, entry_id)` with distinct [`Self::batch_index`].
 #[derive(Clone)]
 pub struct Delivered {
     pub ledger_id: u64,
@@ -24,6 +27,8 @@ pub struct Delivered {
     pub payload: Vec<u8>,
     /// How many times this entry has been redelivered (Nack / timeout); DLQ when ≥ max.
     pub redelivery: u32,
+    /// Index within a packed entry (`0..N-1`); `None` for legacy single-message entries.
+    pub batch_index: Option<u32>,
 }
 
 /// Default max redeliveries before DLQ stub (design 18 M2).
@@ -80,6 +85,15 @@ struct DispState {
     read_started: bool,
     /// Nack / ackTimeout redelivery queue (front first).
     redelivery: std::collections::VecDeque<Delivered>,
+    /// Remaining sub-messages from a packed entry already advanced past `read_head`.
+    batch_tail: std::collections::VecDeque<Delivered>,
+}
+
+/// Where a [`Delivered`] came from inside [`Dispatcher::dispatch_one`].
+enum DispatchSrc {
+    Redelivery,
+    BatchTail,
+    Ledger,
 }
 
 impl DispState {
@@ -93,6 +107,32 @@ impl DispState {
 
     fn get_at(&self, idx: usize) -> Option<Arc<Mutex<ConsumerState>>> {
         self.cons.get(idx).cloned()
+    }
+
+    /// Put an undelivered message back on the right queue.
+    ///
+    /// Steps:
+    /// 1. Redelivery / batch_tail → push_front onto that queue.
+    /// 2. Ledger-sourced: push onto redelivery, then move any sibling `batch_tail`
+    ///    items for the same `(ledger, entry)` onto redelivery (preserve pack order).
+    fn requeue_undelivered(&mut self, src: DispatchSrc, d: Delivered) {
+        match src {
+            DispatchSrc::Redelivery => self.redelivery.push_front(d),
+            DispatchSrc::BatchTail => self.batch_tail.push_front(d),
+            DispatchSrc::Ledger => {
+                let lid = d.ledger_id;
+                let eid = d.entry_id;
+                self.redelivery.push_front(d);
+                while let Some(t) = self.batch_tail.pop_front() {
+                    if t.ledger_id == lid && t.entry_id == eid {
+                        self.redelivery.push_back(t);
+                    } else {
+                        self.batch_tail.push_front(t);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     fn active_consumer(&self) -> Option<Arc<Mutex<ConsumerState>>> {
@@ -163,6 +203,7 @@ impl Dispatcher {
                 },
                 read_started: false,
                 redelivery: std::collections::VecDeque::new(),
+                batch_tail: std::collections::VecDeque::new(),
             }),
             notify: tokio::sync::Notify::new(),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -368,21 +409,23 @@ impl Dispatcher {
                     entry_id: eid,
                     payload,
                     redelivery: 0,
+                    batch_index: None,
                 },
                 DEFAULT_MAX_REDELIVERIES,
             );
         }
     }
 
-    /// Purpose: Deliver at most one entry (redelivery or ledger) to the mode-selected consumer.
+    /// Purpose: Deliver at most one message (redelivery, batch tail, or ledger) to a consumer.
     ///
     /// Steps:
     /// 1. Under lock, ensure consumers exist and at least one has permits.
-    /// 2. Prefer a nack redelivery entry when the queue is non-empty.
-    /// 3. Else snapshot subscription `read_head`, load ledger chain, compute next position, read entry.
-    /// 4. Re-lock and pick the target consumer; decrement permit; advance `read_head` (ledger path only).
-    /// 5. Exclusive/Failover sync consumer `read`; Shared tracks `pending`.
-    /// 6. `send().await` [`Delivered`] so a slow consumer applies backpressure (no spawn).
+    /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else read next ledger entry.
+    /// 3. If ledger/redelivery payload is `OMB1`-packed, expand: deliver first, queue rest on `batch_tail`.
+    /// 4. Advance `read_head` when taking a new ledger entry (before draining `batch_tail`).
+    /// 5. Pick consumer (Key_Shared hashes the **first** sub-message body); decrement permit.
+    /// 6. Shared pending stays keyed by `(ledger, entry)` for the whole packed entry.
+    /// 7. `send().await` [`Delivered`] (backpressure; no spawn).
     async fn dispatch_one(&self) -> bool {
         {
             let st = self.state.lock();
@@ -406,11 +449,17 @@ impl Dispatcher {
             }
         }
 
-        let (lid, eid, payload, from_ledger, redelivery) = if let Some(d) = {
+        // Source: redelivery → batch_tail → ledger read.
+        let (mut d, src) = if let Some(d) = {
             let mut st = self.state.lock();
             st.redelivery.pop_front()
         } {
-            (d.ledger_id, d.entry_id, d.payload, false, d.redelivery)
+            (d, DispatchSrc::Redelivery)
+        } else if let Some(d) = {
+            let mut st = self.state.lock();
+            st.batch_tail.pop_front()
+        } {
+            (d, DispatchSrc::BatchTail)
         } else {
             let (read, started) = {
                 let st = self.state.lock();
@@ -430,7 +479,6 @@ impl Dispatcher {
             let payload = match self.ml.read_entry(lid, eid).await {
                 Ok(p) => p,
                 Err(_) => {
-                    // Past sealed tip → next ledger. Open tip / under-replicated → wait.
                     let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
                     let past = last >= 0 && (eid as i64) > last;
                     if !past {
@@ -440,7 +488,6 @@ impl Dispatcher {
                         return false;
                     };
                     if i + 1 >= ids.len() {
-                        // Last ledger in chain: eid > LAC means catch-up tip, not rollover.
                         return false;
                     }
                     lid = ids[i + 1];
@@ -451,8 +498,76 @@ impl Dispatcher {
                     }
                 }
             };
-            (lid, eid, payload, true, 0u32)
+            (
+                Delivered {
+                    ledger_id: lid,
+                    entry_id: eid,
+                    payload,
+                    redelivery: 0,
+                    batch_index: None,
+                },
+                DispatchSrc::Ledger,
+            )
         };
+
+        // Expand packed ledger/redelivery payloads once (batch_tail items are already single msgs).
+        if !matches!(src, DispatchSrc::BatchTail) {
+            match om_wire::try_unpack_entry_payload(&d.payload) {
+                Ok(Some(parts)) if !parts.is_empty() => {
+                    let lid = d.ledger_id;
+                    let eid = d.entry_id;
+                    let red = d.redelivery;
+                    let mut msgs = parts.into_iter().enumerate().map(|(i, p)| Delivered {
+                        ledger_id: lid,
+                        entry_id: eid,
+                        payload: p,
+                        redelivery: red,
+                        batch_index: Some(i as u32),
+                    });
+                    d = msgs.next().expect("parts non-empty");
+                    let rest: std::collections::VecDeque<_> = msgs.collect();
+                    if !rest.is_empty() {
+                        let mut st = self.state.lock();
+                        for r in rest.into_iter().rev() {
+                            st.batch_tail.push_front(r);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        ledger_id = d.ledger_id,
+                        entry_id = d.entry_id,
+                        error = %e,
+                        "packed entry unpack failed; skip"
+                    );
+                    if matches!(src, DispatchSrc::Ledger) {
+                        let mut st = self.state.lock();
+                        st.read_head = Position {
+                            ledger_id: d.ledger_id,
+                            entry_id: d.entry_id as i64,
+                        };
+                        st.read_started = true;
+                    }
+                    return true;
+                }
+            }
+        }
+
+        let lid = d.ledger_id;
+        let eid = d.entry_id;
+        let from_ledger = matches!(src, DispatchSrc::Ledger);
+        // Advance past this ledger entry before consumer pick so a failed handoff
+        // (messages moved to redelivery) cannot re-read the same entry.
+        if from_ledger {
+            let mut st = self.state.lock();
+            st.read_head = Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            };
+            st.read_started = true;
+        }
+        let route_payload = d.payload.clone();
 
         let tx = {
             let mut st = self.state.lock();
@@ -461,32 +576,17 @@ impl Dispatcher {
                 modes::EXCLUSIVE | modes::FAILOVER => {
                     st.active_consumer().filter(|c| c.lock().permits > 0)
                 }
-                modes::KEY_SHARED => pick_key_shared(&st, fnv1a32(&payload)),
+                modes::KEY_SHARED => pick_key_shared(&st, fnv1a32(&route_payload)),
                 _ => pick_shared(&mut st),
             };
             let Some(c) = chosen else {
-                // Put redelivery back if we could not deliver.
-                if !from_ledger {
-                    st.redelivery.push_front(Delivered {
-                        ledger_id: lid,
-                        entry_id: eid,
-                        payload,
-                        redelivery,
-                    });
-                }
+                st.requeue_undelivered(src, d);
                 return false;
             };
             let tx = {
                 let mut g = c.lock();
                 if g.permits <= 0 {
-                    if !from_ledger {
-                        st.redelivery.push_front(Delivered {
-                            ledger_id: lid,
-                            entry_id: eid,
-                            payload,
-                            redelivery,
-                        });
-                    }
+                    st.requeue_undelivered(src, d);
                     return false;
                 }
                 g.permits -= 1;
@@ -501,10 +601,6 @@ impl Dispatcher {
                 ledger_id: lid,
                 entry_id: eid as i64,
             };
-            if from_ledger {
-                st.read_head = pos.clone();
-                st.read_started = true;
-            }
             if mode == modes::EXCLUSIVE || mode == modes::FAILOVER {
                 for x in st.values() {
                     let mut g = x.lock();
@@ -515,12 +611,6 @@ impl Dispatcher {
                 st.pending.insert((lid, eid), Instant::now());
             }
             tx
-        };
-        let d = Delivered {
-            ledger_id: lid,
-            entry_id: eid,
-            payload,
-            redelivery,
         };
         let _ = tx.send(d).await;
         true

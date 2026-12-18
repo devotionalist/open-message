@@ -31,6 +31,8 @@ pub mod fail {
     pub const INJECT_OM_META: &str = "injected om meta unavailable";
     /// Injected OL unavailable (design 27 §3).
     pub const INJECT_OL: &str = "injected ol unavailable";
+    /// Packed BatchSend idempotency mixed hit / framing error.
+    pub const INVALID_FRAME: &str = "invalid frame";
 }
 
 /// Topic / bundle defaults.

@@ -119,6 +119,36 @@ struct ProduceJob {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Produce pool work unit: single Send or packed BatchSend.
+enum ProduceWork {
+    Single(ProduceJob),
+    Batch(BatchProduceJob),
+}
+
+impl ProduceWork {
+    async fn run(self) {
+        match self {
+            Self::Single(j) => j.run().await,
+            Self::Batch(j) => j.run().await,
+        }
+    }
+}
+
+/// One BatchSend: N messages packed into **one** ledger entry.
+struct BatchProduceJob {
+    broker: Arc<Broker>,
+    write: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    topic: String,
+    name: String,
+    idem: bool,
+    /// Ordered `(sequence_id, payload)` pairs.
+    messages: Vec<(u64, Vec<u8>)>,
+    pid: u64,
+    req_id: u64,
+    /// One pipeline permit for the single Append; dropped when the job finishes.
+    _permit: OwnedSemaphorePermit,
+}
+
 impl ProduceJob {
     /// Purpose: Run produce and write SendReceipt / SendError on the connection write half.
     ///
@@ -177,6 +207,77 @@ impl ProduceJob {
     }
 }
 
+impl BatchProduceJob {
+    /// Purpose: Pack N BatchSend bodies into one ledger entry; reply once with batchIndex.
+    ///
+    /// Steps:
+    /// 1. Call [`Broker::produce_packed`] (idempotency all-or-nothing, one Append).
+    /// 2. Success → [`types::BATCH_SEND_RECEIPT`] with shared `(ledgerId, entryId)` + `batchIndex`.
+    /// 3. Failure → [`types::BATCH_SEND_ERROR`] with empty `results` (whole entry failed).
+    /// 4. Drop `_permit` when done.
+    async fn run(self) {
+        let BatchProduceJob {
+            broker,
+            write,
+            topic,
+            name,
+            idem,
+            messages,
+            pid,
+            req_id,
+            _permit,
+        } = self;
+        let seqs: Vec<u64> = messages.iter().map(|(s, _)| *s).collect();
+        let parts: Vec<&[u8]> = messages.iter().map(|(_, p)| p.as_slice()).collect();
+        let header = match broker
+            .produce_packed(&topic, &name, &seqs, idem, &parts)
+            .await
+        {
+            Ok((lid, eid)) => {
+                let results: Vec<Value> = seqs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, seq)| {
+                        json!({
+                            (fields::SEQUENCE_ID): seq,
+                            (fields::LEDGER_ID): lid,
+                            (fields::ENTRY_ID): eid,
+                            (fields::BATCH_INDEX): i as u32,
+                        })
+                    })
+                    .collect();
+                wire_reply(
+                    types::BATCH_SEND_RECEIPT,
+                    req_id,
+                    None,
+                    Some(json!({
+                        (fields::PRODUCER_ID): pid,
+                        (fields::RESULTS): results,
+                    })),
+                )
+            }
+            Err(e) => {
+                let code = send_fail_code(&e);
+                let seq0 = seqs.first().copied().unwrap_or(0);
+                wire_reply(
+                    types::BATCH_SEND_ERROR,
+                    req_id,
+                    Some(code),
+                    Some(json!({
+                        (fields::PRODUCER_ID): pid,
+                        (fields::SEQUENCE_ID): seq0,
+                        (fields::CODE): code,
+                        (fields::MESSAGE): e.to_string(),
+                        (fields::RESULTS): Value::Array(vec![]),
+                    })),
+                )
+            }
+        };
+        let mut w = write.lock().await;
+        let _ = write_frame(&mut *w, &header, &[]).await;
+    }
+}
+
 /// Parse a positive usize env var, or `default` when missing/invalid (at least 1).
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
@@ -231,7 +332,7 @@ pub struct Broker {
     load: LoadManager,
     flush: Arc<CursorFlusher>,
     /// Fixed worker tasks + bounded multi-consumer queue for Send → produce.
-    produce_pool: AsyncPool<ProduceJob>,
+    produce_pool: AsyncPool<ProduceWork>,
 }
 
 impl Broker {
@@ -248,7 +349,7 @@ impl Broker {
         let flush = CursorFlusher::new(Arc::clone(&deps.meta));
         let rebalance_cooldown = cfg.rebalance_cooldown;
         let (workers, queue) = produce_pool_sizing();
-        let produce_pool = AsyncPool::spawn(workers, queue, ProduceJob::run);
+        let produce_pool = AsyncPool::spawn(workers, queue, ProduceWork::run);
         Arc::new(Self {
             cfg,
             meta: deps.meta,
@@ -1701,20 +1802,9 @@ impl Broker {
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
         if idempotent && !producer_name.is_empty() {
-            if self.cfg.persist_idem {
-                if let Ok(Some(m)) = self
-                    .meta
-                    .lookup_idem(&tn.tenant, &tn.namespace, &tn.topic, producer_name, sequence_id)
-                    .await
-                {
-                    self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
-                    return Ok((m.ledger_id, m.entry_id));
-                }
-            }
-            let key = format!("{producer_name}/{sequence_id}");
-            if let Some(d) = self.seq_dedup.lock().get(&key) {
+            if let Some(mid) = self.lookup_idem(&tn, producer_name, sequence_id).await {
                 self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
-                return Ok((d.ledger_id, d.entry_id));
+                return Ok(mid);
             }
         }
 
@@ -1747,47 +1837,182 @@ impl Broker {
         self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
-            let key = format!("{producer_name}/{sequence_id}");
-            {
-                let mut g = self.seq_dedup.lock();
-                g.insert(
-                    key.clone(),
-                    Dedup {
-                        seq: sequence_id,
-                        ledger_id: lid,
-                        entry_id: eid,
-                    },
-                );
-                if g.len() > 4096 {
-                    g.clear();
-                    g.insert(
-                        key,
-                        Dedup {
-                            seq: sequence_id,
-                            ledger_id: lid,
-                            entry_id: eid,
-                        },
-                    );
-                }
+            self.record_idem(&tn, producer_name, sequence_id, lid, eid)
+                .await;
+        }
+        rt.poke_all();
+        self.produce_ok.fetch_add(1, Ordering::Relaxed);
+        Ok((lid, eid))
+    }
+
+    /// Purpose: Append N business messages as **one** ledger entry (BatchSend).
+    ///
+    /// Steps:
+    /// 1. Reject empty `seqs` / length mismatch with `parts`.
+    /// 2. Inflight + Serving checks (same as [`Self::produce`]).
+    /// 3. If idempotent: look up every seq; all-miss → continue; all-hit same `(lid,eid)` → return;
+    ///    mixed or conflicting MessageIDs → `InvalidFrame`-style error.
+    /// 4. Quota on packed byte length; load topic; require ML ready.
+    /// 5. Encode: N=1 → raw body; N≥2 → [`om_wire::pack_entry_payload`] (`OMB1`).
+    /// 6. One managed-ledger Append; record every seq in dedup / optional persist; poke dispatchers.
+    ///
+    /// Returns shared `(ledger_id, entry_id)` for all messages (`batchIndex` assigned by caller).
+    pub async fn produce_packed(
+        &self,
+        topic: &str,
+        producer_name: &str,
+        seqs: &[u64],
+        idempotent: bool,
+        parts: &[&[u8]],
+    ) -> anyhow::Result<(u64, u64)> {
+        if seqs.is_empty() || seqs.len() != parts.len() {
+            anyhow::bail!("{}", fail::INVALID_FRAME);
+        }
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let _guard = InflightGuard(&self.inflight);
+        if self.status.lock().as_str() != status::SERVING {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("{}", fail::DRAINING);
+        }
+        if self.inject.take_om_meta_down() {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("{}", fail::INJECT_OM_META);
+        }
+
+        if idempotent && !producer_name.is_empty() {
+            let mut hits = Vec::with_capacity(seqs.len());
+            for &sequence_id in seqs {
+                hits.push(self.lookup_idem(&tn, producer_name, sequence_id).await);
             }
-            if self.cfg.persist_idem {
-                let _ = self
-                    .meta
-                    .put_idem_receipt(
-                        &tn.tenant,
-                        &tn.namespace,
-                        &tn.topic,
-                        producer_name,
-                        sequence_id,
-                        lid,
-                        eid,
-                    )
+            let first = hits[0];
+            if hits.iter().all(|h| h == &first) {
+                if let Some(mid) = first {
+                    self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
+                    return Ok(mid);
+                }
+            } else {
+                self.produce_err.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("{}", fail::INVALID_FRAME);
+            }
+        }
+
+        let packed = if parts.len() == 1 {
+            parts[0].to_vec()
+        } else {
+            om_wire::pack_entry_payload(parts)
+        };
+        if !self.quota.backlog_ok(&tn.ns_id()) || !self.quota.allow_publish(&tn.ns_id(), packed.len())
+        {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("{}", fail::QUOTA);
+        }
+
+        let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            e
+        })?;
+        if !rt.ml.ready() {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("{}", fail::NOT_READY);
+        }
+
+        let (lid, eid) = rt.ml.append(&packed).await.map_err(|e| {
+            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            e
+        })?;
+        self.quota.add_backlog(&tn.ns_id(), packed.len() as i64);
+
+        if idempotent && !producer_name.is_empty() {
+            for &sequence_id in seqs {
+                self.record_idem(&tn, producer_name, sequence_id, lid, eid)
                     .await;
             }
         }
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         Ok((lid, eid))
+    }
+
+    /// Look up a producer sequence in durable metadata (when enabled) then in-memory dedup.
+    ///
+    /// Steps: optional `lookup_idem` → memory `seq_dedup` key `{name}/{seq}` → `None` on miss.
+    async fn lookup_idem(
+        &self,
+        tn: &TopicName,
+        producer_name: &str,
+        sequence_id: u64,
+    ) -> Option<(u64, u64)> {
+        if self.cfg.persist_idem {
+            if let Ok(Some(m)) = self
+                .meta
+                .lookup_idem(
+                    &tn.tenant,
+                    &tn.namespace,
+                    &tn.topic,
+                    producer_name,
+                    sequence_id,
+                )
+                .await
+            {
+                return Some((m.ledger_id, m.entry_id));
+            }
+        }
+        let key = format!("{producer_name}/{sequence_id}");
+        self.seq_dedup
+            .lock()
+            .get(&key)
+            .map(|d| (d.ledger_id, d.entry_id))
+    }
+
+    /// Record an idempotency receipt in memory (evict if >4096) and optionally persist.
+    ///
+    /// Steps: insert/replace `seq_dedup`; on overflow clear and re-insert; optional `put_idem_receipt`.
+    async fn record_idem(
+        &self,
+        tn: &TopicName,
+        producer_name: &str,
+        sequence_id: u64,
+        lid: u64,
+        eid: u64,
+    ) {
+        let key = format!("{producer_name}/{sequence_id}");
+        {
+            let mut g = self.seq_dedup.lock();
+            g.insert(
+                key.clone(),
+                Dedup {
+                    seq: sequence_id,
+                    ledger_id: lid,
+                    entry_id: eid,
+                },
+            );
+            if g.len() > 4096 {
+                g.clear();
+                g.insert(
+                    key,
+                    Dedup {
+                        seq: sequence_id,
+                        ledger_id: lid,
+                        entry_id: eid,
+                    },
+                );
+            }
+        }
+        if self.cfg.persist_idem {
+            let _ = self
+                .meta
+                .put_idem_receipt(
+                    &tn.tenant,
+                    &tn.namespace,
+                    &tn.topic,
+                    producer_name,
+                    sequence_id,
+                    lid,
+                    eid,
+                )
+                .await;
+        }
     }
 
     /// Purpose: Build compact JSON counters for admin `/stats` and `/metrics`.
@@ -1851,6 +2076,7 @@ impl Broker {
             types::LOOKUP => self.on_lookup(sess, &fr).await,
             types::PRODUCER => self.on_producer(sess, &fr).await,
             types::SEND => self.on_send(sess, fr).await,
+            types::BATCH_SEND => self.on_batch_send(sess, fr).await,
             types::SUBSCRIBE => self.on_subscribe(sess, &fr).await,
             types::FLOW => self.on_flow(sess, &fr).await,
             types::NACK => self.on_nack(sess, &fr).await,
@@ -1988,7 +2214,7 @@ impl Broker {
         let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
         let payload = fr.payload;
         let permit = sess.send_limit.clone().acquire_owned().await?;
-        let job = ProduceJob {
+        let job = ProduceWork::Single(ProduceJob {
             broker: Arc::clone(self),
             write: Arc::clone(&sess.write),
             topic,
@@ -1999,9 +2225,71 @@ impl Broker {
             pid,
             req_id,
             _permit: permit,
-        };
+        });
         self.produce_pool
             .submit(job)
+            .await
+            .map_err(|_| anyhow::anyhow!("produce pool shut down"))?;
+        Ok(())
+    }
+
+    /// Submit one BatchSend: N messages → one packed ledger entry; one reply.
+    ///
+    /// Steps:
+    /// 1. Parse `messages[]` + split frame payload by `payloadLen` ([`om_wire::unpack_batch_payload`]).
+    /// 2. Resolve producer; acquire **1** Send pipeline permit.
+    /// 3. Enqueue [`ProduceWork::Batch`] on the produce pool.
+    /// 4. Return so the read loop stays unblocked.
+    ///
+    /// Failure: invalid batch framing → InvalidFrame reply; pool shutdown → error.
+    async fn on_batch_send(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: Frame,
+    ) -> anyhow::Result<()> {
+        let body = frame_body(&fr);
+        let pid = body_u64(&body, fields::PRODUCER_ID);
+        let req_id = fr.header.request_id;
+        let reply_invalid = |msg: String| {
+            wire_reply(
+                types::BATCH_SEND_ERROR,
+                req_id,
+                Some(err::INVALID_FRAME),
+                Some(json!({
+                    (fields::PRODUCER_ID): pid,
+                    (fields::CODE): err::INVALID_FRAME,
+                    (fields::MESSAGE): msg,
+                    (fields::RESULTS): Value::Array(vec![]),
+                })),
+            )
+        };
+        let items = match om_wire::parse_batch_send_items(&body) {
+            Ok(v) => v,
+            Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
+        };
+        let payloads = match om_wire::unpack_batch_payload(&fr.payload, &items) {
+            Ok(v) => v,
+            Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
+        };
+        let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
+        let messages: Vec<(u64, Vec<u8>)> = items
+            .into_iter()
+            .zip(payloads)
+            .map(|(it, p)| (it.sequence_id, p))
+            .collect();
+        let permit = sess.send_limit.clone().acquire_owned().await?;
+        self.produce_pool
+            .submit(ProduceWork::Batch(BatchProduceJob {
+                broker: Arc::clone(self),
+                write: Arc::clone(&sess.write),
+                topic,
+                name,
+                idem,
+                messages,
+                pid,
+                req_id,
+                _permit: permit,
+            }))
             .await
             .map_err(|_| anyhow::anyhow!("produce pool shut down"))?;
         Ok(())
@@ -2111,17 +2399,16 @@ impl Broker {
                 // 启动消费者消息写入
                 tokio::spawn(async move {
                     while let Some(d) = rx.recv().await {
-                        let header = wire_reply(
-                            types::MESSAGE,
-                            0,
-                            None,
-                            Some(json!({
-                                (fields::CONSUMER_ID): cid,
-                                (fields::LEDGER_ID): d.ledger_id,
-                                (fields::ENTRY_ID): d.entry_id,
-                                (fields::REDELIVERY): d.redelivery,
-                            })),
-                        );
+                        let mut body = json!({
+                            (fields::CONSUMER_ID): cid,
+                            (fields::LEDGER_ID): d.ledger_id,
+                            (fields::ENTRY_ID): d.entry_id,
+                            (fields::REDELIVERY): d.redelivery,
+                        });
+                        if let Some(bi) = d.batch_index {
+                            body[fields::BATCH_INDEX] = json!(bi);
+                        }
+                        let header = wire_reply(types::MESSAGE, 0, None, Some(body));
                         let mut w = write.lock().await;
                         let _ = write_frame(&mut *w, &header, &d.payload).await;
                     }
@@ -2195,6 +2482,7 @@ impl Broker {
             entry_id: eid,
             payload: payload.clone(),
             redelivery: prev,
+            batch_index: None,
         };
         // Drop from pending so ackTimeout cannot double-queue the same entry.
         sr.disp.ack_individual_pending(om_metadata::Position {
@@ -2427,6 +2715,8 @@ fn send_fail_code(e: &anyhow::Error) -> &'static str {
         err::UNAVAILABLE
     } else if s.contains(fail::QUOTA) {
         err::QUOTA_EXCEEDED
+    } else if s.contains(fail::INVALID_FRAME) {
+        err::INVALID_FRAME
     } else {
         err::UNAVAILABLE
     }

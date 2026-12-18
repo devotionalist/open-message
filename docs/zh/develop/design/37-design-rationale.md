@@ -159,6 +159,14 @@
 **细章已有 `## 1. 为何合理` 的**（01–09 等）：视为达标，审计抽查五问是否齐全。  
 **仅有「为何需要 / 目标」的**（如 14、15、23）：须在下一次改章时升格为五问模板，或显式引用本章对应行。
 
+### 8.1 BatchSend（客户端攒批 → 多消息一 entry）
+
+1. **问题**：每条 `Send` 一帧时 header/调度开销大；Kafka 用 client batch 抬吞吐；OM 仅靠 pipeline + journal 组提交时消息 QPS 仍受 Bookie Append 次数限制。  
+2. **选型**：`BatchSend` → N 条进 **一个** entry（`OMB1` payload），一次 Append，Receipt 带 `batchIndex`，消费拆包（对齐 Kafka linger「一次写扛 N 条」）。  
+3. **放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨）；OL 层 batch `AddEntry` RPC（仍 N 次 journal 应用，收益远小于 entry 打包）。  
+4. **代价与风险**：消费须拆 `batchIndex`；失败整 entry 重试；Key_Shared 本阶段按整 entry / 首条子消息哈希（未做 KEY_BASED 分条）；幂等混合命中 → `InvalidFrame`。  
+5. **验收**：`omstress` `OM_BATCH_*`；同 lid/eid + `batchIndex`；`OM_CONSUME=1` 条数对齐；见 21 / produce。
+
 ---
 
 ## 9. 相关文档

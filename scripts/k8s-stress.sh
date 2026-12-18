@@ -12,6 +12,9 @@ MSG_COUNT="${OM_MSG_COUNT:-20000}"
 MSG_BYTES="${OM_MSG_BYTES:-256}"
 CONC="${OM_CONCURRENCY:-8}"
 PIPE="${OM_PIPELINE:-64}"
+BATCH_LINGER_MS="${OM_BATCH_LINGER_MS:-0}"
+BATCH_MAX_MESSAGES="${OM_BATCH_MAX_MESSAGES:-}"
+BATCH_MAX_BYTES="${OM_BATCH_MAX_BYTES:-}"
 CONSUME="${OM_CONSUME:-0}"
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
 MODE="${OM_STRESS_MODE:-incluster}" # incluster | portforward
@@ -23,6 +26,10 @@ mkdir -p "$OUT_DIR"
 run_incluster() {
   echo "==> in-cluster omstress (image open-message:local)"
   kubectl -n "$NS" delete pod om-stress --ignore-not-found >/dev/null 2>&1 || true
+  local extra_env=()
+  [[ -n "$BATCH_LINGER_MS" ]] && extra_env+=(--env=OM_BATCH_LINGER_MS="$BATCH_LINGER_MS")
+  [[ -n "$BATCH_MAX_MESSAGES" ]] && extra_env+=(--env=OM_BATCH_MAX_MESSAGES="$BATCH_MAX_MESSAGES")
+  [[ -n "$BATCH_MAX_BYTES" ]] && extra_env+=(--env=OM_BATCH_MAX_BYTES="$BATCH_MAX_BYTES")
   kubectl -n "$NS" run om-stress --rm -i --restart=Never \
     --image=open-message:local --image-pull-policy=Never \
     --env=OM_SERVICE_URL=proxy.open-message.svc.cluster.local:6650 \
@@ -34,6 +41,7 @@ run_incluster() {
     --env=OM_PIPELINE="$PIPE" \
     --env=OM_CONSUME="$CONSUME" \
     --env=OM_REPORT="/tmp/${REPORT_NAME}" \
+    "${extra_env[@]}" \
     --command -- /usr/local/bin/omstress
   # Pull report if pod still has it is hard with --rm; print is enough from stdout.
 }
@@ -69,14 +77,17 @@ run_portforward() {
   OM_MSG_BYTES="$MSG_BYTES" \
   OM_CONCURRENCY="$CONC" \
   OM_PIPELINE="$PIPE" \
+  OM_BATCH_LINGER_MS="$BATCH_LINGER_MS" \
   OM_CONSUME="$CONSUME" \
   OM_REPORT="$REPORT" \
+  ${BATCH_MAX_MESSAGES:+OM_BATCH_MAX_MESSAGES="$BATCH_MAX_MESSAGES"} \
+  ${BATCH_MAX_BYTES:+OM_BATCH_MAX_BYTES="$BATCH_MAX_BYTES"} \
     ./target/release/omstress
   echo "report $REPORT"
   cat "$REPORT"
 }
 
-echo "==> stress mode=$MODE topic=$TOPIC count=$MSG_COUNT bytes=$MSG_BYTES conc=$CONC pipe=$PIPE"
+echo "==> stress mode=$MODE topic=$TOPIC count=$MSG_COUNT bytes=$MSG_BYTES conc=$CONC pipe=$PIPE batch_linger_ms=$BATCH_LINGER_MS"
 case "$MODE" in
   incluster) run_incluster ;;
   portforward) run_portforward ;;

@@ -7,7 +7,7 @@
 pub mod runtime;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -33,6 +33,10 @@ pub mod types {
     pub const SEND: &str = "Send";
     pub const SEND_RECEIPT: &str = "SendReceipt";
     pub const SEND_ERROR: &str = "SendError";
+    /// Client-coalesced multi-message send; Broker packs into **one** ledger entry.
+    pub const BATCH_SEND: &str = "BatchSend";
+    pub const BATCH_SEND_RECEIPT: &str = "BatchSendReceipt";
+    pub const BATCH_SEND_ERROR: &str = "BatchSendError";
     pub const SUBSCRIBE: &str = "Subscribe";
     pub const SUBSCRIBE_SUCCESS: &str = "SubscribeSuccess";
     pub const FLOW: &str = "Flow";
@@ -67,6 +71,12 @@ pub mod env {
     pub const TOPIC: &str = "OM_TOPIC";
     pub const AUTH_TOKEN: &str = "OM_AUTH_TOKEN";
     pub const SEND_PIPELINE: &str = "OM_SEND_PIPELINE";
+    /// Client BatchSend linger window in milliseconds (`0` = no auto-batch / flush immediately).
+    pub const BATCH_LINGER_MS: &str = "OM_BATCH_LINGER_MS";
+    /// Max messages per BatchSend frame (default 32 when linger enabled).
+    pub const BATCH_MAX_MESSAGES: &str = "OM_BATCH_MAX_MESSAGES";
+    /// Max total payload bytes per BatchSend frame (default `max_messages × msg_bytes` in tools).
+    pub const BATCH_MAX_BYTES: &str = "OM_BATCH_MAX_BYTES";
     pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
     pub const DEFAULT_BROKER: &str = "DEFAULT_BROKER";
     /// Seconds between Proxy Broker-roster refresh passes (design/14 §6.1; default 5).
@@ -122,6 +132,16 @@ pub mod fields {
     pub const SEQUENCE_ID: &str = "sequenceId";
     pub const LEDGER_ID: &str = "ledgerId";
     pub const ENTRY_ID: &str = "entryId";
+    /// BatchSend / BatchSendReceipt: array of per-message descriptors or results.
+    pub const MESSAGES: &str = "messages";
+    /// BatchSendReceipt / Error: array of `{sequenceId, ledgerId, entryId}` for succeeded prefix.
+    pub const RESULTS: &str = "results";
+    /// Per-message payload byte length inside BatchSend `messages[]`.
+    pub const PAYLOAD_LEN: &str = "payloadLen";
+    /// MessageID / receipt / Message body: index within a packed entry (`0..N-1`).
+    pub const BATCH_INDEX: &str = "batchIndex";
+    /// Optional Send body: in-entry message count (M3; orthogonal to BatchSend).
+    pub const NUM_MESSAGES: &str = "numMessages";
     pub const SUBSCRIPTION: &str = "subscription";
     pub const MODE: &str = "mode";
     pub const CONSUMER_ID: &str = "consumerId";
@@ -316,6 +336,187 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawFrame>
     })
 }
 
+/// One message slot inside a [`types::BATCH_SEND`] header `messages[]` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSendItem {
+    pub sequence_id: u64,
+    pub payload_len: u32,
+}
+
+/// Concatenate message bodies for a BatchSend frame payload.
+///
+/// Steps: append each slice in order into one buffer (lengths live in the header).
+pub fn pack_batch_payload(parts: &[&[u8]]) -> Vec<u8> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+/// Split a BatchSend payload using `payload_len` from each [`BatchSendItem`].
+///
+/// Steps:
+/// 1. For each item, take the next `payload_len` bytes from `payload`.
+/// 2. If lengths overrun or leave trailing bytes, return [`Error::Invalid`].
+///
+/// Returns one `Vec<u8>` per item (same order as `items`).
+pub fn unpack_batch_payload(payload: &[u8], items: &[BatchSendItem]) -> Result<Vec<Vec<u8>>> {
+    let mut off = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        let n = it.payload_len as usize;
+        let end = off.checked_add(n).ok_or_else(|| {
+            Error::Invalid(format!("batch payload overflow at message index {i}"))
+        })?;
+        if end > payload.len() {
+            return Err(Error::Invalid(format!(
+                "batch payload short at message index {i}: need {end}, have {}",
+                payload.len()
+            )));
+        }
+        out.push(payload[off..end].to_vec());
+        off = end;
+    }
+    if off != payload.len() {
+        return Err(Error::Invalid(format!(
+            "batch payload trailing {} bytes after {} messages",
+            payload.len() - off,
+            items.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Parse `messages[]` from a BatchSend body into [`BatchSendItem`]s.
+///
+/// Steps: require a non-empty JSON array; each element needs `sequenceId` and `payloadLen`.
+pub fn parse_batch_send_items(body: &Value) -> Result<Vec<BatchSendItem>> {
+    let arr = body
+        .get(fields::MESSAGES)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| Error::Invalid("BatchSend missing messages[]".into()))?;
+    if arr.is_empty() {
+        return Err(Error::Invalid("BatchSend messages[] empty".into()));
+    }
+    let mut items = Vec::with_capacity(arr.len());
+    for (i, el) in arr.iter().enumerate() {
+        let sequence_id = el
+            .get(fields::SEQUENCE_ID)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::Invalid(format!("messages[{i}].sequenceId missing")))?;
+        let payload_len = el
+            .get(fields::PAYLOAD_LEN)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::Invalid(format!("messages[{i}].payloadLen missing")))?;
+        if payload_len > u32::MAX as u64 {
+            return Err(Error::Invalid(format!(
+                "messages[{i}].payloadLen too large"
+            )));
+        }
+        items.push(BatchSendItem {
+            sequence_id,
+            payload_len: payload_len as u32,
+        });
+    }
+    Ok(items)
+}
+
+/// Build BatchSend `messages[]` JSON from sequence ids and per-message lengths.
+pub fn batch_send_messages_json(items: &[BatchSendItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|it| {
+                json!({
+                    (fields::SEQUENCE_ID): it.sequence_id,
+                    (fields::PAYLOAD_LEN): it.payload_len,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Ledger payload magic for in-entry batch: ASCII `"OMB1"` as big-endian `u32`.
+pub const ENTRY_BATCH_MAGIC: u32 = 0x4F4D_4231;
+
+/// Pack N business message bodies into one ledger entry payload (`OMB1` framing).
+///
+/// Steps:
+/// 1. Write magic [`ENTRY_BATCH_MAGIC`] and `num_messages` as big-endian `u32`.
+/// 2. For each part, write `len` (`u32` BE) then the raw bytes.
+///
+/// Callers should use this only when `N ≥ 2`; a single message may stay raw for back-compat.
+pub fn pack_entry_payload(parts: &[&[u8]]) -> Vec<u8> {
+    let n = parts.len() as u32;
+    let body: usize = parts.iter().map(|p| 4 + p.len()).sum();
+    let mut out = Vec::with_capacity(8 + body);
+    out.extend_from_slice(&ENTRY_BATCH_MAGIC.to_be_bytes());
+    out.extend_from_slice(&n.to_be_bytes());
+    for p in parts {
+        let len = p.len() as u32;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+/// Read a big-endian `u32` starting at `off`, or `None` if the slice is too short.
+fn be_u32_at(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// Detect and unpack an in-entry batch ledger payload.
+///
+/// Steps:
+/// 1. If shorter than 8 bytes or magic ≠ [`ENTRY_BATCH_MAGIC`], return `None` (legacy single message).
+/// 2. Read `num_messages`; for each, read `len` + bytes; reject overrun / trailing bytes / empty N.
+///
+/// Returns `Some(messages)` in order, or `None` when the payload is not a packed entry.
+pub fn try_unpack_entry_payload(payload: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+    if payload.len() < 8 {
+        return Ok(None);
+    }
+    let magic = be_u32_at(payload, 0).expect("len >= 8");
+    if magic != ENTRY_BATCH_MAGIC {
+        return Ok(None);
+    }
+    let n = be_u32_at(payload, 4).expect("len >= 8") as usize;
+    if n == 0 {
+        return Err(Error::Invalid("entry batch num_messages is 0".into()));
+    }
+    let mut off = 8usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(len) = be_u32_at(payload, off).map(|v| v as usize) else {
+            return Err(Error::Invalid(format!(
+                "entry batch short length header at message {i}"
+            )));
+        };
+        off += 4;
+        let end = off.checked_add(len).ok_or_else(|| {
+            Error::Invalid(format!("entry batch overflow at message {i}"))
+        })?;
+        if end > payload.len() {
+            return Err(Error::Invalid(format!(
+                "entry batch short body at message {i}: need {end}, have {}",
+                payload.len()
+            )));
+        }
+        out.push(payload[off..end].to_vec());
+        off = end;
+    }
+    if off != payload.len() {
+        return Err(Error::Invalid(format!(
+            "entry batch trailing {} bytes after {n} messages",
+            payload.len() - off
+        )));
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,4 +537,52 @@ mod tests {
         assert_eq!(fr.header.type_, types::CONNECT);
         assert_eq!(fr.payload, b"hi");
     }
+
+    #[test]
+    fn batch_payload_roundtrip() {
+        let parts: &[&[u8]] = &[b"aa", b"bbbb", b""];
+        let packed = pack_batch_payload(parts);
+        let items: Vec<BatchSendItem> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| BatchSendItem {
+                sequence_id: i as u64 + 1,
+                payload_len: p.len() as u32,
+            })
+            .collect();
+        let body = json!({ (fields::MESSAGES): batch_send_messages_json(&items) });
+        let parsed = parse_batch_send_items(&body).unwrap();
+        assert_eq!(parsed, items);
+        let unpacked = unpack_batch_payload(&packed, &parsed).unwrap();
+        assert_eq!(unpacked, vec![b"aa".to_vec(), b"bbbb".to_vec(), vec![]]);
+    }
+
+    #[test]
+    fn batch_payload_rejects_trailing() {
+        let items = vec![BatchSendItem {
+            sequence_id: 1,
+            payload_len: 1,
+        }];
+        let err = unpack_batch_payload(b"xy", &items).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+    }
+
+    #[test]
+    fn entry_payload_roundtrip() {
+        let parts: &[&[u8]] = &[b"aa", b"bbbb", b""];
+        let packed = pack_entry_payload(parts);
+        assert_eq!(
+            u32::from_be_bytes([packed[0], packed[1], packed[2], packed[3]]),
+            ENTRY_BATCH_MAGIC
+        );
+        let unpacked = try_unpack_entry_payload(&packed).unwrap().unwrap();
+        assert_eq!(unpacked, vec![b"aa".to_vec(), b"bbbb".to_vec(), vec![]]);
+    }
+
+    #[test]
+    fn entry_payload_legacy_raw_is_none() {
+        assert!(try_unpack_entry_payload(b"hello").unwrap().is_none());
+        assert!(try_unpack_entry_payload(&[]).unwrap().is_none());
+    }
+
 }

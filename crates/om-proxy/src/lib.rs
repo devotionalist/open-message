@@ -482,8 +482,8 @@ impl Proxy {
                     .await?;
                 }
 
-                // Handle Send requests by forwarding to the appropriate Owner.
-                types::SEND => {
+                // Handle Send / BatchSend by forwarding to the bound Owner.
+                types::SEND | types::BATCH_SEND => {
                     let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
                     let url = {
                         let m = maps.lock().await;

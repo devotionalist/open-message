@@ -62,6 +62,7 @@ CommandHeader {
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
 | Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
 | Send / SendReceipt / SendError | C↔B | producer_id, sequence_id；Receipt: ledger_id, entry_id, sequence_id | 消息体 |
+| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id；`messages[]` / `results[]`（每条仍一个 ledger entry） | N 段消息体按序拼接 |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | 消息体 |
@@ -101,13 +102,33 @@ Producer {
 }
 Send {
   producer_id, sequence_id
-  num_messages?: uint32        // batch；M3
+  num_messages?: uint32        // entry 内多消息打包（M3，与 BatchSend 不同）
 }
 SendReceipt {
   producer_id, sequence_id
   ledger_id, entry_id
 }
+
+// Client 攒批发送：一条帧 N 条业务消息 → 打进同一 ledger entry。
+BatchSend {
+  producer_id
+  messages: [ { sequence_id, payload_len } ]   // N≥1；帧 payload = 各消息体按序拼接
+}
+BatchSendReceipt {
+  producer_id
+  results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // 同 lid/eid + batchIndex 0..N-1
+}
+BatchSendError {
+  producer_id, sequence_id, code, message
+  results: [ ... ]                             // 失败时通常为空（整 entry 未提交）
+}
 ```
+
+**BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（`OMB1` magic + 条数 + 各 `len‖bytes`），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`。消费侧拆包按 `batchIndex` 投递 `Message`。Proxy 透传整帧、不解析 payload。与 `Send.num_messages`（单 Send 帧内打包）正交。
+
+**已放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨；见 37）。
+
+**Ledger 内 payload 格式（N≥2）**：`magic(u32 BE)=OMB1` | `num(u32)` | 重复 `len(u32) | bytes`。单消息 / 旧 entry 仍为原始字节（无 magic）。
 
 重复 `sequence_id` 行为见 [23-producer-idempotency.md](./23-producer-idempotency.md)。
 
@@ -180,7 +201,8 @@ Position { ledger_id, entry_id, batch_index? }
 |---|---|
 | M1 | 进程内 API 等价语义；可不落帧 |
 | M2 | 本帧格式 + 单语言 SDK + Proxy 转发 + 幂等字段 |
-| M3 | 压缩、batch、chunk、鉴权扩展；Key_Shared 策略体 |
+| M3 | 压缩、entry 内 batch、chunk、鉴权扩展；Key_Shared 策略体 |
+| M2+ | **BatchSend**（多消息一 entry 客户端攒批）已定 wire；SDK linger 默认行为 |
 
 ## 10. 验收
 

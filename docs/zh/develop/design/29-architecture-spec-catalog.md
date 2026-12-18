@@ -50,6 +50,7 @@
 | 多消费者语义 | 四模式必做 | Exclusive / Failover / Shared / Key_Shared | 18、04 |
 | 热/冷数据 | 热路径禁直写对象存储 | CLOSED Offload；location 在 OL | 24、20 |
 | 切主后业务重复 | 分阶段幂等 | M2 同 Owner；M3 Meta 跨切主；用户文档诚实承诺 | 23、33、user/ |
+| 单条 Send 帧开销大、对不齐 Kafka client batch | 客户端攒批 → **同 entry 打包** | `BatchSend` → 1×Append + `batchIndex`；pipeline 占 1 槽 | 21、10、33、user/produce |
 | 未挂链 ledger 泄漏 | Orphan 安全规则 | MarkOrphan；禁抽样删；默认禁挂回 | 22 |
 | 双 Meta 运维盲区 | 对账 + 分面故障 | 全量引用导出；C13–C15；runbook | 27、32 |
 | 爆炸半径过大 | LoadManager M2 门槛 | 半自动 Unload + 密度上限 | 05 |

@@ -8,6 +8,9 @@
 //!   OM_MSG_BYTES              default 256
 //!   OM_CONCURRENCY            parallel owner connections (default 8)
 //!   OM_PIPELINE               in-flight Sends per connection (default 32)
+//!   OM_BATCH_LINGER_MS        >0 enables BatchSend auto-flush (default 0 = single Send)
+//!   OM_BATCH_MAX_MESSAGES     max messages per BatchSend (default 32 when batching)
+//!   OM_BATCH_MAX_BYTES        max payload bytes per BatchSend (default unlimited)
 //!   OM_CONSUME                1 = drain consume after produce
 //!   OM_REPORT                 JSON summary path
 //!   OM_OWNER_MAP              rewrite owner host, e.g.
@@ -16,7 +19,8 @@
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
 use om_wire::{
-    client_msg, env, err, fields, modes, read_frame, retryable, types, write_frame, Header,
+    batch_send_messages_json, client_msg, env, err, fields, modes, pack_batch_payload, read_frame,
+    retryable, types, write_frame, BatchSendItem, Header,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -37,6 +41,32 @@ const ENV_PIPELINE: &str = "OM_PIPELINE";
 const ENV_CONSUME: &str = "OM_CONSUME";
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+
+/// Client BatchSend knobs (multi-message wire frame → one packed ledger entry).
+#[derive(Clone, Copy, Debug)]
+struct BatchCfg {
+    /// When true, coalesce Sends into BatchSend frames.
+    enabled: bool,
+    linger: Duration,
+    max_messages: usize,
+    max_bytes: usize,
+}
+
+impl BatchCfg {
+    /// Read `OM_BATCH_*` env; linger>0 or max_messages override enables batching.
+    fn from_env() -> Self {
+        let linger_ms = env_u64(env::BATCH_LINGER_MS, 0);
+        let max_messages = env_u64(env::BATCH_MAX_MESSAGES, 32).max(1) as usize;
+        let max_bytes = env_u64(env::BATCH_MAX_BYTES, 0) as usize;
+        let enabled = linger_ms > 0 || std::env::var(env::BATCH_MAX_MESSAGES).is_ok();
+        Self {
+            enabled,
+            linger: Duration::from_millis(linger_ms),
+            max_messages: if enabled { max_messages } else { 1 },
+            max_bytes,
+        }
+    }
+}
 
 /// Latency histogram of produce round-trips (microseconds).
 #[derive(Default)]
@@ -102,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
     let msg_bytes: usize = env_u64(ENV_MSG_BYTES, 256) as usize;
     let concurrency: usize = env_u64(ENV_CONCURRENCY, 8) as usize;
     let pipeline: usize = env_u64(ENV_PIPELINE, 32).max(1) as usize;
+    let batch = BatchCfg::from_env();
     let do_consume = env_truthy(ENV_CONSUME);
     let report = std::env::var(ENV_REPORT).ok().map(PathBuf::from);
     let owner_map = parse_owner_map(std::env::var(ENV_OWNER_MAP).unwrap_or_default());
@@ -115,7 +146,10 @@ async fn main() -> anyhow::Result<()> {
     let rem = msg_count % concurrency as u64;
 
     println!(
-        "omstress bootstrap={bootstrap} topic={topic} count={msg_count} bytes={msg_bytes} conc={concurrency} pipeline={pipeline} consume={do_consume}"
+        "omstress bootstrap={bootstrap} topic={topic} count={msg_count} bytes={msg_bytes} conc={concurrency} pipeline={pipeline} batch={} linger_ms={} max_msg={} consume={do_consume}",
+        batch.enabled,
+        batch.linger.as_millis(),
+        batch.max_messages,
     );
 
     let t0 = Instant::now();
@@ -137,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
                 n,
                 &payload,
                 pipeline,
+                batch,
             )
             .await
         }));
@@ -186,6 +221,9 @@ async fn main() -> anyhow::Result<()> {
             "owner": initial_owner,
             "target": initial_target,
             "topic": topic,
+            "batchEnabled": batch.enabled,
+            "batchLingerMs": batch.linger.as_millis(),
+            "batchMaxMessages": batch.max_messages,
             "msgCount": msg_count,
             "msgBytes": msg_bytes,
             "concurrency": concurrency,
@@ -358,6 +396,7 @@ async fn produce_worker(
     count: u64,
     payload: &[u8],
     pipeline: usize,
+    batch: BatchCfg,
 ) -> anyhow::Result<WorkerStats> {
     if count == 0 {
         return Ok(WorkerStats::default());
@@ -378,6 +417,7 @@ async fn produce_worker(
             worker_id,
             payload,
             pipeline,
+            batch,
             &mut pending,
             &mut stats,
         )
@@ -406,10 +446,10 @@ async fn produce_worker(
 ///
 /// Steps:
 /// 1. Connect + Producer handshake.
-/// 2. Fill pipeline from the front of `pending`; map request_id → sequence.
-/// 3. On `SendReceipt`, remove sequence from `pending` and bump ok.
-/// 4. On retryable `SendError` / IO error, return Err so caller re-Lookups (sequences stay).
-/// 5. On hard `SendError`, remove sequence, bump err, continue.
+/// 2. Fill pipeline from `pending` (single `Send` or `BatchSend` when batching).
+/// 3. On receipt(s), remove sequence(s) from `pending` and bump ok.
+/// 4. On retryable error / IO, return Err so caller re-Lookups (sequences stay).
+/// 5. On hard error, remove failed sequence(s), bump err, continue.
 async fn produce_session(
     addr: &str,
     topic: &str,
@@ -417,6 +457,7 @@ async fn produce_session(
     worker_id: u64,
     payload: &[u8],
     pipeline: usize,
+    batch: BatchCfg,
     pending: &mut Vec<u64>,
     stats: &mut WorkerStats,
 ) -> anyhow::Result<()> {
@@ -430,85 +471,223 @@ async fn produce_session(
 
     connect_and_producer(w.clone(), &mut r, auth, topic, worker_id + 1).await?;
 
-    // request_id → (sequence, start)
-    let mut in_flight: HashMap<u64, (u64, Instant)> = HashMap::new();
+    // request_id → (sequences in this request, start)
+    let mut in_flight: HashMap<u64, (Vec<u64>, Instant)> = HashMap::new();
+    // In-flight wire frames (one BatchSend or one Send each). Matches Broker's 1 permit / BatchSend.
+    let mut in_flight_frames = 0usize;
     let mut req = 10u64;
-    // Index into pending for the next sequence not yet in flight this session.
     let mut send_idx = 0usize;
+    let mut linger_deadline: Option<Instant> = None;
+    let mut linger_buf: Vec<u64> = Vec::new();
 
-    while send_idx < pending.len() || !in_flight.is_empty() {
-        while in_flight.len() < pipeline && send_idx < pending.len() {
-            let seq = pending[send_idx];
-            send_idx += 1;
-            req += 1;
-            let t = Instant::now();
-            {
-                let mut wg = w.lock().await;
-                write_frame(
-                    &mut *wg,
-                    &Header {
-                        type_: types::SEND.into(),
-                        request_id: req,
-                        correlation: None,
-                        broker_err: None,
-                        body: Some(json!({
-                            (fields::PRODUCER_ID): worker_id + 1,
-                            (fields::SEQUENCE_ID): seq
-                        })),
-                    },
+    while send_idx < pending.len() || !linger_buf.is_empty() || !in_flight.is_empty() {
+        // Fill linger buffer / flush BatchSend or Send while under pipeline.
+        loop {
+            let room = pipeline.saturating_sub(in_flight_frames);
+            if room == 0 {
+                break;
+            }
+            if batch.enabled {
+                while linger_buf.len() < batch.max_messages && send_idx < pending.len() {
+                    let next_bytes = linger_buf.len().saturating_mul(payload.len()) + payload.len();
+                    if batch.max_bytes > 0 && next_bytes > batch.max_bytes && !linger_buf.is_empty()
+                    {
+                        break;
+                    }
+                    linger_buf.push(pending[send_idx]);
+                    send_idx += 1;
+                    if linger_deadline.is_none() && batch.linger > Duration::ZERO {
+                        linger_deadline = Some(Instant::now() + batch.linger);
+                    }
+                }
+                let ready = batch_flush_ready(
+                    &linger_buf,
+                    batch,
+                    payload.len(),
+                    send_idx >= pending.len(),
+                    linger_deadline,
+                );
+                if !ready {
+                    break;
+                }
+                let batch_seqs = std::mem::take(&mut linger_buf);
+                linger_deadline = None;
+                req += 1;
+                let t = Instant::now();
+                write_batch_send(
+                    w.clone(),
+                    worker_id + 1,
+                    req,
+                    &batch_seqs,
                     payload,
                 )
-                .await
-                .context("write Send")?;
+                .await?;
+                in_flight.insert(req, (batch_seqs, t));
+                in_flight_frames += 1;
+            } else {
+                if send_idx >= pending.len() {
+                    break;
+                }
+                let seq = pending[send_idx];
+                send_idx += 1;
+                req += 1;
+                let t = Instant::now();
+                {
+                    let mut wg = w.lock().await;
+                    write_frame(
+                        &mut *wg,
+                        &Header {
+                            type_: types::SEND.into(),
+                            request_id: req,
+                            correlation: None,
+                            broker_err: None,
+                            body: Some(json!({
+                                (fields::PRODUCER_ID): worker_id + 1,
+                                (fields::SEQUENCE_ID): seq
+                            })),
+                        },
+                        payload,
+                    )
+                    .await
+                    .context("write Send")?;
+                }
+                in_flight.insert(req, (vec![seq], t));
+                in_flight_frames += 1;
             }
-            in_flight.insert(req, (seq, t));
         }
+
         if in_flight.is_empty() {
+            if batch.enabled && !linger_buf.is_empty() {
+                // Wait for linger before flushing a partial batch.
+                if let Some(d) = linger_deadline {
+                    let wait = d.saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    continue;
+                }
+            }
             break;
         }
+
         let fr = read_frame(&mut r).await.context("read produce response")?;
-        let Some((seq, started)) = in_flight.remove(&fr.header.request_id) else {
+        let Some((seqs, started)) = in_flight.remove(&fr.header.request_id) else {
             tracing::warn!(req=fr.header.request_id, ty=%fr.header.type_, "orphan response");
             continue;
         };
+        in_flight_frames = in_flight_frames.saturating_sub(1);
         stats.hist.record(started.elapsed().as_micros() as u64);
         match fr.header.type_.as_str() {
-            types::SEND_RECEIPT => {
-                if let Some(i) = pending.iter().position(|s| *s == seq) {
-                    pending.remove(i);
-                    if send_idx > i {
-                        send_idx -= 1;
-                    }
+            types::SEND_RECEIPT | types::BATCH_SEND_RECEIPT => {
+                let done = if fr.header.type_ == types::BATCH_SEND_RECEIPT {
+                    parse_batch_result_seqs(fr.header.body.as_ref()).unwrap_or(seqs)
+                } else {
+                    seqs
+                };
+                for seq in done {
+                    remove_pending(pending, &mut send_idx, seq);
+                    stats.ok += 1;
                 }
-                stats.ok += 1;
             }
-            types::SEND_ERROR => {
+            types::SEND_ERROR | types::BATCH_SEND_ERROR => {
                 let code = fr.header.broker_err.as_deref().unwrap_or("");
                 if retryable(code) {
-                    // Put unacked in-flight sequences back; caller will re-Lookup.
                     return Err(anyhow!("retryable send error: {code}"));
                 }
-                if let Some(i) = pending.iter().position(|s| *s == seq) {
-                    pending.remove(i);
-                    if send_idx > i {
-                        send_idx -= 1;
-                    }
+                let ok_seqs = parse_batch_result_seqs(fr.header.body.as_ref()).unwrap_or_default();
+                for seq in &ok_seqs {
+                    remove_pending(pending, &mut send_idx, *seq);
+                    stats.ok += 1;
                 }
-                stats.err += 1;
+                for seq in seqs.into_iter().filter(|s| !ok_seqs.contains(s)) {
+                    remove_pending(pending, &mut send_idx, seq);
+                    stats.err += 1;
+                }
                 tracing::warn!(body=?fr.header.body, err=?fr.header.broker_err, "send error");
             }
             other => {
-                if let Some(i) = pending.iter().position(|s| *s == seq) {
-                    pending.remove(i);
-                    if send_idx > i {
-                        send_idx -= 1;
-                    }
+                for seq in seqs {
+                    remove_pending(pending, &mut send_idx, seq);
+                    stats.err += 1;
                 }
-                stats.err += 1;
                 tracing::warn!(%other, "unexpected frame");
             }
         }
     }
+    Ok(())
+}
+
+/// Whether the linger buffer should flush (full / timed out / draining tail).
+fn batch_flush_ready(
+    buf: &[u64],
+    batch: BatchCfg,
+    payload_len: usize,
+    drain_tail: bool,
+    deadline: Option<Instant>,
+) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let full = buf.len() >= batch.max_messages
+        || (batch.max_bytes > 0 && buf.len().saturating_mul(payload_len) >= batch.max_bytes);
+    let timed_out = deadline.map(|d| Instant::now() >= d).unwrap_or(false);
+    full || timed_out || drain_tail
+}
+
+/// Remove `seq` from `pending` and fix `send_idx` if it pointed past the removal.
+fn remove_pending(pending: &mut Vec<u64>, send_idx: &mut usize, seq: u64) {
+    if let Some(i) = pending.iter().position(|s| *s == seq) {
+        pending.remove(i);
+        if *send_idx > i {
+            *send_idx -= 1;
+        }
+    }
+}
+
+/// Read `results[].sequenceId` from a BatchSendReceipt / Error body.
+fn parse_batch_result_seqs(body: Option<&serde_json::Value>) -> Option<Vec<u64>> {
+    let arr = body?.get(fields::RESULTS)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|el| el.get(fields::SEQUENCE_ID)?.as_u64())
+            .collect(),
+    )
+}
+
+/// Write one BatchSend for `seqs` sharing the same payload bytes each.
+async fn write_batch_send(
+    w: Arc<Mutex<impl tokio::io::AsyncWriteExt + Unpin>>,
+    producer_id: u64,
+    req: u64,
+    seqs: &[u64],
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let items: Vec<BatchSendItem> = seqs
+        .iter()
+        .map(|seq| BatchSendItem {
+            sequence_id: *seq,
+            payload_len: payload.len() as u32,
+        })
+        .collect();
+    let parts: Vec<&[u8]> = seqs.iter().map(|_| payload).collect();
+    let packed = pack_batch_payload(&parts);
+    let mut wg = w.lock().await;
+    write_frame(
+        &mut *wg,
+        &Header {
+            type_: types::BATCH_SEND.into(),
+            request_id: req,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                (fields::PRODUCER_ID): producer_id,
+                (fields::MESSAGES): batch_send_messages_json(&items),
+            })),
+        },
+        &packed,
+    )
+    .await
+    .context("write BatchSend")?;
     Ok(())
 }
 
