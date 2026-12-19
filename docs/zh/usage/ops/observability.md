@@ -10,14 +10,14 @@
 
 | 目标 | 地址 | 说明 |
 |---|---|---|
-| Broker | `:8080/metrics` | Prometheus 文本；无 Bearer |
+| Broker | `:9091/metrics`（`OM_METRICS_ADDR`） | Prometheus 文本；无 Bearer；与 Admin `:8080` 同进程 |
 | Proxy | `:9090/metrics`（`OM_METRICS_ADDR`） | Prometheus 文本 |
 | Bookie / AR | open-ledger `:3182` / `:3183` | 每节点本机指标；欠副本用 `max(openledger_ar_underreplicated_seen)` |
 | Oxia | Meta 自带 | 法定人数 / Cas |
 
-`omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 打印 `/metrics` 文本。
+`omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 从 `--metrics` / `OM_METRICS_URL`（默认 `http://127.0.0.1:9091`）打印 Broker `/metrics` 文本。Admin `:8080` 不提供 `/metrics`。
 
-K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:8080` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。
+K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:9091` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。
 
 ## 2. 指标（最低集）
 

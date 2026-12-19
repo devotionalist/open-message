@@ -54,6 +54,8 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 
 ### 3.1 建议拉起顺序
 
+本地 / OM 集群把 Meta、Bookie、Broker、Proxy 放在同一 Kubernetes 命名空间 `open-message`。OL 账本 Meta 仍用 Oxia 前缀 `/open-ledger/`，与 `/om/` 隔离。不要再单独建 `open-ledger` 命名空间。
+
 ```text
 1. Meta（Oxia/OpenKV）健康
 2. openledgerd（+ AR）注册到 OL Meta
@@ -153,12 +155,14 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 
 | 进程 | 路径 | 格式 |
 |---|---|---|
-| Broker | `ADMIN_ADDR` 上 `GET /metrics`（无 Bearer；仅集群内 scrape） | Prometheus 文本 |
+| Broker | `OM_METRICS_ADDR`（默认 `:9091`；空则关闭；无 Bearer；仅集群内 scrape）上 `GET /metrics` | Prometheus 文本 |
 | Proxy | `OM_METRICS_ADDR`（默认 `:9090`）上 `GET /metrics` | Prometheus 文本 |
 | Bookie / AR | 沿用 open-ledger `:3182` / `:3183`；每节点只报本机 | 已是 Prometheus |
 | Oxia | Meta 自带口 | 法定人数 / Cas；OM 不伪造 |
 
-`GET /admin/v1/stats` **保持 JSON**，给 `omctl` 值班快照。`/metrics` **不是** JSON。
+Broker Admin 仍在 `ADMIN_ADDR`（`:8080`）。指标口与 Admin 同进程、不同端口。`GET /admin/v1/stats` **保持 JSON**，给 `omctl` 值班快照。`/metrics` **不是** JSON。Admin **不**再提供 `/metrics`。
+
+为何这样抓取：scrape 流量与 Admin Bearer 不共用同一 socket，Prometheus 与 `omctl` 可分别设防火墙。放弃：仿 OL sidecar 再起进程（OM 计数在 Broker 内存，多一跳无新权威）；继续把 `/metrics` 挂在 Admin `:8080`。代价：Broker 多一个监听口与 NetworkPolicy 端口。验收：Broker `/metrics` 在 `:9091` 列出 `om_broker_*`；Admin `:8080/metrics` 为 404。
 
 标签默认只用 `code`、`reason`。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。Topic stats / internalStats / orphans 列表仍走 Admin 按需查询。
 
@@ -166,7 +170,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 
 实现名以 `crates/om-admin` 的 Prometheus 常量为准（如 `om_produce_requests_total`、`om_failover_duration_seconds`、`om_proxy_connections`）。
 
-K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`；Prometheus Operator 用 `deploy/k8s/monitoring` 的 ServiceMonitor 刮 OM 与既有 OL 口。
+K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`（Broker scrape 口 `9091`）；Prometheus Operator 用 `deploy/k8s/monitoring` 的 ServiceMonitor 刮 OM `:9091` / `:9090` 与既有 OL 口。
 
 ### 7.3 告警
 

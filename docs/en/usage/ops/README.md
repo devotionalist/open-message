@@ -8,16 +8,18 @@ Local test topology (not production): [local K8s](../../zh/test/deploy/local-k8s
 
 ## Ops CLI (`omctl`)
 
-Scripts and on-call use published Admin HTTP ([Admin API](../../zh/develop/design/25-admin-api.md) §7). Apps / SDKs **still dial Proxy only**.
+Scripts and on-call use published Admin HTTP and Broker `/metrics` ([Admin API](../../zh/develop/design/25-admin-api.md) §7). Apps / SDKs **still dial Proxy only**.
 
 ```bash
 cargo run -p omctl -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
 cargo run -p omctl -- brokers
 cargo run -p omctl -- namespaces create public default --min-bookies 3
+cargo run -p omctl -- --metrics http://127.0.0.1:9091 metrics
 # --output json is the default; non-2xx exits non-zero
 
-# K8s: port-forward Broker Admin, then run omctl
+# K8s: port-forward Broker Admin / metrics, then run omctl
 kubectl -n open-message port-forward svc/broker 8080:8080
+kubectl -n open-message port-forward svc/broker 9091:9091
 ```
 
 ## Runbook index

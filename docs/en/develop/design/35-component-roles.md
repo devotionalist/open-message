@@ -181,7 +181,7 @@ Prefix `/open-ledger/...` (same cluster, different prefix OK). Duty master table
 | Role | Function | Does | Does not |
 |---|---|---|---|
 | **Admin API** | Human/CI change entry; **hosted only on the Broker process** | Unload, create/delete topic, policies, dangerous deletes (double confirm); local `ADMIN_ADDR` | Bypass Ownership CAS “only change local map” and claim migrate success; deploy a standalone Admin service ([25](./25-admin-api.md)) |
-| **Ops CLI (`omctl`)** | Scriptable ops entry | In-repo tool crate; call only published Admin HTTP; target Broker Admin bases; `--output json` | Dial Broker data plane; SSH-edit Meta; invent unpublished paths; act as an application SDK |
+| **Ops CLI (`omctl`)** | Scriptable ops entry | In-repo tool crate; call published Admin HTTP and Broker `GET /metrics`; target Broker Admin and metrics bases; `--output json` | Dial Broker data plane; SSH-edit Meta; invent unpublished paths; act as an application SDK |
 | **Ops / Runbook executor** | Install deploy scale drill recover | Per [32](./32-operations.md) / [README.md](../../zh/usage/ops/README.md) | Skip Fence; sample-delete orphan |
 | **Reconcile job** | See ReconcileWorker | C13–C15 / metrics | Single-face recovery as full DR |
 | **Object store** | Cold replicas | Store offload objects | Hot Produce primary path |

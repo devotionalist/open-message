@@ -17,7 +17,7 @@ spec:
     matchLabels:
       app: broker
   endpoints:
-    - port: admin
+    - port: metrics
       path: /metrics
       interval: 15s
 ---
@@ -50,7 +50,7 @@ metadata:
 spec:
   namespaceSelector:
     matchNames:
-      - open-ledger
+      - open-message
   selector:
     matchLabels:
       app: bookie

@@ -54,6 +54,8 @@ Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** 
 
 ### 3.1 Suggested bring-up order
 
+A local / OM cluster places Meta, Bookie, Broker, and Proxy in one Kubernetes namespace `open-message`. OL ledger Meta still uses Oxia prefix `/open-ledger/`, isolated from `/om/`. Do not create a separate `open-ledger` namespace.
+
 ```text
 1. Meta (Oxia/OpenKV) healthy
 2. openledgerd (+ AR) registered in OL Meta
@@ -153,12 +155,14 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 
 | Process | Path | Format |
 |---|---|---|
-| Broker | `GET /metrics` on `ADMIN_ADDR` (no Bearer; cluster scrape only) | Prometheus text |
+| Broker | `GET /metrics` on `OM_METRICS_ADDR` (default `:9091`; empty disables; no Bearer; cluster scrape only) | Prometheus text |
 | Proxy | `GET /metrics` on `OM_METRICS_ADDR` (default `:9090`) | Prometheus text |
 | Bookie / AR | open-ledger `:3182` / `:3183`; each node reports only itself | already Prometheus |
 | Oxia | Meta's own port | quorum / Cas; OM does not fake these |
 
-`GET /admin/v1/stats` **stays JSON** for `omctl` snapshots. `/metrics` is **not** JSON.
+Broker Admin stays on `ADMIN_ADDR` (`:8080`). Metrics listen on the same Broker process, separate port. `GET /admin/v1/stats` **stays JSON** for `omctl` snapshots. `/metrics` is **not** JSON. Admin does **not** serve `/metrics`.
+
+Why this scrape face: scrape load and Admin Bearer stay off the same socket, so Prometheus and `omctl` can be firewalled independently. Rejected: OL-style sidecar scrape (OM counters live in Broker memory; an extra process adds a hop with no new authority); keeping `/metrics` on Admin `:8080`. Cost: one more Broker listen and NetworkPolicy port. Acceptance: Broker `/metrics` on `:9091` lists `om_broker_*`; Admin `:8080/metrics` is 404.
 
 Default labels are only `code` and `reason`. Do **not** use `topic` / `ledgerId` / `subscription` as default labels. Topic stats / internalStats / orphan lists stay on-demand Admin.
 
@@ -166,7 +170,7 @@ Reconciliation gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) are pu
 
 Series names follow the Prometheus constants in `crates/om-admin` (for example `om_produce_requests_total`, `om_failover_duration_seconds`, `om_proxy_connections`).
 
-K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations; Prometheus Operator scrapes OM and the existing OL ports via ServiceMonitors in `deploy/k8s/monitoring`.
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations (Broker scrape port `9091`); Prometheus Operator scrapes OM `:9091` / `:9090` and the existing OL ports via ServiceMonitors in `deploy/k8s/monitoring`.
 
 ### 7.3 Alerts
 

@@ -193,6 +193,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Apps create the DLQ topic, enable the SDK switch, and consume DLQ separately; unacked DLQ backlog blocks trim.  
 5. **Acceptance**: DLQ off, Nack>16 still redelivers; missing topic → `TopicNotFound`; when ready, overflow appears on DLQ and original subscribe continues.
 
+### 8.5 Broker metrics listen (same process, separate port)
+
+1. **Problem**: Sharing Admin `:8080` for Prometheus scrape mixes Bearer ops traffic with unauthenticated scrape and couples firewalling. An OL-style sidecar would still have to read Broker in-memory counters.
+2. **Choice**: Same Broker process; extra listen `OM_METRICS_ADDR` (default `:9091`). Admin keeps JSON ops. Authority: [32 §7.2.1](./32-operations.md).
+3. **Rejected**: Keep `/metrics` on Admin; scrape via a sidecar or extra process (no new authority; hung worker still cannot serve fresh counters).
+4. **Cost**: One more Broker port, Service port, and NetworkPolicy rule; `omctl metrics` targets `--metrics` / `OM_METRICS_URL`.
+5. **Acceptance**: `/metrics` on `:9091` lists Broker series; Admin `:8080/metrics` is 404; empty `OM_METRICS_ADDR` disables the listen.
+
 ---
 
 ## 9. Related docs

@@ -10,14 +10,14 @@ Series names follow the Prometheus constants in `crates/om-admin`.
 
 | Target | Address | Notes |
 |---|---|---|
-| Broker | `:8080/metrics` | Prometheus text; no Bearer |
+| Broker | `:9091/metrics` (`OM_METRICS_ADDR`) | Prometheus text; no Bearer; same process as Admin `:8080` |
 | Proxy | `:9090/metrics` (`OM_METRICS_ADDR`) | Prometheus text |
 | Bookie / AR | open-ledger `:3182` / `:3183` | per-node metrics; under-replicated via `max(openledger_ar_underreplicated_seen)` |
 | Oxia | Meta's own port | quorum / Cas |
 
-`omctl stats` still reads `/admin/v1/stats` JSON. `omctl metrics` prints `/metrics` text.
+`omctl stats` still reads `/admin/v1/stats` JSON. `omctl metrics` prints Broker `/metrics` text from `--metrics` / `OM_METRICS_URL` (default `http://127.0.0.1:9091`). Admin `:8080` does not serve `/metrics`.
 
-K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:8080` / `:9090` and the existing OL bookie `:3182` and AR `:3183`.
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:9091` / `:9090` and the existing OL bookie `:3182` and AR `:3183`.
 
 ## 2. Metrics (minimum set)
 

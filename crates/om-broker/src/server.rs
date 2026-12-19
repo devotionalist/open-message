@@ -4,7 +4,7 @@
 //! managed-ledger load with dispatcher modes. Drain stops accept, waits for
 //! inflight produce, flushes cursors, then unloads owned bundles.
 
-use crate::admin::serve_admin;
+use crate::admin::{serve_admin, serve_metrics};
 use crate::async_pool::AsyncPool;
 use crate::cursor_flush::CursorFlusher;
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
@@ -352,6 +352,8 @@ pub struct Broker {
     pub(crate) trim_deleted: AtomicU64,
     pub(crate) ledger_rolls: AtomicU64,
     metrics: BrokerMetrics,
+    /// Bound Prometheus listen address after start, if metrics are enabled.
+    metrics_bound: Mutex<Option<String>>,
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
     inject: Arc<crate::inject::FaultInject>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -397,6 +399,7 @@ impl Broker {
             trim_deleted: AtomicU64::new(0),
             ledger_rolls: AtomicU64::new(0),
             metrics: BrokerMetrics::new(),
+            metrics_bound: Mutex::new(None),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
             quota: Arc::new(Limiter::new()),
@@ -449,6 +452,7 @@ impl Broker {
     /// 6. Spawn the accept loop: while not stopped, accept connections; drop new sockets when `accepting` is false (drain); otherwise spawn [`Self::serve_conn`].
     /// 7. Spawn [`Self::renew_loop`] for node heartbeat + owned-bundle lease renewals.
     /// 8. If `admin_addr` is non-empty, spawn the HTTP admin server.
+    /// 9. If `metrics_addr` is non-empty, bind and spawn the Prometheus listener on this same process.
     ///
     /// Failure: bind / `put_node` errors abort start; accept errors log and end the accept task.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -509,7 +513,29 @@ impl Broker {
                 }
             });
         }
+        if !self.cfg.metrics_addr.is_empty() {
+            let metrics_listen = if self.cfg.metrics_addr.starts_with(':') {
+                format!("0.0.0.0{}", self.cfg.metrics_addr)
+            } else {
+                self.cfg.metrics_addr.clone()
+            };
+            let metrics_listener = TcpListener::bind(&metrics_listen).await?;
+            let metrics_addr = metrics_listener.local_addr()?.to_string();
+            *self.metrics_bound.lock() = Some(metrics_addr.clone());
+            tracing::info!(addr=%metrics_addr, "broker metrics listening");
+            let b = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(e) = serve_metrics(b, metrics_listener).await {
+                    tracing::warn!(error=%e, "metrics");
+                }
+            });
+        }
         Ok(())
+    }
+
+    /// Bound Prometheus listen address after [`Self::start`], if metrics are enabled.
+    pub fn metrics_listen_addr(&self) -> Option<String> {
+        self.metrics_bound.lock().clone()
     }
 
     /// True when the process is accepting produce/consume (trim/roll only then).
@@ -2959,10 +2985,7 @@ impl Broker {
         let lid = body_u64(&body, fields::LEDGER_ID);
         let eid = body_u64(&body, fields::ENTRY_ID);
         let client_prev = body_u64(&body, fields::REDELIVERY) as u32;
-        let prev = sr
-            .disp
-            .redelivery_count(lid, eid)
-            .unwrap_or(client_prev);
+        let prev = sr.disp.redelivery_count(lid, eid).unwrap_or(client_prev);
         let Ok(payload) = rt.ml.read_entry(lid, eid).await else {
             return Ok(());
         };
@@ -2976,10 +2999,11 @@ impl Broker {
         };
         // Drop from pending so ackTimeout cannot double-queue the same entry.
         // Keep redelivery_counts: nack_redeliver increments from the stored value.
-        sr.disp.clear_pending_keep_redelivery(om_metadata::Position {
-            ledger_id: lid,
-            entry_id: eid as i64,
-        });
+        sr.disp
+            .clear_pending_keep_redelivery(om_metadata::Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            });
         sr.disp.nack_redeliver(d);
         Ok(())
     }

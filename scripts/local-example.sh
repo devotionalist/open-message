@@ -18,6 +18,7 @@ cargo build -q -p broker -p proxy -p omexample
 echo "==> start broker (memory meta) → $BROKER_LOG"
 METADATA_BACKEND=memory RUST_LOG=warn \
   LISTEN_ADDR=127.0.0.1:6651 ADVERTISE_ADDR=127.0.0.1:6651 ADMIN_ADDR=127.0.0.1:18080 \
+  OM_METRICS_ADDR=127.0.0.1:19091 \
   ./target/debug/broker >"$BROKER_LOG" 2>&1 &
 BROKER_PID=$!
 

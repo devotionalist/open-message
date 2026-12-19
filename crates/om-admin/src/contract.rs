@@ -53,6 +53,7 @@ pub mod paths {
     pub const LEDGER_ORPHANS: &str = "/admin/v1/ledgers/orphans";
     pub const LEDGER_DELETE: &str = "/admin/v1/ledgers/{id}/delete";
     pub const LOAD_ALERTS: &str = "/admin/v1/load/alerts";
+    /// Prometheus text on the process metrics listen (`OM_METRICS_ADDR`), not Admin.
     pub const METRICS: &str = "/metrics";
     /// Topic admin path suffix for partition ensure.
     pub const TOPIC_PARTITIONS_SUFFIX: &str = "/partitions";
@@ -183,6 +184,8 @@ pub mod admin {
 pub mod env {
     /// Broker Admin HTTP base URL (`http://host:8080`).
     pub const OM_ADMIN_URL: &str = "OM_ADMIN_URL";
+    /// Broker Prometheus HTTP base URL (`http://host:9091`).
+    pub const OM_METRICS_URL: &str = "OM_METRICS_URL";
     /// Bearer token matching Broker `AUTH_TOKEN`.
     pub const AUTH_TOKEN: &str = "AUTH_TOKEN";
 }

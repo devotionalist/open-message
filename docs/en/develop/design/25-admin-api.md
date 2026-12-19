@@ -25,7 +25,7 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 
 **Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token). Meta (Oxia) protocols are unchanged.
 
-**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; SDK `Connect` does not take an Admin URL; Admin is not a message entry. `GET /metrics` is Prometheus text (no Admin Bearer; cluster scrape only); `GET /admin/v1/stats` stays JSON.
+**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; SDK `Connect` does not take an Admin URL; Admin is not a message entry. `GET /metrics` is Prometheus text on `OM_METRICS_ADDR` (default `:9091`; no Admin Bearer; cluster scrape only); Admin does **not** serve `/metrics`. `GET /admin/v1/stats` stays JSON.
 
 Changing a path or field name is an ops-contract break and must update `om-admin`, Broker, Proxy, `omctl`, and this chapter together.
 
@@ -79,7 +79,8 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 |---|---|
 | Unload (ns/bundle) | **Implemented** |
 | Standby assign / promote | **Implemented** |
-| health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** (`/metrics` is Prometheus text; `/admin/v1/stats` stays JSON) |
+| health / stats / load alerts / drain / scale-in-check | **Implemented** (`/admin/v1/stats` stays JSON) |
+| `GET /metrics` | **Implemented** on Broker `OM_METRICS_ADDR` (Prometheus text; not on Admin) |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |
@@ -99,21 +100,22 @@ Cross-broker Load / automatic orphan reconcile remain later milestones. Automati
 
 ## 7. Ops CLI (`omctl`)
 
-Scriptable Admin client for on-call and automation. Speaks only published Admin HTTP. In-repo tool crate `bins/omctl`, depends on `om-admin`, and targets Broker Admin bases.
+Scriptable ops client for on-call and automation. Speaks published Admin HTTP and Broker `/metrics`. In-repo tool crate `bins/omctl`, depends on `om-admin`, and targets Broker Admin bases plus the metrics listen.
 
 | Item | Convention |
 |---|---|
 | Binary | `omctl` (`bins/omctl`) |
-| Target | `--admin` or `OM_ADMIN_URL`, default `http://127.0.0.1:8080` |
-| Auth | `--token` or `AUTH_TOKEN`, same Bearer as Broker |
+| Target | `--admin` or `OM_ADMIN_URL`, default `http://127.0.0.1:8080`; `omctl metrics` uses `--metrics` or `OM_METRICS_URL`, default `http://127.0.0.1:9091` |
+| Auth | `--token` or `AUTH_TOKEN`, same Bearer as Broker; metrics scrape has no Bearer |
 | Output | `--output json` (default) or `text`; non-2xx prints the body and exits non-zero |
-| Scope | health/stats/metrics, brokers, drain, scale-in-check, tenants/namespaces/policies (incl. `MinBookies`), topics, bundles, create-highwater, orphans, debug fault |
+| Scope | health/stats, brokers, drain, scale-in-check, tenants/namespaces/policies (incl. `MinBookies`), topics, bundles, create-highwater, orphans, debug fault; `metrics` prints Prometheus text |
 | Forbidden | SSH-edit Meta; dial Broker data plane; invent unpublished Admin paths; use as an application SDK |
 
 Examples:
 
 ```bash
 omctl --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
+omctl --metrics http://127.0.0.1:9091 metrics
 omctl namespaces create public default --min-bookies 3 --persistence-e 3 --persistence-qw 3 --persistence-qa 2
 omctl topics stats public/default/orders
 omctl bookies set-create-highwater --writable-highwater 6

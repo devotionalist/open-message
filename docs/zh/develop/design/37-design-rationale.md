@@ -194,6 +194,14 @@
 4. **代价**：业务先建 DLQ topic、开 SDK 开关、单独消费 DLQ；未 Ack 的 DLQ 积压会挡住 trim。  
 5. **验收**：默认关 Nack>16 仍重投；topic 未建 → `TopicNotFound`；就绪后超限出现在 DLQ，原订阅继续。
 
+### 8.5 Broker 指标口（同进程、独立端口）
+
+1. **问题**：Prometheus 与 Admin `:8080` 共用会把无鉴权 scrape 和 Bearer 运维流量混在同一 socket，防火墙也无法分开。仿 OL sidecar 仍要读 Broker 内存计数。
+2. **选型**：同一 Broker 进程另开 `OM_METRICS_ADDR`（默认 `:9091`）。Admin 继续只做 JSON 运维。权威在 [32 §7.2.1](./32-operations.md)。
+3. **放弃**：继续把 `/metrics` 挂在 Admin；用 sidecar 或独立进程 scrape（无新权威；工作进程挂了仍拿不到新计数）。
+4. **代价**：Broker 多一个端口、Service 口与 NetworkPolicy；`omctl metrics` 改打 `--metrics` / `OM_METRICS_URL`。
+5. **验收**：`:9091` 的 `/metrics` 列出 Broker 系列；Admin `:8080/metrics` 为 404；`OM_METRICS_ADDR` 为空则关闭监听。
+
 ---
 
 ## 9. 相关文档

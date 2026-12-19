@@ -181,7 +181,7 @@ flowchart TB
 | 角色 | 职能 | 做 | 不做 |
 |---|---|---|---|
 | **Admin API** | 人/CI 变更入口；**只挂在 Broker 进程** | Unload、建删 topic、策略、危险删（二次确认）；本机 `ADMIN_ADDR` | 绕过 Ownership CAS「只改本地图」宣称迁主成功；单独部署 Admin 服务（[25](./25-admin-api.md)） |
-| **Ops CLI（`omctl`）** | 脚本化运维入口 | 本仓工具 crate；只调用已发布 Admin HTTP；目标 Broker Admin 地址；`--output json` | 拨 Broker 数据面；SSH 改 Meta；发明未发布路径；当应用 SDK |
+| **Ops CLI（`omctl`）** | 脚本化运维入口 | 本仓工具 crate；调用已发布 Admin HTTP 与 Broker `GET /metrics`；目标 Broker Admin 与指标口；`--output json` | 拨 Broker 数据面；SSH 改 Meta；发明未发布路径；当应用 SDK |
 | **Ops / Runbook 执行者** | 安装部署扩缩演练恢复 | 按 [32](./32-operations.md) / [README.md](../../usage/ops/README.md) | 跳过 Fence；抽样删 orphan |
 | **对账任务** | 见 ReconcileWorker | C13–C15 / 指标 | 单面恢复当完整 DR |
 | **对象存储** | 冷副本 | 存 offload 对象 | 热 Produce 主路径 |

@@ -7,6 +7,7 @@
 //!   LISTEN_ADDR              wire listen (`:6650` → `0.0.0.0:6650`); **data plane is Proxy-only** —
 //!                            in production bind an internal interface / ClusterIP, do not expose to apps
 //!   ADMIN_ADDR               admin HTTP listen (ops plane; not the user message path)
+//!   OM_METRICS_ADDR          Prometheus listen (default `:9091`; empty disables)
 //!   AUTH_TOKEN               optional shared auth token
 //!   OL_E / OL_QW / OL_QA     open-ledger quorum
 //!   MIN_BOOKIES / MIN_BROKERS / MIN_BOOKIE_CREATE_RATIO_PCT  Create admission floors
@@ -28,7 +29,7 @@ use std::sync::Arc;
 /// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
 /// 2. Init JSON tracing from `RUST_LOG`.
 /// 3. Build [`Config`] via [`env_config`]; open metadata + OL from env.
-/// 4. Construct [`Broker`], [`Broker::start`] (wire + renew + admin).
+/// 4. Construct [`Broker`], [`Broker::start`] (wire + renew + admin + metrics).
 /// 5. Await shutdown signal, then [`Broker::stop`].
 fn main() -> anyhow::Result<()> {
     let rt = runtime::build_capped();
@@ -44,13 +45,7 @@ async fn async_main() -> anyhow::Result<()> {
     let cfg = env_config();
     let meta = Arc::new(open_from_env().await?);
     let ol = open_ol_from_env().map_err(|e| anyhow::anyhow!("open-ledger: {e}"))?;
-    let broker = Broker::new(
-        cfg,
-        BrokerDeps {
-            meta,
-            ol,
-        },
-    );
+    let broker = Broker::new(cfg, BrokerDeps { meta, ol });
     broker.start().await?;
 
     shutdown_signal().await;

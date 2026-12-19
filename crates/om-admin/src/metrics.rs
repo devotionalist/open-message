@@ -1,6 +1,7 @@
 //! Prometheus scrape names and content type (design/32 §7).
 //!
-//! `/metrics` is the time-series scrape face. `/admin/v1/stats` stays JSON for `omctl`.
+//! `/metrics` is the time-series scrape face on each process metrics listen.
+//! `/admin/v1/stats` stays JSON for `omctl` on Broker Admin.
 //! Default labels stay low-cardinality (`code`, `reason`); topic / ledger / subscription
 //! are not default labels.
 
@@ -9,6 +10,12 @@ pub const TEXT_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 
 /// Default Proxy metrics listen when `OM_METRICS_ADDR` is unset in the Proxy binary.
 pub const DEFAULT_PROXY_METRICS_ADDR: &str = ":9090";
+
+/// Default Broker metrics listen when `OM_METRICS_ADDR` is unset in the Broker binary.
+pub const DEFAULT_BROKER_METRICS_ADDR: &str = ":9091";
+
+/// Default Broker metrics HTTP base used by ops CLI when unset.
+pub const DEFAULT_BROKER_METRICS_URL: &str = "http://127.0.0.1:9091";
 
 /// Label keys used by OM Prometheus series.
 pub mod labels {

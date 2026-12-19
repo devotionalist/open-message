@@ -15,7 +15,7 @@ spec:
         app: broker
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9091"
         prometheus.io/path: "/metrics"
     spec:
       containers:
@@ -32,6 +32,8 @@ spec:
               value: ":6650"
             - name: ADMIN_ADDR
               value: ":8080"
+            - name: OM_METRICS_ADDR
+              value: ":9091"
             - name: ADVERTISE_SUFFIX
               value: ".broker.open-message.svc.cluster.local:6650"
             - name: METADATA_BACKEND
@@ -84,6 +86,8 @@ spec:
               name: om
             - containerPort: 8080
               name: admin
+            - containerPort: 9091
+              name: metrics
           readinessProbe:
             httpGet:
               path: /admin/v1/health
@@ -110,3 +114,5 @@ spec:
       name: om
     - port: 8080
       name: admin
+    - port: 9091
+      name: metrics

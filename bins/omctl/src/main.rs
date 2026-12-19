@@ -1,7 +1,7 @@
-//! Ops CLI that speaks only published Broker Admin HTTP (design/25).
+//! Ops CLI that speaks published Broker Admin HTTP (design/25) and Broker `/metrics`.
 //!
 //! Apps and SDKs still dial Proxy. This binary is the scriptable ops client of
-//! the published Admin contract.
+//! the published Admin contract and the Broker Prometheus listen.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use om_admin::{admin, env, paths, policy, AdminClient};
@@ -18,7 +18,10 @@ enum Output {
 
 /// Root CLI flags shared by every subcommand.
 #[derive(Parser, Debug)]
-#[command(name = "omctl", about = "open-message ops CLI over Broker Admin HTTP")]
+#[command(
+    name = "omctl",
+    about = "open-message ops CLI over Broker Admin HTTP and /metrics"
+)]
 struct Cli {
     /// Broker Admin HTTP base URL.
     #[arg(
@@ -28,6 +31,14 @@ struct Cli {
         global = true
     )]
     admin: String,
+    /// Broker Prometheus HTTP base URL (`omctl metrics`).
+    #[arg(
+        long = "metrics",
+        env = env::OM_METRICS_URL,
+        default_value = om_admin::DEFAULT_BROKER_METRICS_URL,
+        global = true
+    )]
+    metrics: String,
     /// Bearer token matching Broker `AUTH_TOKEN` (empty disables the header).
     #[arg(long, env = env::AUTH_TOKEN, default_value = "", global = true)]
     token: String,
@@ -44,7 +55,7 @@ enum Command {
     Health,
     /// GET /admin/v1/stats
     Stats,
-    /// GET /metrics
+    /// GET /metrics on the Broker metrics port (not Admin)
     Metrics,
     /// GET /admin/v1/brokers
     Brokers,
@@ -297,20 +308,27 @@ enum DebugCmd {
     },
 }
 
-/// Purpose: Parse CLI flags and run one published Admin HTTP call.
+/// Purpose: Parse CLI flags and run one published ops HTTP call.
 ///
 /// Steps:
-/// 1. Parse `--admin` / `--token` / `--output` and the subcommand.
-/// 2. Build [`AdminClient`] for that Broker Admin base.
+/// 1. Parse `--admin` / `--metrics` / `--token` / `--output` and the subcommand.
+/// 2. Build [`AdminClient`] for Broker Admin, or for the metrics base when the command is `metrics`.
 /// 3. Dispatch the subcommand, print the body, and exit non-zero on non-2xx.
+///
+/// Metrics scrape has no Bearer; other commands keep `--token`.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let client = AdminClient::new(cli.admin, cli.token)?;
+    let metrics_cmd = matches!(cli.cmd, Command::Metrics);
+    let client = if metrics_cmd {
+        AdminClient::new(cli.metrics, String::new())?
+    } else {
+        AdminClient::new(cli.admin, cli.token)?
+    };
     let resp = dispatch(&client, cli.cmd).await?;
     print_body(cli.output, &resp.body);
     if !resp.ok() {
-        eprintln!("admin status {}", resp.status);
+        eprintln!("http status {}", resp.status);
         std::process::exit(1);
     }
     Ok(())

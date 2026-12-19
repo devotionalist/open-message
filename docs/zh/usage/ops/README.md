@@ -8,16 +8,18 @@
 
 ## Ops CLI（`omctl`）
 
-脚本与值班走已发布 Admin HTTP（[Admin API](../../develop/design/25-admin-api.md) §7）。应用 / SDK **仍只拨 Proxy**。
+脚本与值班走已发布 Admin HTTP 与 Broker `/metrics`（[Admin API](../../develop/design/25-admin-api.md) §7）。应用 / SDK **仍只拨 Proxy**。
 
 ```bash
 cargo run -p omctl -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
 cargo run -p omctl -- brokers
 cargo run -p omctl -- namespaces create public default --min-bookies 3
+cargo run -p omctl -- --metrics http://127.0.0.1:9091 metrics
 # --output json 为默认；非 2xx 非零退出
 
-# K8s：先把 Broker Admin 转到本机，再打 omctl
+# K8s：先把 Broker Admin / 指标口转到本机，再打 omctl
 kubectl -n open-message port-forward svc/broker 8080:8080
+kubectl -n open-message port-forward svc/broker 9091:9091
 ```
 
 ## Runbook 目录

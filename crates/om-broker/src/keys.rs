@@ -58,6 +58,8 @@ pub mod env {
     pub const ADVERTISE_SUFFIX: &str = "ADVERTISE_SUFFIX";
     pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
     pub const ADMIN_ADDR: &str = "ADMIN_ADDR";
+    /// Prometheus HTTP listen (`host:port` or `:port`; empty disables).
+    pub const METRICS_ADDR: &str = "OM_METRICS_ADDR";
     pub const AUTH_TOKEN: &str = "AUTH_TOKEN";
     pub const OL_E: &str = "OL_E";
     pub const OL_QW: &str = "OL_QW";

@@ -38,6 +38,8 @@ pub struct Config {
     pub listen_addr: String,
     /// Empty disables the HTTP admin listener.
     pub admin_addr: String,
+    /// Prometheus HTTP listen. Empty disables `/metrics`. Same process as Admin.
+    pub metrics_addr: String,
     /// When non-empty, wire Connect and admin Bearer auth require this token.
     pub auth_token: String,
     /// Ownership lease TTL written on acquire / renew.
@@ -71,6 +73,7 @@ impl Default for Config {
             advertise: "127.0.0.1:6650".into(),
             listen_addr: "127.0.0.1:6650".into(),
             admin_addr: "127.0.0.1:8080".into(),
+            metrics_addr: String::new(),
             auth_token: String::new(),
             lease_ttl: Duration::from_secs(15),
             renew_every: Duration::from_secs(3),
@@ -101,8 +104,9 @@ pub struct BrokerDeps {
 /// 1. Start from [`Config::default`].
 /// 2. Override `broker_id` from `BROKER_ID` or else `HOSTNAME`.
 /// 3. Set `advertise` from `ADVERTISE_ADDR`, else `{broker_id}{ADVERTISE_SUFFIX}` (default `:6650`).
-/// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` via [`normalize_listen`].
+/// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` / `OM_METRICS_ADDR` via [`normalize_listen`].
 /// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `MIN_BOOKIE_CREATE_RATIO_PCT`, `PERSIST_IDEM`.
+/// 6. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();
@@ -126,6 +130,15 @@ pub fn env_config() -> Config {
     }
     if let Ok(v) = std::env::var(env::ADMIN_ADDR) {
         c.admin_addr = normalize_listen(&v);
+    }
+    if let Ok(v) = std::env::var(env::METRICS_ADDR) {
+        c.metrics_addr = if v.is_empty() {
+            String::new()
+        } else {
+            normalize_listen(&v)
+        };
+    } else {
+        c.metrics_addr = normalize_listen(om_admin::DEFAULT_BROKER_METRICS_ADDR);
     }
     if let Ok(v) = std::env::var(env::AUTH_TOKEN) {
         c.auth_token = v;

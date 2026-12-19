@@ -25,7 +25,7 @@
 
 **不**走 Client 二进制热路径帧（[21](./21-wire-protocol.md)）；Admin 鉴权独立（mTLS / token）。Meta（Oxia）协议 **不动**。
 
-**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，`Connect` 不配置 Admin URL，禁止把 Admin 当消息入口。`GET /metrics` 为 Prometheus 文本（无 Admin Bearer，仅集群 scrape）；`GET /admin/v1/stats` 仍为 JSON。
+**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，`Connect` 不配置 Admin URL，禁止把 Admin 当消息入口。`GET /metrics` 为 Prometheus 文本，挂在 `OM_METRICS_ADDR`（默认 `:9091`；无 Admin Bearer，仅集群 scrape）；Admin **不**提供 `/metrics`。`GET /admin/v1/stats` 仍为 JSON。
 
 改路径或字段名即破坏运维合同，须同步 `om-admin`、Broker、Proxy、`omctl` 与本文。
 
@@ -79,7 +79,8 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 |---|---|
 | Unload（ns/bundle） | **已实现** |
 | Standby assign / promote | **已实现** |
-| health / stats / metrics / load alerts / drain / scale-in-check | **已实现**（`/metrics` 为 Prometheus 文本；`/admin/v1/stats` 仍为 JSON） |
+| health / stats / load alerts / drain / scale-in-check | **已实现**（`/admin/v1/stats` 仍为 JSON） |
+| `GET /metrics` | **已实现**，挂在 Broker `OM_METRICS_ADDR`（Prometheus 文本；不在 Admin） |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **已实现**（Create 高水位；PUT 不得低于当前 `bookieWritable`；计划内 Bookie 缩容后下调，[07 §4.1](./07-multitenancy.md)） |
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
 | `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership；`MinBookies` 写入后本机 Create 读 quota 缓存；其他 Broker 随 trim 回填，无需 Unload） |
@@ -99,21 +100,22 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 
 ## 7. Ops CLI（`omctl`）
 
-脚本与值班用的 Admin 客户端；只打已发布 Admin HTTP。本仓工具 crate `bins/omctl`，依赖 `om-admin`，目标是 Broker Admin 地址。
+脚本与值班用的运维客户端；打已发布 Admin HTTP，以及 Broker `/metrics`。本仓工具 crate `bins/omctl`，依赖 `om-admin`，目标是 Broker Admin 地址与指标口。
 
 | 项 | 约定 |
 |---|---|
 | 二进制 | `omctl`（`bins/omctl`） |
-| 目标 | `--admin` 或 `OM_ADMIN_URL`，默认 `http://127.0.0.1:8080` |
-| 鉴权 | `--token` 或 `AUTH_TOKEN`，Bearer 与 Broker 相同 |
+| 目标 | `--admin` 或 `OM_ADMIN_URL`，默认 `http://127.0.0.1:8080`；`omctl metrics` 用 `--metrics` 或 `OM_METRICS_URL`，默认 `http://127.0.0.1:9091` |
+| 鉴权 | `--token` 或 `AUTH_TOKEN`，Bearer 与 Broker 相同；metrics scrape 无 Bearer |
 | 输出 | `--output json`（默认）或 `text`；非 2xx 打印 body 并以非零退出 |
-| 范围 | health/stats/metrics、brokers、drain、scale-in-check、租户/命名空间/策略（含 `MinBookies`）、topic、bundle、create-highwater、orphan、debug fault |
+| 范围 | health/stats、brokers、drain、scale-in-check、租户/命名空间/策略（含 `MinBookies`）、topic、bundle、create-highwater、orphan、debug fault；`metrics` 打印 Prometheus 文本 |
 | 禁止 | SSH 改 Meta；拨 Broker 数据面；发明未发布 Admin 路径；当作应用 SDK |
 
 示例：
 
 ```bash
 omctl --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
+omctl --metrics http://127.0.0.1:9091 metrics
 omctl namespaces create public default --min-bookies 3 --persistence-e 3 --persistence-qw 3 --persistence-qa 2
 omctl topics stats public/default/orders
 omctl bookies set-create-highwater --writable-highwater 6

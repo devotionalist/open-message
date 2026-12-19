@@ -23,3 +23,7 @@ spec:
     - ports:
         - protocol: TCP
           port: 8080
+    # Prometheus scrape (:9091) — cluster scrape; no Admin Bearer
+    - ports:
+        - protocol: TCP
+          port: 9091

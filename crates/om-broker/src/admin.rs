@@ -1,4 +1,6 @@
-//! HTTP admin API: health, stats, drain, unload/load, standby, policies, topics, orphans, metrics.
+//! HTTP admin API: health, stats, drain, unload/load, standby, policies, topics, orphans.
+//!
+//! Prometheus `/metrics` is served on [`crate::Config::metrics_addr`], not this Admin listener.
 //!
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
@@ -68,7 +70,6 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::LEDGER_ORPHANS, get(ledger_orphans))
         .route(paths::LEDGER_DELETE, post(ledger_delete))
         .route(paths::LOAD_ALERTS, get(alerts))
-        .route(paths::METRICS, get(metrics))
         .route(
             paths::DEBUG_FAULT,
             get(debug_fault_status).post(debug_fault),
@@ -742,6 +743,22 @@ async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRe
         StatusCode::OK,
         serde_json::to_string(&b.load_alerts()).unwrap_or_else(|_| admin::EMPTY_JSON_ARRAY.into()),
     )
+}
+
+/// Purpose: Bind-already-done Prometheus listener serves only `GET /metrics`.
+///
+/// Steps:
+/// 1. Register [`paths::METRICS`] with no Bearer (cluster scrape).
+/// 2. Hand the router to `axum::serve` on `listener` for the process lifetime.
+pub async fn serve_metrics(
+    broker: Arc<Broker>,
+    listener: tokio::net::TcpListener,
+) -> anyhow::Result<()> {
+    let app = Router::new()
+        .route(paths::METRICS, get(metrics))
+        .with_state(broker);
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 /// Purpose: Expose Broker Prometheus text for cluster scrape (no Admin Bearer).
