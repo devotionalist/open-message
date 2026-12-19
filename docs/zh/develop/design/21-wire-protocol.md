@@ -21,7 +21,7 @@
 |---|---|
 | 承载 | TCP；生产可 TLS（Proxy 终结或透传） |
 | 字节序 | 网络字节序（big-endian）多数字段；Protobuf 体除外 |
-| 多路复用 | **单连接多 requestId**；响应带同一 requestId |
+| 多路复用 | **单连接多 requestId**；响应带同一 requestId。推送 `Message` 带 `consumerId`，Client 按 id 交给对应 Consumer |
 | 心跳 | `Ping` / `Pong`（空闲超时可配，默认 30s） |
 
 Proxy 与 Broker 使用 **同一帧格式**；Proxy 转发时保留 requestId，可改写 Broker 地址类字段。

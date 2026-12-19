@@ -52,6 +52,8 @@ msg, err := co.Receive(ctx)
 _ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
 ```
 
+The same `Client` may call `CreateProducer` / `Subscribe` more than once. Each Consumer receives only Messages for its own `consumerId`.
+
 ## Official clients
 
 | Language | Repository | Example |

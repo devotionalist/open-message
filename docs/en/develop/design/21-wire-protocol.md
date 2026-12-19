@@ -21,7 +21,7 @@ Goal: unlock M2 real SDK + Proxy; semantics consistent with architecture §19.
 |---|---|
 | Carrier | TCP; production may use TLS (Proxy terminate or passthrough) |
 | Endianness | Network byte order (big-endian) for most fields; except Protobuf body |
-| Multiplex | **Single connection, many requestId**; responses carry same requestId |
+| Multiplex | **Single connection, many requestId**; responses carry same requestId. Push `Message` carries `consumerId`; the Client delivers it to the matching Consumer |
 | Heartbeat | `Ping` / `Pong` (idle timeout configurable, default 30s) |
 
 Proxy and Broker use the **same frame format**; Proxy keeps requestId on forward, may rewrite Broker-address-class fields.

@@ -75,7 +75,11 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 
 Apps **must** go via Proxy: `Subscribe` the logical name; multi-partition subscribe, Flow split, and Ack routing are handled by Proxy ([14](../../develop/design/14-proxy.md)). Each partition has its own cursor; Exclusive means one active consumer **per partition**. No global order across partitions.
 
-## 8. Next steps
+## 8. Multiple consumers on one Client
+
+One Client session may call `Subscribe` more than once (different topics or subscriptions). Each subscribe gets its own `consumerId`; the SDK delivers each push to the matching Consumer using `Message.consumerId`. Each Producer remains bound to one logical topic.
+
+## 9. Next steps
 
 Errors and failover → [errors-and-retries.md](./errors-and-retries.md)  
 Duplication/loss bounds → [delivery-semantics.md](./delivery-semantics.md)

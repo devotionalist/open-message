@@ -73,6 +73,7 @@
 | 客户端攒批 | `BatchSend` **默认开启**（多消息一 entry）；须显式关闭才走单条 `Send`；见 [produce](../../usage/user/produce.md) |
 | 分区 topic | 默认 N=1；Admin 可增 N；应用只认逻辑名（路由在 Proxy）；跨分区无全局序 |
 | 消费背压 | `Flow(permits)`；无许可不推送 |
+| 同一 Client | 可多次 Producer / Subscribe；`Message` 按 `consumerId` 交给对应 Consumer |
 | 订阅模式 | Exclusive / Failover / Shared / Key_Shared |
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
 | 鉴权 | token 或 mTLS；失败码明确 |

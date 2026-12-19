@@ -73,6 +73,7 @@ Applications should depend only on:
 | Client batching | `BatchSend` **on by default** (many messages, one entry); must opt out for single `Send`; see [produce](../../usage/user/produce.md) |
 | Partitioned topics | Default N=1; Admin may increase N; apps use logical names only (routing in Proxy); no global order across partitions |
 | Consume backpressure | `Flow(permits)`; no permits → no push |
+| Same Client | May open multiple Producers / Subscribes; `Message` is delivered by `consumerId` to the matching Consumer |
 | Subscription modes | Exclusive / Failover / Shared / Key_Shared |
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
 | Auth | token or mTLS; failure codes clear |

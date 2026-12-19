@@ -75,7 +75,11 @@ Subscribe(topic, subscription, mode, initialPosition)
 
 应用**必须**经 Proxy：`Subscribe` 逻辑名即可；多分区订阅读、Flow 拆分、Ack 回流由 Proxy 处理（[14](../../develop/design/14-proxy.md)）。各分区独立 cursor；Exclusive 表示**每分区**仅一活跃消费者。跨分区无全局顺序。
 
-## 8. 下一步
+## 8. 同一 Client 上多个 Consumer
+
+一条 Client 会话可以多次 `Subscribe`（不同 topic 或不同 subscription）。每次订阅拿到独立的 `consumerId`；SDK 按 `Message.consumerId` 把推送交给对应 Consumer。每个 Producer 仍只绑定一个逻辑 topic。
+
+## 9. 下一步
 
 错误与切主 → [errors-and-retries.md](./errors-and-retries.md)  
 重复/丢失边界 → [delivery-semantics.md](./delivery-semantics.md)
