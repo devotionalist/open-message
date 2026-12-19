@@ -189,9 +189,31 @@ loop:
 | Individual ack | Optional (impl may only cumulative) | **Required** |
 | Nack | May disorder (use carefully in ordered modes) | Enters redelivery |
 | ackTimeout | Unacked redelivery | Same |
-| DLQ / Retry letter | M2+; after max redeliveries, forward to bypass topic | Same |
+| DLQ / Retry letter | **Off by default**. When the consumer enables DLQ, the **client SDK** writes the original message to a pre-created DLQ topic after `maxRedeliverCount`, then Acks the original subscription. The Broker does **not** auto-create a DLQ topic and does **not** write dead letters on Nack overflow | Same |
 
-**Cursor flush**: under Shared, individual is more frequent → **coalesced writes + AckSet split by ledger** (prevent Meta bloat); see 04 / PIP-81 ideas.  
+### 5.1 Client-side DLQ (decided)
+
+| Item | Rule |
+|---|---|
+| Default | **Off**. Without DLQ, Nack / ackTimeout **keep redelivering** |
+| Enable | Consumer opts in and must configure an **existing** `dlqTopic` and `dlqSubscription` |
+| Topic create | DLQ topic **must already exist** (ops/Admin). Subscribe / Producer use `requireExisting=true`; missing topic → `TopicNotFound`. DLQ must **not** auto-create the topic |
+| Subscribe DLQ | On enable, the SDK **must** Subscribe `dlqTopic` + `dlqSubscription` (Earliest) so a durable cursor exists, then may Close that pin consumer. Business later consumes and Acks with the same subscription |
+| Who writes DLQ | **Client SDK** (Pulsar-aligned): when `Message.redelivery > maxRedeliverCount`, an internal Producer writes original header+payload to `dlqTopic`; on success Ack the original; on failure **do not Ack** |
+| Limit | When enabled, `maxRedeliverCount` defaults to **16**. Broker increments `redelivery` on each Nack/ackTimeout and returns it on `Message` |
+| Broker | Does **not** write `{topic}-dlq` and does **not** drop or stop delivery after overflow |
+
+Unprocessed DLQ messages stay on the DLQ topic subscription backlog; those ledgers cannot trim until that cursor passes them. With no subscriber, OM trim **keeps** the data (unlike Pulsar, which may drop unsubscribed DLQ data).
+
+**Why this is sound**
+
+1. **Problem**: A poison message that redelivers forever stalls ordered subscriptions or repeatedly occupies Shared consumers; a Broker default `{topic}-dlq` is ambiguous when the topic is missing or unsubscribed, and it couples “fail then retry” to dead-lettering.  
+2. **Choice**: Off by default; when on, the client writes a pre-created DLQ topic and first subscribes so a cursor remains.  
+3. **Rejected**: Broker auto-write of `{topic}-dlq` on Nack overflow; guessing a default topic name when none is configured.  
+4. **Cost**: Apps must create the DLQ topic, enable the SDK switch, and consume DLQ separately; SDKs must intercept overflow.  
+5. **Acceptance**: With DLQ off, Nack more than 16 times still redelivers; enabled but DLQ topic missing → Subscribe/Producer `TopicNotFound`; with topic+subscription ready, overflow appears on DLQ and the original subscription continues.
+
+**Cursor flush**: under Shared, individual is more frequent → **coalesced writes + AckSet split by ledger** (prevent Meta bloat); see 04 / PIP-81 ideas.
 **Hole safety (decided)**: markDelete advances only to “individual contiguous prefix”; Meta Cas rejects hole jumps; see [04](./04-cursor-subscription.md) §7.4.
 
 ## 6. Mapping to “common modes”
@@ -226,7 +248,7 @@ loop:
 | Phase | Dispatch capability |
 |---|---|
 | **M1** | Exclusive + Cumulative + permits |
-| **M2** | Failover + Nack/ackTimeout + DLQ skeleton; SDK retry |
+| **M2** | Failover + Nack/ackTimeout + **client-side DLQ (off by default)**; SDK retry |
 | **M3** | **Shared + Key_Shared** + full individual ack + key migration block |
 
 All four modes are **fully delivered**; M1/M2 Dispatcher reserves `mode` and fills by milestone; not removed from scope.
@@ -235,6 +257,8 @@ All four modes are **fully delivered**; M1/M2 Dispatcher reserves `mode` and fil
 
 - Dispatcher prefetch of managed-ledger entries is bounded (default 32, `OM_DISPATCH_PREFETCH`), matching the produce pipeline so consume does not wait one Bookie Read RTT per message.
 - OL reads use async `read_entry_async` (same path as `append_entry_async`); the consume hot path must not `spawn_blocking` a sync read.
+- Wire `Nack` → dispatcher redelivery queue; mode conflict → `IncompatibleSubscriptionMode`.
+- DLQ: the Broker only increments and returns `redelivery`; writing the DLQ and Acking the original is done by an SDK that enabled DLQ. See §5.1.
 
 ## 10. Invariants
 

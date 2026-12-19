@@ -52,8 +52,21 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 |---|---|
 | Ack | Processing done; cursor may advance / record in individual set |
 | Disconnect without Ack | Message may redeliver to another consumer (Shared) or same cursor (Exclusive/Failover) |
-| Nack | Broker redelivery queue; over limit → `{topic}-dlq` |
+| Nack | Broker redelivery queue; increments `redelivery`; **keeps redelivering by default** |
 | ackTimeout | SDK times out then sends Nack |
+
+## 4.1 Dead-letter queue (DLQ)
+
+DLQ is **off by default**. When enabled, the SDK writes the original header and payload to a DLQ topic that already exists once `redelivery` is **greater than** `maxRedeliverCount` (default 16), then Acks the original subscription so consume can continue.
+
+Prerequisites:
+
+1. Ops **creates** the DLQ topic first (for example `omctl topics create tenant/ns/topic-dlq`; enabling DLQ does not auto-create it).  
+2. Subscribe opts in and configures `dlqTopic` and `dlqSubscription`.  
+3. The SDK first Subscribes that DLQ topic + subscription (to pin a cursor), then Subscribes the original topic.  
+4. The app starts a separate Consumer on the same `dlqSubscription` to consume and Ack DLQ messages.
+
+Unprocessed DLQ messages stay on the DLQ subscription backlog and are not trimmed until Acked. With DLQ off, Nack more than 16 times still redelivers.
 
 **Ack durability**: Broker coalesces CursorStore writes (~tens of ms). Crash before flush may redeliver → **at-least-once**. Unload/Drain force-flush.
 

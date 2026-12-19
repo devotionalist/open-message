@@ -60,13 +60,14 @@ Impl convention: **Header Protobuf is self-describing**; `header_len` covers all
 | Connect / Connected | C↔B | protocol_version, client_version, auth_token? | — |
 | Ping / Pong | Bidirectional | — | — |
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
-| Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
+| Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency?; optional `requireExisting` | — |
 | Send / SendReceipt / SendError | C↔B | producer_id, sequence_id; optional message header `partitionKey` / `orderingKey` / `properties`; Receipt: ledger_id, entry_id, sequence_id | message body |
 | BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id; each `messages[]` item carries its own header + `payloadLen`; `results[]` | N bodies concatenated in order |
-| Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
+| Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest; optional `requireExisting` | — |
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?; **echo** message header `partitionKey` / `orderingKey` / `properties` | message body |
 | Ack / AckResponse | C↔B | cumulative or individual positions | — |
+| Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | Redelivery queue; Broker does **not** write DLQ |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | Reply CloseProducerSuccess / CloseConsumerSuccess; missing id still succeeds (idempotent) |
 | GetLastMessageId | C↔B | topic / producer scope | — |
 
@@ -98,6 +99,7 @@ Producer {
   producer_id:     uint64      // **Client-generated, unique within the connection** (Pulsar-aligned); `0` → Broker assigns; duplicate on same conn → ProducerBusy; Success echoes
   enable_idempotency: bool     // true requires non-empty producer_name
   initial_sequence_id?: uint64
+  require_existing?: bool      // true: missing topic → TopicNotFound; do not auto-create
 }
 Send {
   producer_id, sequence_id
@@ -192,6 +194,7 @@ Subscribe {
   consumer_id              // **Client-generated, unique within the connection** (Pulsar-aligned); `0` → Broker assigns; duplicate → ConsumerBusy
   consumer_name?
   key_shared_policy?: { sticky | auto_split, hash_ranges? }
+  require_existing?: bool      // true: missing topic → TopicNotFound; do not auto-create
 }
 Flow { consumer_id, permits }          // incremental permits; see 08
 Ack {
@@ -200,7 +203,10 @@ Ack {
   individual?: Position[]              // M3 Shared
 }
 Position { ledger_id, entry_id, batch_index? }
+Nack { consumer_id, ledger_id, entry_id, redelivery? }
 ```
+
+`requireExisting` defaults to `false`: ordinary produce/subscribe may still create a topic on first use. Client DLQ must set `true` so the DLQ path cannot auto-create. The Broker does **not** write DLQ on Nack overflow; `Message.redelivery` is the authoritative count.
 
 Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 
@@ -214,7 +220,7 @@ Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 | Timeout / Unavailable | Yes | Backoff; Send uncertain → depends on idempotency |
 | QuotaExceeded | Policy-dependent | Often backoff |
 | AuthFailed | No | |
-| TopicNotFound | No | |
+| TopicNotFound | No | topic does not exist when `requireExisting=true` |
 | InvalidFrame / UnsupportedVersion | No | Upgrade or disconnect |
 | ProducerBusy / ConsumerBusy | Exclusive subscription conflict: **retryable** (sticky reconnect after prior consumer releases); same-connection duplicate id: pick another id | Dispatcher keys by per-connection Consumer object — **not** cluster-unique consumerId |
 | ProducerFenced | No / reconnect | Same-name idempotent Producer replaced (if enabled) |

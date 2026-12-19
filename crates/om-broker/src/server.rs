@@ -20,7 +20,7 @@ use om_ol::RemoteOl;
 use om_wire::{
     batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
     pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_payload,
-    unpack_stored_entry, write_frame, Frame, Header, MessageHeader, StoredMessage,
+    write_frame, Frame, Header, MessageHeader, StoredMessage,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -860,6 +860,26 @@ impl Broker {
                 self.metrics.not_owner();
                 anyhow::bail!("{}", fail::NOT_OWNER)
             }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Purpose: True when Meta already holds a ledger index for this exact topic name.
+    ///
+    /// Steps:
+    /// 1. [`Store::get_index`] for `(tenant, ns, topic)`.
+    /// 2. `Ok` → true; [`om_metadata::Error::NotFound`] → false; other errors propagate.
+    ///
+    /// Used when Producer / Subscribe set `requireExisting` so DLQ cannot auto-create a topic.
+    /// Proxy rewrites logical names to physical partitions before this check.
+    async fn topic_index_exists(&self, tn: &TopicName) -> anyhow::Result<bool> {
+        match self
+            .meta
+            .get_index(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(om_metadata::Error::NotFound) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -2246,28 +2266,6 @@ impl Broker {
         Ok((lid, eid))
     }
 
-    /// Purpose: Copy a dead-lettered delivery onto `{topic}-dlq`, keeping original headers.
-    ///
-    /// Steps:
-    /// 1. If `dead.payload` is still a ledger envelope, [`unpack_stored_entry`] into messages.
-    /// 2. Otherwise treat `dead` as one already-unpacked message (`header` + `payload`).
-    /// 3. Produce each message to `dlq` with [`Self::produce_with_header`]; failures are ignored
-    ///    (DLQ is best-effort after max redeliveries).
-    async fn produce_dlq_messages(&self, dlq: &str, dead: &Delivered) {
-        let stored = unpack_stored_entry(&dead.payload).unwrap_or_else(|_| {
-            vec![StoredMessage {
-                header: dead.header.clone(),
-                payload: dead.payload.clone(),
-            }]
-        });
-        for (i, m) in stored.iter().enumerate() {
-            let seq = dead.entry_id.wrapping_add(i as u64);
-            let _ = self
-                .produce_with_header(dlq, DLQ_PRODUCER_NAME, seq, false, &m.header, &m.payload)
-                .await;
-        }
-    }
-
     /// In-memory / Meta idempotency map key: `{tenant}/{ns}/{topic}/{producer}/{seq}`.
     fn idem_mem_key(tn: &TopicName, producer_name: &str, sequence_id: u64) -> String {
         format!(
@@ -2567,9 +2565,10 @@ impl Broker {
     /// Register a producer id on this connection and ensure the topic is loaded.
     ///
     /// Steps:
-    /// 1. Parse topic; load runtime (NotOwner / Unavailable / InvalidFrame).
-    /// 2. Assign `producerId` if `0`; reject duplicate id with ProducerBusy.
-    /// 3. Insert into connection map; reply ProducerSuccess.
+    /// 1. Parse topic; if `requireExisting` and the index is missing → `TopicNotFound`.
+    /// 2. Load runtime (NotOwner / Unavailable / InvalidFrame).
+    /// 3. Assign `producerId` if `0`; reject duplicate id with ProducerBusy.
+    /// 4. Insert into connection map; reply ProducerSuccess.
     async fn on_producer(
         self: &Arc<Self>,
         sess: &mut ConnSession,
@@ -2579,13 +2578,27 @@ impl Broker {
         let topic = body_str(&body, fields::TOPIC, "");
         let name = body_str(&body, fields::PRODUCER_NAME, "");
         let idem = body_bool(&body, fields::ENABLE_IDEMPOTENCY);
+        let require_existing = body_bool(&body, fields::REQUIRE_EXISTING);
         let mut pid = body_u64(&body, fields::PRODUCER_ID);
 
         let mut broker_err = match TopicName::parse(topic) {
-            Ok(tn) => match self.get_or_load_topic(&tn).await {
-                Ok(_) => None,
-                Err(e) => Some(load_topic_err(&e)),
-            },
+            Ok(tn) => {
+                if require_existing {
+                    match self.topic_index_exists(&tn).await {
+                        Ok(false) => Some(err::TOPIC_NOT_FOUND),
+                        Err(_) => Some(err::UNAVAILABLE),
+                        Ok(true) => match self.get_or_load_topic(&tn).await {
+                            Ok(_) => None,
+                            Err(e) => Some(load_topic_err(&e)),
+                        },
+                    }
+                } else {
+                    match self.get_or_load_topic(&tn).await {
+                        Ok(_) => None,
+                        Err(e) => Some(load_topic_err(&e)),
+                    }
+                }
+            }
             Err(_) => Some(err::INVALID_FRAME),
         };
 
@@ -2734,10 +2747,11 @@ impl Broker {
     /// Attach a consumer to a subscription dispatcher and start the delivery pump.
     ///
     /// Steps:
-    /// 1. Load topic (NotOwner / Unavailable → SubscribeSuccess with no body).
-    /// 2. Assign `consumerId` if `0`; reject duplicate with ConsumerBusy.
-    /// 3. Ensure subscription (mode mismatch → IncompatibleSubscriptionMode; other → Unavailable).
-    /// 4. Build ConsumerState, subscribe dispatcher, spawn MESSAGE writer; reply SubscribeSuccess.
+    /// 1. If `requireExisting` and the topic index is missing → `TopicNotFound`.
+    /// 2. Load topic (NotOwner / Unavailable → SubscribeSuccess).
+    /// 3. Assign `consumerId` if `0`; reject duplicate with ConsumerBusy.
+    /// 4. Ensure subscription (mode mismatch → IncompatibleSubscriptionMode; other → Unavailable).
+    /// 5. Build ConsumerState, subscribe dispatcher, spawn MESSAGE writer; reply SubscribeSuccess.
     async fn on_subscribe(
         self: &Arc<Self>,
         sess: &mut ConnSession,
@@ -2748,11 +2762,37 @@ impl Broker {
         let sub = body_str(&body, fields::SUBSCRIPTION, defaults::SUBSCRIPTION);
         let mode = body_str(&body, fields::MODE, modes::EXCLUSIVE);
         let initial = body_str(&body, fields::INITIAL_POSITION, initial_position::EARLIEST);
+        let require_existing = body_bool(&body, fields::REQUIRE_EXISTING);
         let mut cid = body_u64(&body, fields::CONSUMER_ID);
         let req_id = fr.header.request_id;
 
         // Parse the topic name.
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if require_existing {
+            match self.topic_index_exists(&tn).await {
+                Ok(false) => {
+                    return sess
+                        .write_header(&wire_reply(
+                            types::SUBSCRIBE_SUCCESS,
+                            req_id,
+                            Some(err::TOPIC_NOT_FOUND),
+                            None,
+                        ))
+                        .await;
+                }
+                Err(_) => {
+                    return sess
+                        .write_header(&wire_reply(
+                            types::SUBSCRIBE_SUCCESS,
+                            req_id,
+                            Some(err::UNAVAILABLE),
+                            None,
+                        ))
+                        .await;
+                }
+                Ok(true) => {}
+            }
+        }
         // Get or load the topic runtime.
         let rt = match self.get_or_load_topic(&tn).await {
             Ok(rt) => rt,
@@ -2891,12 +2931,15 @@ impl Broker {
         Ok(())
     }
 
-    /// Negative-ack: re-read entry and ask dispatcher to redeliver or DLQ-append.
+    /// Negative-ack: re-read entry and ask dispatcher to redeliver.
     ///
     /// Steps:
     /// 1. Resolve consumer / topic / subscription; missing state is a no-op.
-    /// 2. Read the nacked entry; ask dispatcher to redeliver.
-    /// 3. On max redeliveries, produce the payload to `{topic}-dlq`.
+    /// 2. Read the nacked entry; take Broker-stored redelivery (else client `redelivery`).
+    /// 3. Clear Shared pending (keep the redelivery count), then always re-queue.
+    ///
+    /// Overflow is **not** written to a DLQ topic; an enabled client SDK does that using
+    /// `Message.redelivery`.
     async fn on_nack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
         let body = frame_body(fr);
         let cid = body_u64(&body, fields::CONSUMER_ID);
@@ -2915,7 +2958,11 @@ impl Broker {
 
         let lid = body_u64(&body, fields::LEDGER_ID);
         let eid = body_u64(&body, fields::ENTRY_ID);
-        let prev = body_u64(&body, fields::REDELIVERY) as u32;
+        let client_prev = body_u64(&body, fields::REDELIVERY) as u32;
+        let prev = sr
+            .disp
+            .redelivery_count(lid, eid)
+            .unwrap_or(client_prev);
         let Ok(payload) = rt.ml.read_entry(lid, eid).await else {
             return Ok(());
         };
@@ -2928,17 +2975,12 @@ impl Broker {
             batch_index: None,
         };
         // Drop from pending so ackTimeout cannot double-queue the same entry.
-        sr.disp.ack_individual_pending(om_metadata::Position {
+        // Keep redelivery_counts: nack_redeliver increments from the stored value.
+        sr.disp.clear_pending_keep_redelivery(om_metadata::Position {
             ledger_id: lid,
             entry_id: eid as i64,
         });
-        if let Err(dead) = sr
-            .disp
-            .nack_redeliver(d, crate::dispatcher::DEFAULT_MAX_REDELIVERIES)
-        {
-            let dlq = format!("{}{DLQ_TOPIC_SUFFIX}", tn.as_str());
-            self.produce_dlq_messages(&dlq, &dead).await;
-        }
+        sr.disp.nack_redeliver(d);
         Ok(())
     }
 
@@ -3153,10 +3195,6 @@ impl ConnSession {
         }
     }
 }
-
-/// Dead-letter topic suffix and producer name used after max nack redeliveries.
-const DLQ_TOPIC_SUFFIX: &str = "-dlq";
-const DLQ_PRODUCER_NAME: &str = "dlq";
 
 /// Clone frame body JSON, or `{}` when absent.
 fn frame_body(fr: &Frame) -> Value {

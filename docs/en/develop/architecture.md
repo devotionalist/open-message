@@ -763,7 +763,7 @@ Cursor = {
 
 - New subscriptions default **latest**; configurable earliest.  
 - Delete ledger: after **all** topic cursors past and retention allows; owner schedule in [41](./design/41-trim.md).  
-- Nack / ackTimeout / DLQ: M2+.  
+- Nack / ackTimeout / client-side DLQ (off by default): M2+.  
 - Cursor flush decoupled from message QPS; crash window at-least-once.  
 - Ownership switch: rebuild Dispatcher; unacked redeliver.
 

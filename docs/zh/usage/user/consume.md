@@ -52,8 +52,21 @@ Subscribe(topic, subscription, mode, initialPosition)
 |---|---|
 | Ack | 确认处理完成；位点可前移 / 记入 individual 集合 |
 | 未 Ack 断连 | 消息可对其他消费者重投（Shared）或对同一 cursor 重投（Exclusive/Failover） |
-| Nack | Broker 入重投队列；超过上限后写入 `{topic}-dlq`（旁路 topic） |
+| Nack | Broker 入重投队列并增加 `redelivery`；**默认一直重投** |
 | ackTimeout | SDK 侧超时后发 Nack；Broker 以 Nack 路径重投 |
+
+## 4.1 死信队列（DLQ）
+
+DLQ **默认关闭**。开启后，SDK 在同一条消息的 `redelivery` **大于** `maxRedeliverCount`（缺省 16）时，把原消息头和 payload 写入你事先建好的 DLQ topic，然后 Ack 原订阅，原消费继续往下走。
+
+使用前提：
+
+1. 运维 **先创建** DLQ topic（例如 `omctl topics create tenant/ns/topic-dlq`；应用不能靠 DLQ 自动建 topic）。  
+2. Subscribe 时显式开启 DLQ，并配置 `dlqTopic` 与 `dlqSubscription`。  
+3. SDK 会先 Subscribe 该 DLQ topic + subscription（落下 cursor），再订原 topic。  
+4. 业务另起 Consumer，用同一个 `dlqSubscription` 消费 DLQ 并 Ack。
+
+未处理的 DLQ 消息留在 DLQ 订阅积压上，对应数据在 Ack 前不会被 trim。未开启 DLQ 时，Nack 超过 16 次仍会重投。
 
 **Ack 持久化**：Broker 会合并刷 CursorStore（约数十 ms）。进程在刷盘前崩溃时，已内存 Ack 的区间可能重投 → **至少一次**。Unload/Drain 会强制刷盘。
 

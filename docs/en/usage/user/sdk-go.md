@@ -60,6 +60,18 @@ _ = co.Close()
 _ = p.Close()
 ```
 
+DLQ is **off by default**. Ops must create the DLQ topic first, then:
+
+```go
+co, err := c.SubscribeWithDeadLetter(ctx, "tenant/ns/topic", "sub", "Exclusive", &om.DeadLetterPolicy{
+  Topic:        "tenant/ns/topic-dlq", // must already exist
+  Subscription: "dlq-sub",
+  MaxRedeliverCount: 16, // 0 means default 16; DLQ when redelivery > this
+})
+```
+
+When enabled, the SDK Subscribes the DLQ topic + subscription first, then the original topic. `Receive` writes overflow to DLQ and Acks the original instead of delivering it to the app. Consume `dlq-sub` with a separate Consumer.
+
 The same `Client` may call `CreateProducer` / `Subscribe` more than once. Each Consumer receives only Messages for its own `consumerId`.
 
 `Producer.Close` / `Consumer.Close` send `CloseProducer` / `CloseConsumer` and release an Exclusive attach. The Client connection stays open for other producers and consumers.

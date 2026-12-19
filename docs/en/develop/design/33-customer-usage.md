@@ -78,6 +78,7 @@ Applications should depend only on:
 | Close | `CloseProducer` / `CloseConsumer` release that id; Exclusive can attach again; the Client TCP may stay open for other sessions |
 | Reconnect | Return to the original Proxy URL; restore still-live producers / consumers (original ids) and re-issue accumulated Flow |
 | Subscription modes | Exclusive / Failover / Shared / Key_Shared |
+| DLQ | **Off by default**. Enabling requires a pre-created DLQ topic plus `dlqTopic` + `dlqSubscription`; the SDK subscribes DLQ first, then the client writes overflow and Acks the original. Broker does not write `{topic}-dlq` |
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
 | Auth | token or mTLS; failure codes clear |
 
@@ -98,6 +99,7 @@ Once implemented, SDKs must satisfy (write into user docs “default behavior”
 6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual
 7. Produce batching: BatchSend on by default; single Send only when DisableBatching / disable_batching is set
 8. Message header: SDK Send/Receive expose partitionKey / orderingKey / properties; BatchSend carries a header per message
+9. DLQ: off by default; when on, dlqTopic + dlqSubscription must already exist; Subscribe/Producer use requireExisting; overflow is written by the client then the original is Acked
 ```
 
 Bare protocol clients without default retry must be marked “advanced / bring your own retry” in docs.

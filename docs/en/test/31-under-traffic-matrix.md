@@ -174,7 +174,7 @@ Evidence (2026-12-17): `tmp/ops-records/client-api-gate-20261217-153632.json`. S
 | Item | Depends on |
 |---|---|
 | Unwritable false-success guard (Bookie/quorum) | Bookie/quorum-level inject (distinct from Index CAS) |
-| DLQ sketch | After design 18 M2 productization |
+| Client-side DLQ | Off by default; pre-create DLQ topic + subscribe; SDK writes overflow (design 18 §5.1) |
 
 ---
 

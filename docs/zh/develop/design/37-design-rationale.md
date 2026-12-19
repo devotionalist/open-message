@@ -178,6 +178,14 @@
 4. **代价**：JSON header 与 OMH1/OMB2 信封；须兼容旧 raw / OMB1；properties 有上限，超限 `InvalidFrame`。  
 5. **验收**：见 [21 §4.2.1 / §10](./21-wire-protocol.md)；用户文档 [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md)。
 
+### 8.3 客户端 DLQ（默认关，先建 topic）
+
+1. **问题**：毒消息若无限重投，有序订阅会卡住；Broker 默认写 `{topic}-dlq` 则未建 topic / 未订阅时行为含糊。  
+2. **选型**：DLQ 默认关；开启则客户端写事先创建的 DLQ topic，并先订阅以留下 durable cursor。权威在 [18 §5.1](./18-dispatch-modes.md)。  
+3. **放弃**：Broker 在 Nack 超限时自动写死信；未配置 topic 时猜默认名。  
+4. **代价**：业务先建 DLQ topic、开 SDK 开关、单独消费 DLQ；未 Ack 的 DLQ 积压会挡住 trim。  
+5. **验收**：默认关 Nack>16 仍重投；topic 未建 → `TopicNotFound`；就绪后超限出现在 DLQ，原订阅继续。
+
 ---
 
 ## 9. 相关文档

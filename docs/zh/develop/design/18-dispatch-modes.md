@@ -189,9 +189,31 @@ loop:
 | Individual ack | 可选（实现可只 cumulative） | **必须** |
 | Nack | 可致乱序（有序模式慎用） | 进入 redelivery |
 | ackTimeout | 未确认重投 | 同左 |
-| DLQ / Retry letter | M2+；达最大重投次数后转发旁路 topic | 同左 |
+| DLQ / Retry letter | **默认关闭**。消费端显式开启后，由 **客户端 SDK** 在重投超过 `maxRedeliverCount` 时把原消息写入事先创建的 DLQ topic，再 Ack 原订阅。Broker **不**自动建 DLQ topic、**不**在 Nack 超限时写死信 | 同左 |
 
-**Cursor 刷盘**：Shared 下 individual 更频繁 → **合并写 + 按 ledger 拆 AckSet**（防 Meta 膨胀），见 04 / PIP-81 思路。  
+### 5.1 客户端 DLQ（已定）
+
+| 项 | 约定 |
+|---|---|
+| 默认 | **关闭**。未开启时 Nack / ackTimeout **一直重投** |
+| 开启条件 | 消费端显式打开 DLQ，且必须配置 **已存在** 的 `dlqTopic` 与 `dlqSubscription` |
+| 建 topic | DLQ topic **必须先由运维/Admin 创建**。开启 DLQ 时 Subscribe / Producer 带 `requireExisting=true`；topic 不存在 → `TopicNotFound`，**禁止**因 DLQ 自动建 topic |
+| 订阅 DLQ | 开启时 SDK **必须** Subscribe `dlqTopic` + `dlqSubscription`（Earliest），以落下 durable cursor；随后可 Close 该临时 consumer。之后由业务自己的 DLQ Consumer 用同一 subscription 消费并 Ack |
+| 谁写 DLQ | **客户端 SDK**（对齐 Pulsar）：收到 `Message.redelivery > maxRedeliverCount` 时，用内部 Producer 把原 header+payload 写入 `dlqTopic`；成功后 Ack 原消息；失败则 **不 Ack** |
+| 上限 | 开启时 `maxRedeliverCount` 缺省 **16**。`redelivery` 由 Broker 在每次 Nack/ackTimeout 后递增并随 `Message` 回传 |
+| Broker | **不**写 `{topic}-dlq`，**不**因超限丢弃或停投 |
+
+未处理的 DLQ 消息留在 DLQ topic 的订阅 backlog 上，对应 ledger 在该 cursor 越过前不能 trim。无人订阅则 OM trim **不删**（与 Pulsar「无订阅可能丢」不同）。
+
+**为何合理**
+
+1. **问题**：毒消息若无限重投，会堵住有序订阅或反复占用 Shared 消费者；若 Broker 默认写固定 `{topic}-dlq`，未建 topic / 未订阅时行为含糊，且与「失败先重投」绑死。  
+2. **选型**：默认关；开启则客户端写事先创建的 DLQ topic，并先订阅以留下 cursor。  
+3. **放弃**：Broker 在 Nack 超限时自动写 `{topic}-dlq`；未配置 topic 名时猜默认名。  
+4. **代价**：业务要先建 DLQ topic、开 SDK 开关、再单独消费 DLQ；SDK 须实现超限拦截。  
+5. **验收**：默认关时 Nack 超过 16 次仍重投；开启但 DLQ topic 未建 → Subscribe/Producer `TopicNotFound`；开启且 topic+subscription 就绪后，超限消息出现在 DLQ，原订阅可继续。
+
+**Cursor 刷盘**：Shared 下 individual 更频繁 → **合并写 + 按 ledger 拆 AckSet**（防 Meta 膨胀），见 04 / PIP-81 思路。
 **洞安全（已定）**：markDelete 只升到「individual 连续前缀」；Meta Cas 拒跳洞；见 [04](./04-cursor-subscription.md) §7.4。
 
 ## 6. 与「常规模式」对照表
@@ -226,7 +248,7 @@ loop:
 | 阶段 | 分发能力 |
 |---|---|
 | **M1** | Exclusive + Cumulative + permits |
-| **M2** | Failover + Nack/ackTimeout + DLQ 雏形；SDK 重试 |
+| **M2** | Failover + Nack/ackTimeout + **客户端 DLQ（默认关）**；SDK 重试 |
 | **M3** | **Shared + Key_Shared** + individual ack 完整 + key 迁移封锁 |
 
 四种模式 **全部交付**；M1/M2 的 Dispatcher 预留 `mode`，按里程碑填齐，不从范围删除。
@@ -240,6 +262,7 @@ loop:
 - Dispatcher 对托管账本做有界预取（默认 32 条，`OM_DISPATCH_PREFETCH`），与 Produce pipeline 对称，避免每条消息串行等一次 Bookie Read RTT。
 - OL 读走异步 `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。
 - Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
+- DLQ：Broker 只累计并回传 `redelivery`；写 DLQ / Ack 原消息由开启了 DLQ 的 SDK 完成。详见 §5.1。
 
 ## 10. 不变量
 

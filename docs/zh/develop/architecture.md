@@ -764,7 +764,7 @@ Cursor = {
 
 - 新订阅默认 **latest**；可配置 earliest。  
 - 删账本：该 topic **全部** cursor 越过且 retention 允许；Owner 自动调度见 [41](./design/41-trim.md)。  
-- Nack / ackTimeout / DLQ：M2+。  
+- Nack / ackTimeout / 客户端 DLQ（默认关）：M2+。  
 - Cursor 刷盘与消息 QPS 解耦；崩溃窗口 at-least-once。  
 - 切主：重建 Dispatcher，未 ack 重投。
 

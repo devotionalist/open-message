@@ -60,6 +60,18 @@ _ = co.Close()
 _ = p.Close()
 ```
 
+DLQ **默认关闭**。须先由运维创建 DLQ topic，再：
+
+```go
+co, err := c.SubscribeWithDeadLetter(ctx, "tenant/ns/topic", "sub", "Exclusive", &om.DeadLetterPolicy{
+  Topic:        "tenant/ns/topic-dlq", // 必须已存在
+  Subscription: "dlq-sub",
+  MaxRedeliverCount: 16, // 0 表示缺省 16；redelivery > 该值才进 DLQ
+})
+```
+
+开启后 SDK 会先订阅 DLQ topic + subscription，再订原 topic。`Receive` 遇到超限消息会写入 DLQ 并 Ack 原消息，不会把该条交给业务。业务需另开 Consumer 消费 `dlq-sub`。
+
 同一 `Client` 可以多次 `CreateProducer` / `Subscribe`。每个 Consumer 只收到自己 `consumerId` 的 Message。
 
 `Producer.Close` / `Consumer.Close` 会发 `CloseProducer` / `CloseConsumer`，并释放 Exclusive 占用；Client 连接仍留给其他 Producer / Consumer。

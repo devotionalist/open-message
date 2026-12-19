@@ -97,4 +97,4 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 - Ack → CursorFlusher **时间或条数**合并（默认 50ms / 256 条；跨 sub 有界并发，`OM_CURSOR_FLUSH_*`）；Unload/Drain `flush_now`。  
 - 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。  
 - Shared：`cas_advance` / `cas_flush_acks` **禁跳** individual 空洞。  
-- Wire `Nack` → 重投队列；超限 → `{topic}-dlq`。
+- Wire `Nack` → 重投队列；Broker 递增并回传 `redelivery`，**不**因超限写 `{topic}-dlq`。客户端 DLQ 见 [18 §5.1](./18-dispatch-modes.md)。

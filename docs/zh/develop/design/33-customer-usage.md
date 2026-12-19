@@ -78,6 +78,7 @@
 | Close | `CloseProducer` / `CloseConsumer` 释放该 id；Exclusive 可再订；Client TCP 可继续给其他会话用 |
 | 重连 | 回到原 Proxy URL；恢复仍存活的 Producer / Consumer（原 id）并重发累计 Flow |
 | 订阅模式 | Exclusive / Failover / Shared / Key_Shared |
+| DLQ | **默认关闭**。开启须先建好 DLQ topic，并配置 `dlqTopic` + `dlqSubscription`；SDK 先订阅 DLQ，超限后客户端写入再 Ack 原消息。Broker 不写 `{topic}-dlq` |
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
 | 鉴权 | token 或 mTLS；失败码明确 |
 
@@ -98,6 +99,7 @@
 6. 消费：Subscribe 后发 Flow；处理完再 Ack；Shared 用 individual
 7. 生产攒批：默认 BatchSend；仅当用户显式 DisableBatching / disable_batching 时单条 Send
 8. 消息头：SDK Send/Receive 暴露 partitionKey / orderingKey / properties；BatchSend 每条自带消息头
+9. DLQ：默认关闭；开启则必须已有 dlqTopic + dlqSubscription，Subscribe/Producer 带 requireExisting；超限客户端写 DLQ 后 Ack 原消息
 ```
 
 无默认重试的「裸协议客户端」须在文档标明「高级 / 自建重试」。

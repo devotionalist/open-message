@@ -90,3 +90,11 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 - M1: Exclusive + Cumulative + coalesced flush.  
 - M2: Failover + ack timeout.  
 - M3: Shared/Key_Shared + individual + per-ledger ack storage.
+
+### 8.1 Implementation status
+
+- `ensure_cursor` + Subscribe `seed_read_head(markDelete)`; `initialPosition` Earliest|Latest.  
+- Ack → CursorFlusher **time or count** coalescing (default 50ms / 256; bounded concurrency across subs, `OM_CURSOR_FLUSH_*`); Unload/Drain `flush_now`.  
+- In each coalesce window, cumulative + individual for the same `(topic, sub)` use **one primary cursor CAS** via `cas_flush_acks`; split-write/delete `cur/…/{sub}/l/{ledgerId}` only for **dirty ledgers** (M3).  
+- Shared: `cas_advance` / `cas_flush_acks` **must not skip** individual holes.  
+- Wire `Nack` → redelivery queue; Broker increments and returns `redelivery`, and does **not** write `{topic}-dlq` on overflow. Client-side DLQ: [18 §5.1](./18-dispatch-modes.md).

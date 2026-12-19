@@ -86,6 +86,7 @@ sequenceDiagram
 | 物理名 | 永远 `{logical}-partition-{i}`（默认 N=1） |
 | 生产路由 | 有 key → `FNV-1a32(key)%N`；无 key → RR（batching 时 linger 粘滞）。Send 用 body `partitionKey`；BatchSend 用帧级 `partitionKey`，否则当 `messages[]` 每条 key 相同则用该 key |
 | 消息头 | **透传** `partitionKey` / `orderingKey` / `properties`；只改写 topic / producerId / consumerId；不解析业务消息体 |
+| requireExisting | Producer / Subscribe 的 `requireExisting` **原样转发**；Broker `TopicNotFound` 回给 Client |
 | 扇出 | **一个 Client 会话** → Proxy 内 **N 条 Owner 上游** |
 | 加分区 | 运维 `PUT .../partitions?n=N`；Proxy 感知后开新上游；**应用无感** |
 | 缩分区 | v1 禁止 |

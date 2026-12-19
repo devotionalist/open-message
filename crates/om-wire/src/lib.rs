@@ -76,6 +76,8 @@ pub mod err {
     pub const UNSUPPORTED_VERSION: &str = "UnsupportedVersion";
     /// Subscribe mode does not match the existing subscription.
     pub const INCOMPATIBLE_SUBSCRIPTION_MODE: &str = "IncompatibleSubscriptionMode";
+    /// Topic does not exist and the caller set `requireExisting`.
+    pub const TOPIC_NOT_FOUND: &str = "TopicNotFound";
 }
 
 /// Shared process environment variable names used by clients / proxy / tools.
@@ -125,6 +127,16 @@ pub mod defaults {
     pub const SUBSCRIPTION: &str = "sub";
     /// Connected body `serverVersion`.
     pub const SERVER_VERSION: &str = "open-message/0.1-rust";
+    /// Client DLQ `maxRedeliverCount` when the consumer enables DLQ and omits the limit.
+    pub const MAX_REDELIVER_COUNT: u32 = 16;
+}
+
+/// Platform property keys written by the SDK when copying a message onto a DLQ topic.
+pub mod dlq_props {
+    /// Original topic FQN (`tenant/ns/topic`).
+    pub const ORIGIN_TOPIC: &str = "om.originTopic";
+    /// Original MessageID as `{ledgerId}:{entryId}` or `{ledgerId}:{entryId}:{batchIndex}`.
+    pub const ORIGIN_MESSAGE_ID: &str = "om.originMessageId";
 }
 
 /// Local client/proxy failure messages reused across bins (not wire `broker_err` codes).
@@ -183,6 +195,8 @@ pub mod fields {
     pub const CODE: &str = "code";
     pub const MESSAGE: &str = "message";
     pub const REDELIVERY: &str = "redelivery";
+    /// When true, Producer / Subscribe fail with `TopicNotFound` if the topic index is missing.
+    pub const REQUIRE_EXISTING: &str = "requireExisting";
 }
 
 /// Subscribe `initialPosition` string values (design 04 / 21).

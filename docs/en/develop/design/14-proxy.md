@@ -86,6 +86,7 @@ To Client: **only Proxy + logical topic**; partitions, Owners, and failover are 
 | Physical names | always `{logical}-partition-{i}` (default N=1) |
 | Produce routing | key → `FNV-1a32(key)%N`; no key → RR (sticky linger window when batching). Send uses body `partitionKey`; BatchSend uses frame-level `partitionKey`, otherwise the common per-message key when every `messages[]` item shares it |
 | Message header | **Copy through** `partitionKey` / `orderingKey` / `properties`; rewrite only topic / producerId / consumerId; do not parse business bodies |
+| requireExisting | Forward Producer / Subscribe `requireExisting` unchanged; surface Broker `TopicNotFound` to the Client |
 | Fan-out | **one Client session** → **N Owner upstreams** inside Proxy |
 | Add partitions | ops `PUT .../partitions?n=N`; Proxy opens new upstreams; **app unaware** |
 | Shrink | forbidden in v1 |

@@ -60,14 +60,14 @@ CommandHeader {
 | Connect / Connected | C↔B | protocol_version, client_version, auth_token? | — |
 | Ping / Pong | 双向 | — | — |
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
-| Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
+| Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency?；可选 `requireExisting` | — |
 | Send / SendReceipt / SendError | C↔B | producer_id, sequence_id；可选消息头 `partitionKey` / `orderingKey` / `properties`；Receipt: ledger_id, entry_id, sequence_id | 消息体 |
 | BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id；`messages[]` 每条自带消息头 + `payloadLen`；`results[]` | N 段消息体按序拼接 |
-| Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
+| Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest；可选 `requireExisting` | — |
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?；**原样回传**消息头 `partitionKey` / `orderingKey` / `properties` | 消息体 |
 | Ack / AckResponse | C↔B | cumulative 或 individual 位点 | — |
-| Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 超限 → `{topic}-dlq` |
+| Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 入重投队列；Broker **不**写 DLQ |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | 回 CloseProducerSuccess / CloseConsumerSuccess；缺 id 仍成功（幂等） |
 | GetLastMessageId | C↔B | topic / producer 范围 | — |
 
@@ -99,6 +99,7 @@ Producer {
   producer_id:     uint64      // **Client 生成，连接内唯一**（对齐 Pulsar）；`0` 时 Broker 代分配；同连接重复 → ProducerBusy；Success 回显
   enable_idempotency: bool     // true 则要求 producer_name 非空
   initial_sequence_id?: uint64
+  require_existing?: bool      // true：topic 不存在 → TopicNotFound，禁止自动建 topic
 }
 Send {
   producer_id, sequence_id
@@ -192,6 +193,7 @@ Subscribe {
   consumer_id              // **Client 生成，连接内唯一**（对齐 Pulsar）；`0` 时 Broker 代分配；同连接重复 → ConsumerBusy
   consumer_name?
   key_shared_policy?: { sticky | auto_split, hash_ranges? }
+  require_existing?: bool      // true：topic 不存在 → TopicNotFound，禁止自动建 topic
 }
 Flow { consumer_id, permits }          // 增量许可；见 08
 Ack {
@@ -200,7 +202,10 @@ Ack {
   individual?: Position[]              // M3 Shared
 }
 Position { ledger_id, entry_id, batch_index? }
+Nack { consumer_id, ledger_id, entry_id, redelivery? }
 ```
+
+`requireExisting` 缺省 `false`：普通生产/订阅仍可在首次访问时建 topic。客户端开启 DLQ 时必须带 `true`，以免 DLQ 路径自动建 topic。Broker **不**在 Nack 超限时写 DLQ；`Message.redelivery` 为权威计数。
 
 分发语义权威在 [18-dispatch-modes.md](./18-dispatch-modes.md)。
 
@@ -214,7 +219,7 @@ Position { ledger_id, entry_id, batch_index? }
 | Timeout / Unavailable | 是 | 退避；Send 不确定 → 依赖幂等 |
 | QuotaExceeded | 视策略 | 常退避 |
 | AuthFailed | 否 | |
-| TopicNotFound | 否 | |
+| TopicNotFound | 否 | `requireExisting=true` 时 topic 尚未创建 |
 | InvalidFrame / UnsupportedVersion | 否 | 升级或断开 |
 | ProducerBusy / ConsumerBusy | Exclusive 订阅冲突：**可重试**（等旧连接释放后 sticky reconnect）；同连接重复 id：换 id | Dispatcher 按连接内 Consumer 对象区分，**不**要求 consumerId 集群唯一 |
 | ProducerFenced | 否/重连 | 同名幂等 Producer 被顶替（若启用） |

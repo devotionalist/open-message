@@ -59,7 +59,7 @@ pub struct Delivered {
     pub payload: Vec<u8>,
     /// Durable message header (partitionKey / orderingKey / properties).
     pub header: MessageHeader,
-    /// How many times this entry has been redelivered (Nack / timeout); DLQ when ≥ max.
+    /// How many times this entry has been redelivered (Nack / timeout). Client DLQ reads this count.
     pub redelivery: u32,
     /// Index within a packed entry (`0..N-1`); `None` for legacy single-message entries.
     pub batch_index: Option<u32>,
@@ -99,9 +99,6 @@ pub(crate) fn expand_stored_delivered(
         })
         .collect())
 }
-
-/// Default max redeliveries before DLQ stub (design 18 M2).
-pub const DEFAULT_MAX_REDELIVERIES: u32 = 16;
 
 /// Default Shared/Key_Shared ack timeout (design 18); `0` via env disables.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,6 +146,8 @@ struct DispState {
     rr: usize,
     /// Unacked individual entries for Shared / Key_Shared → delivery instant (ackTimeout).
     pending: HashMap<(u64, u64), Instant>,
+    /// Authoritative redelivery count per `(ledger, entry)` until ack (design 18 §5.1).
+    redelivery_counts: HashMap<(u64, u64), u32>,
     /// Subscription read head (markDelete); next dispatch is after this position.
     read_head: Position,
     read_started: bool,
@@ -273,6 +272,7 @@ impl Dispatcher {
                 active: 0,
                 rr: 0,
                 pending: HashMap::new(),
+                redelivery_counts: HashMap::new(),
                 read_head: Position {
                     ledger_id: 0,
                     entry_id: -1,
@@ -322,22 +322,40 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Re-queue a nacked / timed-out message, or signal DLQ when over the limit.
+    /// Purpose: Re-queue a nacked / timed-out message and bump the authoritative redelivery count.
     ///
     /// Steps:
-    /// 1. Increment `d.redelivery`.
-    /// 2. If `redelivery > max_redeliveries`, return `Err(d)` so the caller can append to DLQ.
-    /// 3. Else push onto the redelivery deque and wake the loop.
+    /// 1. Take `max(stored count, d.redelivery)` for `(ledger, entry)`, then saturating-add 1.
+    /// 2. Store the new count and set it on `d`.
+    /// 3. Push onto the redelivery deque and wake the loop.
     ///
-    /// Returns `Ok(())` when queued; `Err(Delivered)` when the caller should DLQ.
-    pub fn nack_redeliver(&self, mut d: Delivered, max_redeliveries: u32) -> Result<(), Delivered> {
-        d.redelivery = d.redelivery.saturating_add(1);
-        if d.redelivery > max_redeliveries {
-            return Err(d);
-        }
-        self.state.lock().redelivery.push_back(d);
+    /// The Broker never drops the message for overflow; client DLQ uses `Message.redelivery`.
+    pub fn nack_redeliver(&self, mut d: Delivered) {
+        let key = (d.ledger_id, d.entry_id);
+        let mut st = self.state.lock();
+        let prev = st
+            .redelivery_counts
+            .get(&key)
+            .copied()
+            .unwrap_or(d.redelivery)
+            .max(d.redelivery);
+        d.redelivery = prev.saturating_add(1);
+        st.redelivery_counts.insert(key, d.redelivery);
+        st.redelivery.push_back(d);
+        drop(st);
         self.notify.notify_one();
-        Ok(())
+    }
+
+    /// Purpose: Return the stored redelivery count for `(ledger, entry)`, if any.
+    ///
+    /// Used by Nack / ackTimeout so a reconnecting client that omits `redelivery` still
+    /// increments from the Broker count. Missing key → `None`.
+    pub fn redelivery_count(&self, ledger_id: u64, entry_id: u64) -> Option<u32> {
+        self.state
+            .lock()
+            .redelivery_counts
+            .get(&(ledger_id, entry_id))
+            .copied()
     }
 
     /// Purpose: Stop the background loop (used on unload / drain).
@@ -429,7 +447,20 @@ impl Dispatcher {
     /// Hot path: memory only so Shared ack QPS does not become Meta QPS.
     pub fn ack_individual_pending(&self, pos: Position) {
         let mut st = self.state.lock();
-        st.pending.remove(&(pos.ledger_id, pos.entry_id as u64));
+        let key = (pos.ledger_id, pos.entry_id as u64);
+        st.pending.remove(&key);
+        st.redelivery_counts.remove(&key);
+    }
+
+    /// Purpose: Drop Shared pending for a nacked entry without clearing its redelivery count.
+    ///
+    /// Steps: remove `(ledger, entry)` from `pending` so ackTimeout cannot double-queue it.
+    /// [`Self::nack_redeliver`] then increments the stored count.
+    pub fn clear_pending_keep_redelivery(&self, pos: Position) {
+        self.state
+            .lock()
+            .pending
+            .remove(&(pos.ledger_id, pos.entry_id as u64));
     }
 
     /// Purpose: Clear Shared/Key_Shared pending entries up to a cumulative ack position.
@@ -444,6 +475,7 @@ impl Dispatcher {
     pub fn ack_cumulative_pending(&self, pos: Position) {
         let mut st = self.state.lock();
         retain_pending_after_cumulative(&mut st.pending, &pos);
+        retain_counts_after_cumulative(&mut st.redelivery_counts, &pos);
     }
 
     /// Purpose: Background loop that drains available entries until stopped.
@@ -502,17 +534,15 @@ impl Dispatcher {
             let Ok(payload) = self.ml.read_entry(lid, eid).await else {
                 continue;
             };
-            let _ = self.nack_redeliver(
-                Delivered {
-                    ledger_id: lid,
-                    entry_id: eid,
-                    payload,
-                    header: MessageHeader::default(),
-                    redelivery: 0,
-                    batch_index: None,
-                },
-                DEFAULT_MAX_REDELIVERIES,
-            );
+            let prev = self.redelivery_count(lid, eid).unwrap_or(0);
+            self.nack_redeliver(Delivered {
+                ledger_id: lid,
+                entry_id: eid,
+                payload,
+                header: MessageHeader::default(),
+                redelivery: prev,
+                batch_index: None,
+            });
         }
     }
 
@@ -648,6 +678,9 @@ impl Dispatcher {
                 }
                 g.permits -= 1;
                 g.started = true;
+                if let Some(c) = st.redelivery_counts.get(&(lid, eid)).copied() {
+                    d.redelivery = c;
+                }
                 g.read = Position {
                     ledger_id: lid,
                     entry_id: eid as i64,
@@ -901,6 +934,19 @@ fn fnv1a32(data: &[u8]) -> u32 {
 /// Keep only pending entries strictly after `pos` (ledger then entry order).
 fn retain_pending_after_cumulative(pending: &mut HashMap<(u64, u64), Instant>, pos: &Position) {
     pending.retain(|&(lid, eid), _| {
+        om_metadata::position_after(
+            &Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            },
+            pos,
+        )
+    });
+}
+
+/// Drop redelivery counts at or before `pos` after a cumulative ack.
+fn retain_counts_after_cumulative(counts: &mut HashMap<(u64, u64), u32>, pos: &Position) {
+    counts.retain(|&(lid, eid), _| {
         om_metadata::position_after(
             &Position {
                 ledger_id: lid,

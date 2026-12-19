@@ -177,6 +177,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Larger JSON headers and OMH1/OMB2 envelopes; must stay compatible with legacy raw / OMB1; properties have caps, oversize → `InvalidFrame`.  
 5. **Acceptance**: [21 §4.2.1 / §10](./21-wire-protocol.md); user docs [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md).
 
+### 8.3 Client-side DLQ (off by default; topic pre-created)
+
+1. **Problem**: A poison message that redelivers forever stalls ordered consume; a Broker default `{topic}-dlq` is ambiguous when the topic is missing or unsubscribed.  
+2. **Choice**: DLQ off by default; when on, the client writes a pre-created DLQ topic and first subscribes so a durable cursor remains. Authority: [18 §5.1](./18-dispatch-modes.md).  
+3. **Rejected**: Broker auto-writes dead letters on Nack overflow; guessing a default topic name.  
+4. **Cost**: Apps create the DLQ topic, enable the SDK switch, and consume DLQ separately; unacked DLQ backlog blocks trim.  
+5. **Acceptance**: DLQ off, Nack>16 still redelivers; missing topic → `TopicNotFound`; when ready, overflow appears on DLQ and original subscribe continues.
+
 ---
 
 ## 9. Related docs

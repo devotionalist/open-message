@@ -52,6 +52,7 @@ Architects must day-to-day obey: **00 three hard constraints + architecture deli
 | Duplicates after ownership switch | Staged idempotency | M2 same Owner; M3 Meta across switch; honest user-doc promises | 23, 33, user/ |
 | Per-Send frame overhead; hard to match Kafka client batch | Client coalesce → **same-entry pack** | `BatchSend` → 1×Append + `batchIndex`; pipeline uses 1 slot | 21, 10, 33, user/produce |
 | Traffic tags / trace ids cannot persist with the message | Message header + properties **pass through end-to-end and persist** | Send/BatchSend/Message carry partitionKey / orderingKey / properties; ledger envelopes OMH1/OMB2; legacy raw/OMB1 stay readable | 21, 14, 33, user/produce, user/consume |
+| Poison messages redeliver forever and stall consume | **Client-side DLQ, off by default** | Pre-create DLQ topic; when on, SDK subscribes DLQ, writes overflow, then Acks original; `requireExisting` | 18 §5.1, 21, 33, user/consume |
 | Unlinked ledger leaks | Orphan safety rules | MarkOrphan; forbid sample-delete; hang-back off by default | 22 |
 | Consumed CLOSED ledgers keep disk | OM owner trim schedule | All cursors past + retention; unlink Index then OL Delete | 41, 04 |
 | Dual-Meta ops blind spots | Reconcile + per-face faults | Full-ref export; C13–C15; runbook | 27, 32 |
