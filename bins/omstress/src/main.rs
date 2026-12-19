@@ -671,6 +671,7 @@ async fn write_batch_send(
         .map(|seq| BatchSendItem {
             sequence_id: *seq,
             payload_len: payload.len() as u32,
+            header: om_wire::MessageHeader::default(),
         })
         .collect();
     let parts: Vec<&[u8]> = seqs.iter().map(|_| payload).collect();

@@ -44,11 +44,7 @@ pub fn spawn_nodestore_watch(addr: String, oxia_prefix: String, notify: SyncSend
         .expect("spawn om-proxy-nodestore-watch");
 }
 
-fn run_watch_once(
-    addr: &str,
-    key_prefix: &str,
-    notify: &SyncSender<()>,
-) -> Result<(), String> {
+fn run_watch_once(addr: &str, key_prefix: &str, notify: &SyncSender<()>) -> Result<(), String> {
     // Same bridge pattern as `om_metadata::oxia_store`: OxiaClient must live on compio.
     let rt = compio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async {

@@ -4,7 +4,15 @@
 //! `magic(u16) | version(u8) | total_len(u32) | header_len(u16) | header_json | payload`.
 //! `total_len` covers `header_len` + header JSON + payload (not the 7-byte prefix).
 
+pub mod message;
 pub mod runtime;
+
+pub use message::{
+    batch_send_request_parts, batch_send_route_key, pack_stored_entry, parse_batch_send_frame,
+    unpack_stored_entry, MessageHeader, StoredMessage, ENTRY_BATCH_HEADER_MAGIC,
+    ENTRY_HEADER_MAGIC, MAX_PROPERTIES_BYTES, MAX_PROPERTY_KEYS, MAX_PROPERTY_KEY_BYTES,
+    MAX_PROPERTY_VALUE_BYTES, MAX_ROUTING_KEY_BYTES,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,6 +147,12 @@ pub mod fields {
     pub const BROKER_URL: &str = "brokerUrl";
     /// Optional Send / BatchSend per-message routing key (Proxy: `FNV-1a32(key) % N`).
     pub const PARTITION_KEY: &str = "partitionKey";
+    /// Optional Key_Shared sticky key; persisted on the message header.
+    pub const ORDERING_KEY: &str = "orderingKey";
+    /// Optional `map<string,string>` message properties (design 21 §4.2.1).
+    pub const PROPERTIES: &str = "properties";
+    /// BatchSend: `messages[]` JSON rides in the payload prefix when the header would overflow.
+    pub const MESSAGES_IN_PAYLOAD: &str = "messagesInPayload";
     pub const PRODUCER_NAME: &str = "producerName";
     pub const ENABLE_IDEMPOTENCY: &str = "enableIdempotency";
     pub const PRODUCER_ID: &str = "producerId";
@@ -354,6 +368,18 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawFrame>
 pub struct BatchSendItem {
     pub sequence_id: u64,
     pub payload_len: u32,
+    /// Per-message durable header (`partitionKey` / `orderingKey` / `properties`).
+    pub header: MessageHeader,
+}
+
+impl Default for BatchSendItem {
+    fn default() -> Self {
+        Self {
+            sequence_id: 0,
+            payload_len: 0,
+            header: MessageHeader::default(),
+        }
+    }
 }
 
 /// Concatenate message bodies for a BatchSend frame payload.
@@ -404,48 +430,26 @@ pub fn unpack_batch_payload(payload: &[u8], items: &[BatchSendItem]) -> Result<V
 
 /// Parse `messages[]` from a BatchSend body into [`BatchSendItem`]s.
 ///
-/// Steps: require a non-empty JSON array; each element needs `sequenceId` and `payloadLen`.
+/// Steps: require a non-empty JSON array; each element needs `sequenceId` and `payloadLen`;
+/// optional per-message header fields are validated by [`MessageHeader::from_body`].
 pub fn parse_batch_send_items(body: &Value) -> Result<Vec<BatchSendItem>> {
     let arr = body
         .get(fields::MESSAGES)
-        .and_then(|v| v.as_array())
         .ok_or_else(|| Error::Invalid("BatchSend missing messages[]".into()))?;
-    if arr.is_empty() {
-        return Err(Error::Invalid("BatchSend messages[] empty".into()));
-    }
-    let mut items = Vec::with_capacity(arr.len());
-    for (i, el) in arr.iter().enumerate() {
-        let sequence_id = el
-            .get(fields::SEQUENCE_ID)
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| Error::Invalid(format!("messages[{i}].sequenceId missing")))?;
-        let payload_len = el
-            .get(fields::PAYLOAD_LEN)
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| Error::Invalid(format!("messages[{i}].payloadLen missing")))?;
-        if payload_len > u32::MAX as u64 {
-            return Err(Error::Invalid(format!(
-                "messages[{i}].payloadLen too large"
-            )));
-        }
-        items.push(BatchSendItem {
-            sequence_id,
-            payload_len: payload_len as u32,
-        });
-    }
-    Ok(items)
+    message::parse_messages_array(arr)
 }
 
-/// Build BatchSend `messages[]` JSON from sequence ids and per-message lengths.
+/// Build BatchSend `messages[]` JSON from sequence ids, lengths, and per-message headers.
 pub fn batch_send_messages_json(items: &[BatchSendItem]) -> Value {
     Value::Array(
         items
             .iter()
             .map(|it| {
-                json!({
-                    (fields::SEQUENCE_ID): it.sequence_id,
-                    (fields::PAYLOAD_LEN): it.payload_len,
-                })
+                let mut obj = serde_json::Map::new();
+                obj.insert(fields::SEQUENCE_ID.into(), json!(it.sequence_id));
+                obj.insert(fields::PAYLOAD_LEN.into(), json!(it.payload_len));
+                it.header.write_into(&mut obj);
+                Value::Object(obj)
             })
             .collect(),
     )
@@ -644,6 +648,7 @@ mod tests {
             .map(|(i, p)| BatchSendItem {
                 sequence_id: i as u64 + 1,
                 payload_len: p.len() as u32,
+                header: MessageHeader::default(),
             })
             .collect();
         let body = json!({ (fields::MESSAGES): batch_send_messages_json(&items) });
@@ -699,6 +704,7 @@ mod tests {
         let items = vec![BatchSendItem {
             sequence_id: 1,
             payload_len: 1,
+            header: MessageHeader::default(),
         }];
         let err = unpack_batch_payload(b"xy", &items).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));

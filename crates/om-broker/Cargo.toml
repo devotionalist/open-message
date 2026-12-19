@@ -25,3 +25,5 @@ reqwest = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+om-wire = { workspace = true }
+serde_json = { workspace = true }

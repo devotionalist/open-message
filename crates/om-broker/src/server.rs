@@ -19,7 +19,8 @@ use om_metadata::{BrokerNode, Position, Store};
 use om_ol::RemoteOl;
 use om_wire::{
     batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
-    read_frame, types, write_frame, Frame, Header,
+    pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_payload,
+    unpack_stored_entry, write_frame, Frame, Header, MessageHeader, StoredMessage,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -119,6 +120,7 @@ struct ProduceJob {
     seq: u64,
     idem: bool,
     payload: Vec<u8>,
+    header: MessageHeader,
     pid: u64,
     req_id: u64,
     /// Holds a per-connection pipeline slot until the job finishes.
@@ -147,8 +149,8 @@ struct BatchProduceJob {
     topic: String,
     name: String,
     idem: bool,
-    /// Ordered `(sequence_id, payload)` pairs.
-    messages: Vec<(u64, Vec<u8>)>,
+    /// Ordered `(sequence_id, header, payload)` triples.
+    messages: Vec<(u64, MessageHeader, Vec<u8>)>,
     pid: u64,
     req_id: u64,
     /// One pipeline permit for the single Append; dropped when the job finishes.
@@ -168,7 +170,14 @@ impl ProduceJob {
         let t0 = std::time::Instant::now();
         let header = match self
             .broker
-            .produce(&self.topic, &self.name, self.seq, self.idem, &self.payload)
+            .produce_with_header(
+                &self.topic,
+                &self.name,
+                self.seq,
+                self.idem,
+                &self.header,
+                &self.payload,
+            )
             .await
         {
             Ok((lid, eid)) => {
@@ -233,10 +242,16 @@ impl BatchProduceJob {
             req_id,
             _permit,
         } = self;
-        let seqs: Vec<u64> = messages.iter().map(|(s, _)| *s).collect();
-        let parts: Vec<&[u8]> = messages.iter().map(|(_, p)| p.as_slice()).collect();
+        let seqs: Vec<u64> = messages.iter().map(|(s, _, _)| *s).collect();
+        let stored: Vec<StoredMessage> = messages
+            .iter()
+            .map(|(_, h, p)| StoredMessage {
+                header: h.clone(),
+                payload: p.clone(),
+            })
+            .collect();
         let (header, payload) = match broker
-            .produce_packed(&topic, &name, &seqs, idem, &parts)
+            .produce_packed_stored(&topic, &name, &seqs, idem, &stored)
             .await
         {
             Ok((lid, eid)) => {
@@ -2018,6 +2033,41 @@ impl Broker {
         idempotent: bool,
         payload: &[u8],
     ) -> anyhow::Result<(u64, u64)> {
+        self.produce_with_header(
+            topic,
+            producer_name,
+            sequence_id,
+            idempotent,
+            &MessageHeader::default(),
+            payload,
+        )
+        .await
+    }
+
+    /// Purpose: Append one message with a durable header (design 21 §4.2.1).
+    ///
+    /// Steps: same as [`Self::produce`], but the ledger payload is [`pack_stored_entry`]
+    /// of `(header, payload)`. Idempotent hits return the first-write MessageID and do
+    /// **not** overwrite the stored header.
+    ///
+    /// Failure: invalid header → [`fail::INVALID_FRAME`]; other errors match [`Self::produce`].
+    pub async fn produce_with_header(
+        &self,
+        topic: &str,
+        producer_name: &str,
+        sequence_id: u64,
+        idempotent: bool,
+        header: &MessageHeader,
+        payload: &[u8],
+    ) -> anyhow::Result<(u64, u64)> {
+        header
+            .validate()
+            .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
+        let stored = pack_stored_entry(&[StoredMessage {
+            header: header.clone(),
+            payload: payload.to_vec(),
+        }])
+        .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         let started = std::time::Instant::now();
         self.inflight.fetch_add(1, Ordering::Relaxed);
@@ -2040,7 +2090,7 @@ impl Broker {
 
         // Enforce backlog and publish-rate quota.
         if !self.quota.backlog_ok(&tn.ns_id())
-            || !self.quota.allow_publish(&tn.ns_id(), payload.len())
+            || !self.quota.allow_publish(&tn.ns_id(), stored.len())
         {
             self.note_produce_err(fail::QUOTA, started);
             anyhow::bail!("{}", fail::QUOTA);
@@ -2058,9 +2108,9 @@ impl Broker {
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
-        // Append the message.
+        // Append the message (raw, or OMH1 when the header is non-empty).
         let append_started = std::time::Instant::now();
-        let (lid, eid) = rt.ml.append(payload).await.map_err(|e| {
+        let (lid, eid) = rt.ml.append(&stored).await.map_err(|e| {
             self.metrics.observe_append(append_started.elapsed(), true);
             self.note_produce_err_anyhow(&e, started);
             e
@@ -2068,7 +2118,7 @@ impl Broker {
         self.metrics.observe_append(append_started.elapsed(), false);
 
         // Account backlog for the published bytes.
-        self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
+        self.quota.add_backlog(&tn.ns_id(), stored.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
             self.record_idem(&tn, producer_name, sequence_id, lid, eid)
@@ -2100,7 +2150,30 @@ impl Broker {
         idempotent: bool,
         parts: &[&[u8]],
     ) -> anyhow::Result<(u64, u64)> {
-        if seqs.is_empty() || seqs.len() != parts.len() {
+        let stored: Vec<StoredMessage> = parts
+            .iter()
+            .map(|p| StoredMessage {
+                header: MessageHeader::default(),
+                payload: p.to_vec(),
+            })
+            .collect();
+        self.produce_packed_stored(topic, producer_name, seqs, idempotent, &stored)
+            .await
+    }
+
+    /// Purpose: Append N stored messages (header + payload) as **one** ledger entry.
+    ///
+    /// Steps: same as [`Self::produce_packed`], encoding with [`pack_stored_entry`]
+    /// (`OMB1` when every header is empty, `OMB2` / `OMH1` when any header is set).
+    pub async fn produce_packed_stored(
+        &self,
+        topic: &str,
+        producer_name: &str,
+        seqs: &[u64],
+        idempotent: bool,
+        stored_msgs: &[StoredMessage],
+    ) -> anyhow::Result<(u64, u64)> {
+        if seqs.is_empty() || seqs.len() != stored_msgs.len() {
             anyhow::bail!("{}", fail::INVALID_FRAME);
         }
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
@@ -2134,11 +2207,8 @@ impl Broker {
             }
         }
 
-        let packed = if parts.len() == 1 {
-            parts[0].to_vec()
-        } else {
-            om_wire::pack_entry_payload(parts)
-        };
+        let packed = pack_stored_entry(stored_msgs)
+            .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), packed.len())
         {
@@ -2174,6 +2244,28 @@ impl Broker {
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
         Ok((lid, eid))
+    }
+
+    /// Purpose: Copy a dead-lettered delivery onto `{topic}-dlq`, keeping original headers.
+    ///
+    /// Steps:
+    /// 1. If `dead.payload` is still a ledger envelope, [`unpack_stored_entry`] into messages.
+    /// 2. Otherwise treat `dead` as one already-unpacked message (`header` + `payload`).
+    /// 3. Produce each message to `dlq` with [`Self::produce_with_header`]; failures are ignored
+    ///    (DLQ is best-effort after max redeliveries).
+    async fn produce_dlq_messages(&self, dlq: &str, dead: &Delivered) {
+        let stored = unpack_stored_entry(&dead.payload).unwrap_or_else(|_| {
+            vec![StoredMessage {
+                header: dead.header.clone(),
+                payload: dead.payload.clone(),
+            }]
+        });
+        for (i, m) in stored.iter().enumerate() {
+            let seq = dead.entry_id.wrapping_add(i as u64);
+            let _ = self
+                .produce_with_header(dlq, DLQ_PRODUCER_NAME, seq, false, &m.header, &m.payload)
+                .await;
+        }
     }
 
     /// In-memory / Meta idempotency map key: `{tenant}/{ns}/{topic}/{producer}/{seq}`.
@@ -2538,6 +2630,24 @@ impl Broker {
         let req_id = fr.header.request_id;
         let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
         let payload = fr.payload;
+        let header = match MessageHeader::from_body(&body) {
+            Ok(h) => h,
+            Err(e) => {
+                return sess
+                    .write_header(&wire_reply(
+                        types::SEND_ERROR,
+                        req_id,
+                        Some(err::INVALID_FRAME),
+                        Some(json!({
+                            (fields::PRODUCER_ID): pid,
+                            (fields::SEQUENCE_ID): seq,
+                            (fields::CODE): err::INVALID_FRAME,
+                            (fields::MESSAGE): e.to_string(),
+                        })),
+                    ))
+                    .await;
+            }
+        };
         let permit = sess.send_limit.clone().acquire_owned().await?;
         let job = ProduceWork::Single(ProduceJob {
             broker: Arc::clone(self),
@@ -2547,6 +2657,7 @@ impl Broker {
             seq,
             idem,
             payload,
+            header,
             pid,
             req_id,
             _permit: permit,
@@ -2588,19 +2699,19 @@ impl Broker {
                 })),
             )
         };
-        let items = match om_wire::parse_batch_send_items(&body) {
+        let (items, bodies) = match parse_batch_send_frame(&body, &fr.payload) {
             Ok(v) => v,
             Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
         };
-        let payloads = match om_wire::unpack_batch_payload(&fr.payload, &items) {
+        let payloads = match unpack_batch_payload(&bodies, &items) {
             Ok(v) => v,
             Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
         };
         let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
-        let messages: Vec<(u64, Vec<u8>)> = items
+        let messages: Vec<(u64, MessageHeader, Vec<u8>)> = items
             .into_iter()
             .zip(payloads)
-            .map(|(it, p)| (it.sequence_id, p))
+            .map(|(it, p)| (it.sequence_id, it.header, p))
             .collect();
         let permit = sess.send_limit.clone().acquire_owned().await?;
         self.produce_pool
@@ -2734,6 +2845,9 @@ impl Broker {
                         if let Some(bi) = d.batch_index {
                             body[fields::BATCH_INDEX] = json!(bi);
                         }
+                        if let Some(obj) = body.as_object_mut() {
+                            d.header.write_into(obj);
+                        }
                         let header = wire_reply(types::MESSAGE, 0, None, Some(body));
                         let mut w = write.lock().await;
                         if write_frame(&mut *w, &header, &d.payload).await.is_ok() {
@@ -2809,6 +2923,7 @@ impl Broker {
             ledger_id: lid,
             entry_id: eid,
             payload: payload.clone(),
+            header: MessageHeader::default(),
             redelivery: prev,
             batch_index: None,
         };
@@ -2822,9 +2937,7 @@ impl Broker {
             .nack_redeliver(d, crate::dispatcher::DEFAULT_MAX_REDELIVERIES)
         {
             let dlq = format!("{}{DLQ_TOPIC_SUFFIX}", tn.as_str());
-            let _ = self
-                .produce(&dlq, DLQ_PRODUCER_NAME, dead.entry_id, false, &dead.payload)
-                .await;
+            self.produce_dlq_messages(&dlq, &dead).await;
         }
         Ok(())
     }

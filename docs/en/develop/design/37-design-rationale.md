@@ -169,6 +169,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost / risk**: Consume must split `batchIndex`; fail retries whole entry; Key_Shared hashes whole entry / first sub-message for now (no KEY_BASED split); mixed idempotency hits → `InvalidFrame`.  
 5. **Acceptance**: `omstress` `OM_BATCH_*`; same lid/eid + `batchIndex`; `OM_CONSUME=1` count matches; see 21 / produce.
 
+### 8.2 Message header and properties (tag pass-through)
+
+1. **Problem**: App tags, traces, and tenant ids placed only in payload or hop-local `request_id` cannot be recovered uniformly on consume, redelivery, or DLQ; a `partitionKey` used only for this-hop Proxy routing is lost after persist.  
+2. **Choice**: Business message = header (`partitionKey` / `orderingKey` / `properties`) + payload; SDK → Proxy copies → Broker persists with the ledger → `Message` delivers it. BatchSend carries a header **per message**.  
+3. **Rejected**: Private payload encodings only; properties as Prometheus labels; consume-side filter-by-property in this land.  
+4. **Cost**: Larger JSON headers and OMH1/OMB2 envelopes; must stay compatible with legacy raw / OMB1; properties have caps, oversize → `InvalidFrame`.  
+5. **Acceptance**: [21 §4.2.1 / §10](./21-wire-protocol.md); user docs [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md).
+
 ---
 
 ## 9. Related docs

@@ -127,7 +127,7 @@ sequenceDiagram
 | 项 | 约定 |
 |---|---|
 | 消费者数 | ≥1 |
-| 路由 | `hash(orderingKey or partitionKey) → consumer`（一致性哈希或范围） |
+| 路由 | `hash(orderingKey or partitionKey) → consumer`（一致性哈希或范围）；两者皆空则回退 `hash(payload)` |
 | 顺序 | **同 key 有序**；跨 key 可并行 |
 | Ack | Individual |
 | 生产约束 | **禁止默认乱序 batch**；须关闭 batch 或 **KEY_BASED batching** |

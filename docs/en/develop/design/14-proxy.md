@@ -84,7 +84,8 @@ To Client: **only Proxy + logical topic**; partitions, Owners, and failover are 
 | Item | Rule |
 |---|---|
 | Physical names | always `{logical}-partition-{i}` (default N=1) |
-| Produce routing | key → `FNV-1a32(key)%N`; no key → RR (sticky linger window when batching) |
+| Produce routing | key → `FNV-1a32(key)%N`; no key → RR (sticky linger window when batching). Send uses body `partitionKey`; BatchSend uses frame-level `partitionKey`, otherwise the common per-message key when every `messages[]` item shares it |
+| Message header | **Copy through** `partitionKey` / `orderingKey` / `properties`; rewrite only topic / producerId / consumerId; do not parse business bodies |
 | Fan-out | **one Client session** → **N Owner upstreams** inside Proxy |
 | Add partitions | ops `PUT .../partitions?n=N`; Proxy opens new upstreams; **app unaware** |
 | Shrink | forbidden in v1 |
@@ -184,7 +185,7 @@ sequenceDiagram
 | M2.2 | Consume-side merged Subscribe / Flow / Ack (**landed**) |
 | M3 | Auth pass-through, multi-protocol, observability; Broker data-plane NetworkPolicy hardening |
 
-**Implementation status (vs code)**: M2 dumb forward exists; **M2.1/M2.2 landed** (fan-out + merge). **Add-partition hot-expand**: Send/Flow lazy Admin N probe (1s TTL) + **`part/` Oxia watch** invalidates cache immediately; N↑ opens new upstreams — no Producer/Consumer recreate. Client-facing Lookup returns the **Proxy**. K8s: Broker Service is headless/internal; user entry is Proxy. SDK/`ServiceURL` **points at Proxy only**. Proxy exposes Prometheus `/metrics` on `OM_METRICS_ADDR` (default `:9090`): connections, Lookup, upstream failures, roster/partition probe failures. Apps do not scrape this port.
+**Implementation status (vs code)**: M2 dumb forward exists; **M2.1/M2.2 landed** (fan-out + merge). **Add-partition hot-expand**: Send/Flow lazy Admin N probe (1s TTL) + **`part/` Oxia watch** invalidates cache immediately; N↑ opens new upstreams — no Producer/Consumer recreate. Client-facing Lookup returns the **Proxy**. K8s: Broker Service is headless/internal; user entry is Proxy. SDK/`ServiceURL` **points at Proxy only**. Proxy exposes Prometheus `/metrics` on `OM_METRICS_ADDR` (default `:9090`): connections, Lookup, upstream failures, roster/partition probe failures. Apps do not scrape this port. Send / BatchSend / Message headers (`partitionKey` / `orderingKey` / `properties`) are copied through; business bodies are not parsed.
 
 ## 10. Doc relationship correction
 

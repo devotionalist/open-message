@@ -69,6 +69,7 @@ Applications should depend only on:
 | Entry | **Must use Proxy** (single service URL); user **must not** dial Broker data plane; SDK `Connect` does **not** take an Admin URL |
 | Lookup | Address changes via Lookup / SDK auto-refresh; do not hardcode Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`; BatchSend Receipt same entry + `batchIndex` |
+| Message header | Each business message = header + payload. Header fields: `partitionKey`, `orderingKey`, `properties` (map). Broker persists them; consume / redelivery / DLQ return them unchanged. Frame `request_id` is not the message header |
 | Produce backpressure | `maxPending`; full → block or fail (SDK configurable); BatchSend uses **1** slot |
 | Client batching | `BatchSend` **on by default** (many messages, one entry); must opt out for single `Send`; see [produce](../../usage/user/produce.md) |
 | Partitioned topics | Default N=1; Admin may increase N; apps use logical names only (routing in Proxy); no global order across partitions |
@@ -96,6 +97,7 @@ Once implemented, SDKs must satisfy (write into user docs “default behavior”
 5. Idempotency: explicit enable; requires stable producer_name + monotonic sequence_id
 6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual
 7. Produce batching: BatchSend on by default; single Send only when DisableBatching / disable_batching is set
+8. Message header: SDK Send/Receive expose partitionKey / orderingKey / properties; BatchSend carries a header per message
 ```
 
 Bare protocol clients without default retry must be marked “advanced / bring your own retry” in docs.

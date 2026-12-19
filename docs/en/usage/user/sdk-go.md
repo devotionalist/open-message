@@ -40,6 +40,10 @@ c, err := om.Connect(ctx, om.Config{
 p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true) // last arg = idempotency
 ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
 // Only a Receipt (no error) counts as success; failures → errors-and-retries
+_, err = p.SendWithHeader(ctx, om.MessageHeader{
+  PartitionKey: "order-1",
+  Properties:   map[string]string{"tenant": "acme"},
+}, []byte("payload"))
 ```
 
 While the same Owner is alive, with idempotency on, the same `sequence_id` does not double-append (M2). **Do not** claim exact-once after crash failover (see [delivery-semantics](./delivery-semantics.md)).
@@ -50,6 +54,7 @@ While the same Owner is alive, with idempotency on, the same `sequence_id` does 
 co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
 _ = co.Flow(ctx, 10)
 msg, err := co.Receive(ctx)
+_ = msg.Header.Properties["tenant"] // same header the producer wrote
 _ = co.AckCumulative(ctx, msg)
 _ = co.Close()
 _ = p.Close()

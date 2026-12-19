@@ -127,7 +127,7 @@ sequenceDiagram
 | Item | Convention |
 |---|---|
 | Consumer count | ≥1 |
-| Routing | `hash(orderingKey or partitionKey) → consumer` (consistent hash or ranges) |
+| Routing | `hash(orderingKey or partitionKey) → consumer` (consistent hash or ranges); if both keys are empty, fall back to `hash(payload)` |
 | Order | **Same key ordered**; across keys may parallel |
 | Ack | Individual |
 | Produce constraint | **Ban default unordered batch**; must disable batch or use **KEY_BASED batching** |

@@ -20,6 +20,8 @@ Subscribe(topic, subscription, mode, initialPosition)
 
 With no `Flow` (permits=0) the Broker **will not** push messages.
 
+A delivered `Message` returns that message’s **header** (`partitionKey` / `orderingKey` / `properties`) and payload. Legacy messages sent without a header have empty fields. Redelivery and DLQ keep the original header. Filter-by-property is **not** in this land.
+
 ## 2. How to pick among four modes
 
 | Mode | Consumers | Order | Ack | Typical use |
@@ -69,7 +71,7 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 
 - Same key sticks to the same consumer (policy: sticky / auto_split, per SDK).  
 - Consumer add/remove may rebalance key ranges; brief duplication or delay possible during rebalance.  
-- Strategy for messages without a key: see release notes (do not assume).
+- Sticky key prefers `orderingKey`, then `partitionKey`; if both are empty, hash the payload (legacy messages).
 
 ## 7. Partitioned topics (SDK)
 

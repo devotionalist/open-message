@@ -10,7 +10,9 @@ use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
 use futures::future::join_all;
 use om_metadata::Position;
-use om_wire::modes;
+use om_wire::{
+    modes, unpack_stored_entry, MessageHeader, ENTRY_BATCH_HEADER_MAGIC, ENTRY_BATCH_MAGIC,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,17 +50,54 @@ fn next_fetch_ids(fetch: &Position, started: bool, ids: &[u64]) -> Option<(u64, 
 
 /// One message handed to a consumer's delivery channel (wire `Message` payload).
 ///
-/// For packed ledger entries (`OMB1`), the dispatcher expands to N [`Delivered`]
+/// For packed ledger entries (`OMB1` / `OMB2`), the dispatcher expands to N [`Delivered`]
 /// values sharing `(ledger_id, entry_id)` with distinct [`Self::batch_index`].
 #[derive(Clone)]
 pub struct Delivered {
     pub ledger_id: u64,
     pub entry_id: u64,
     pub payload: Vec<u8>,
+    /// Durable message header (partitionKey / orderingKey / properties).
+    pub header: MessageHeader,
     /// How many times this entry has been redelivered (Nack / timeout); DLQ when ≥ max.
     pub redelivery: u32,
     /// Index within a packed entry (`0..N-1`); `None` for legacy single-message entries.
     pub batch_index: Option<u32>,
+}
+
+/// True when `payload` starts with a packed-batch ledger magic (`OMB1` / `OMB2`).
+fn is_packed_entry(payload: &[u8]) -> bool {
+    if payload.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+    magic == ENTRY_BATCH_MAGIC || magic == ENTRY_BATCH_HEADER_MAGIC
+}
+
+/// Decode a ledger payload into one or more single-message [`Delivered`] values.
+///
+/// Steps: [`unpack_stored_entry`]; packed N≥2 (or packed magic) get `batch_index`;
+/// a single headed/raw message keeps `batch_index` unset.
+pub(crate) fn expand_stored_delivered(
+    ledger_id: u64,
+    entry_id: u64,
+    payload: &[u8],
+    redelivery: u32,
+) -> om_wire::Result<Vec<Delivered>> {
+    let msgs = unpack_stored_entry(payload)?;
+    let packed = is_packed_entry(payload) || msgs.len() > 1;
+    Ok(msgs
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| Delivered {
+            ledger_id,
+            entry_id,
+            payload: m.payload,
+            header: m.header,
+            redelivery,
+            batch_index: if packed { Some(i as u32) } else { None },
+        })
+        .collect())
 }
 
 /// Default max redeliveries before DLQ stub (design 18 M2).
@@ -468,6 +507,7 @@ impl Dispatcher {
                     ledger_id: lid,
                     entry_id: eid,
                     payload,
+                    header: MessageHeader::default(),
                     redelivery: 0,
                     batch_index: None,
                 },
@@ -482,9 +522,9 @@ impl Dispatcher {
     /// 1. Under lock, ensure consumers exist and at least one has permits.
     /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else pop a prefetched ledger entry
     ///    (filling the prefetch window first when empty).
-    /// 3. If ledger/redelivery payload is `OMB1`-packed, expand: deliver first, queue rest on `batch_tail`.
+    /// 3. If ledger/redelivery payload is packed or headed, expand: deliver first, queue rest on `batch_tail`.
     /// 4. Advance `read_head` when taking a new ledger entry (before draining `batch_tail`).
-    /// 5. Pick consumer (Key_Shared hashes the **first** sub-message body); decrement permit.
+    /// 5. Pick consumer (Key_Shared hashes `orderingKey`, else `partitionKey`, else payload); decrement permit.
     /// 6. Shared pending stays keyed by `(ledger, entry)` for the whole packed entry.
     /// 7. `send().await` [`Delivered`] (backpressure; no spawn).
     async fn dispatch_one(&self) -> bool {
@@ -534,25 +574,14 @@ impl Dispatcher {
             (d, DispatchSrc::Ledger)
         };
 
-        // Expand packed ledger/redelivery payloads once (batch_tail items are already single msgs).
+        // Expand packed / headed ledger payloads once (batch_tail items are already single msgs).
         if !matches!(src, DispatchSrc::BatchTail) {
-            match om_wire::try_unpack_entry_payload(&d.payload) {
-                Ok(Some(parts)) if !parts.is_empty() => {
-                    let lid = d.ledger_id;
-                    let eid = d.entry_id;
-                    let red = d.redelivery;
-                    let mut msgs = parts.into_iter().enumerate().map(|(i, p)| Delivered {
-                        ledger_id: lid,
-                        entry_id: eid,
-                        payload: p,
-                        redelivery: red,
-                        batch_index: Some(i as u32),
-                    });
-                    d = msgs.next().expect("parts non-empty");
-                    let rest: std::collections::VecDeque<_> = msgs.collect();
-                    if !rest.is_empty() {
+            match expand_stored_delivered(d.ledger_id, d.entry_id, &d.payload, d.redelivery) {
+                Ok(mut msgs) if !msgs.is_empty() => {
+                    d = msgs.remove(0);
+                    if !msgs.is_empty() {
                         let mut st = self.state.lock();
-                        for r in rest.into_iter().rev() {
+                        for r in msgs.into_iter().rev() {
                             st.batch_tail.push_front(r);
                         }
                     }
@@ -591,7 +620,11 @@ impl Dispatcher {
             };
             st.read_started = true;
         }
-        let route_payload = d.payload.clone();
+        let route_hash = if let Some(k) = d.header.sticky_key() {
+            fnv1a32(k)
+        } else {
+            fnv1a32(&d.payload)
+        };
 
         let tx = {
             let mut st = self.state.lock();
@@ -600,7 +633,7 @@ impl Dispatcher {
                 modes::EXCLUSIVE | modes::FAILOVER => {
                     st.active_consumer().filter(|c| c.lock().permits > 0)
                 }
-                modes::KEY_SHARED => pick_key_shared(&st, fnv1a32(&route_payload)),
+                modes::KEY_SHARED => pick_key_shared(&st, route_hash),
                 _ => pick_shared(&mut st),
             };
             let Some(c) = chosen else {
@@ -732,6 +765,7 @@ impl Dispatcher {
                             ledger_id: lid,
                             entry_id: eid,
                             payload,
+                            header: MessageHeader::default(),
                             redelivery: 0,
                             batch_index: None,
                         });

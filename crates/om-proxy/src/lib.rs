@@ -4,7 +4,7 @@
 //! - bootstraps against a hot-refreshed Broker roster (design/14 §6.1)
 //! - caches Lookup → Owner URLs internally; client-facing Lookup returns **this Proxy**
 //! - opens per-partition Owner upstreams for logical Producer/Subscribe (M2.1 / M2.2)
-//! - routes Send by `partitionKey` / sticky RR; merges consume Message; splits Flow; routes Ack
+//! - routes Send by `partitionKey` / sticky RR; copies message headers; merges consume Message; splits Flow; routes Ack
 //! - invalidates Owner cache on `NotOwner`
 
 mod metrics;
@@ -16,8 +16,8 @@ mod roster;
 use metrics::ProxyMetrics;
 pub use om_admin::DEFAULT_PROXY_METRICS_ADDR;
 use om_wire::{
-    client_msg, encode, err, fields, read_raw_frame, types, write_frame, write_raw, Header,
-    RawFrame,
+    batch_send_route_key, client_msg, encode, err, fields, read_raw_frame, types, write_frame,
+    write_raw, Header, RawFrame,
 };
 use partition::{
     fetch_partition_count, physical_topic_fqn, topic_is_physical, RrState, STICKY_RR_MS,
@@ -911,7 +911,7 @@ impl Proxy {
                     .expand_logical_producer(&lp, connect_body, client_w, owners, maps)
                     .await;
             }
-            let key = body_str(&fr.header.body, fields::PARTITION_KEY);
+            let key = send_route_key(fr);
             let (url, upstream_id) = {
                 let parts = lp.partitions.lock();
                 let n = parts.len().max(1);
@@ -1712,6 +1712,22 @@ fn hdr(type_: &str, request_id: u64, body: Option<Value>) -> Header {
         broker_err: None,
         body,
     }
+}
+
+/// Routing key for Send / BatchSend: frame `partitionKey`, else a shared BatchSend item key.
+///
+/// Steps: Send → body `partitionKey`; BatchSend → [`batch_send_route_key`] (frame key or
+/// common per-message key). Mixed / missing keys return `None` so the caller uses RR.
+/// Proxy copies `orderingKey` / `properties` unchanged via [`rewrite_u64_field`].
+fn send_route_key(fr: &RawFrame) -> Option<String> {
+    if fr.header.type_ == types::BATCH_SEND {
+        return fr
+            .header
+            .body
+            .as_ref()
+            .and_then(|b| batch_send_route_key(b, &fr.payload));
+    }
+    body_str(&fr.header.body, fields::PARTITION_KEY).filter(|s| !s.is_empty())
 }
 
 fn body_str(body: &Option<Value>, key: &str) -> Option<String> {

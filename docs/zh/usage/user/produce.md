@@ -17,6 +17,20 @@
 Receipt 携带 `MessageID = (ledgerId, entryId[, batchIndex])`。  
 业务日志建议记下 MessageID 与你的业务单号，便于对账。
 
+## 2.1 消息头与 properties
+
+每条业务消息 = **消息头 + payload**。帧上的 request 序号只匹配这一跳，不会跟着消息走。
+
+| 字段 | 用途 |
+|---|---|
+| `partitionKey` | 分区路由；会随消息保存，消费时原样返回 |
+| `orderingKey` | Key_Shared 粘性键；不填则回退 `partitionKey` |
+| `properties` | `map<string,string>` 打标 / 追踪透传 |
+
+上限：最多 64 个 key；key ≤256 字节；value ≤1KiB；合计 ≤8KiB。超限发送失败（`InvalidFrame`）。  
+幂等重发同一 `sequence_id` 时，保留**第一次写入**的消息头。  
+SDK：`Send` / `SendWithKey` 之外应提供带消息头的发送；攒批时 **每条**消息可有自己的头。
+
 ## 3. 背压（pending）
 
 SDK 维护 in-flight 窗口（`maxPending`）：

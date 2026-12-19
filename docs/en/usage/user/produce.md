@@ -17,6 +17,20 @@
 Receipt carries `MessageID = (ledgerId, entryId[, batchIndex])`.  
 Log MessageID with your business ID for reconciliation.
 
+## 2.1 Message header and properties
+
+Each business message = **header + payload**. The frame request id only matches this hop; it does not travel with the message.
+
+| Field | Use |
+|---|---|
+| `partitionKey` | Partition routing; stored with the message and returned on consume |
+| `orderingKey` | Key_Shared sticky key; falls back to `partitionKey` when unset |
+| `properties` | `map<string,string>` for tags / trace pass-through |
+
+Limits: at most 64 keys; key ≤256 bytes; value ≤1KiB; total ≤8KiB. Oversize send fails (`InvalidFrame`).  
+Idempotent resend of the same `sequence_id` keeps the **first-write** header.  
+SDKs should expose a send API that takes the header in addition to `Send` / `SendWithKey`; when batching, **each** message may have its own header.
+
 ## 3. Backpressure (pending)
 
 SDK maintains an in-flight window (`maxPending`):

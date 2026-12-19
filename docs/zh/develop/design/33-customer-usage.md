@@ -69,6 +69,7 @@
 | 入口 | **必须经 Proxy**（单一 service URL）；**禁止**用户直连 Broker 数据面；SDK `Connect` **不**配置 Admin URL |
 | Lookup | 地址变化靠 Lookup / SDK 自动刷新；勿写死 Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`；BatchSend Receipt 同 entry + `batchIndex` |
+| 消息头 | 每条业务消息 = 消息头 + payload。头字段：`partitionKey`、`orderingKey`、`properties`（map）。Broker 持久化；消费 / 重投 / DLQ 原样带回。帧 `request_id` 不是消息头 |
 | 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配）；BatchSend 占 **1** 槽 |
 | 客户端攒批 | `BatchSend` **默认开启**（多消息一 entry）；须显式关闭才走单条 `Send`；见 [produce](../../usage/user/produce.md) |
 | 分区 topic | 默认 N=1；Admin 可增 N；应用只认逻辑名（路由在 Proxy）；跨分区无全局序 |
@@ -96,6 +97,7 @@
 5. 幂等：显式 enable；要求稳定 producer_name + 单调 sequence_id
 6. 消费：Subscribe 后发 Flow；处理完再 Ack；Shared 用 individual
 7. 生产攒批：默认 BatchSend；仅当用户显式 DisableBatching / disable_batching 时单条 Send
+8. 消息头：SDK Send/Receive 暴露 partitionKey / orderingKey / properties；BatchSend 每条自带消息头
 ```
 
 无默认重试的「裸协议客户端」须在文档标明「高级 / 自建重试」。

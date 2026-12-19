@@ -20,6 +20,8 @@ Subscribe(topic, subscription, mode, initialPosition)
 
 无 `Flow`（permits=0）时 Broker **不会**推消息。
 
+投递的 `Message` 带回该条的 **消息头**（`partitionKey` / `orderingKey` / `properties`）与 payload。旧消息若发送时没有消息头，这些字段为空。重投与 DLQ 保留原消息头。按 property 过滤 **不是**本阶段能力。
+
 ## 2. 四种模式怎么选
 
 | 模式 | 消费者数 | 顺序 | Ack | 典型场景 |
@@ -69,7 +71,7 @@ Subscribe(topic, subscription, mode, initialPosition)
 
 - 同一 key 粘到同一消费者（策略：sticky / auto_split，以 SDK 为准）。  
 - 消费者增减可能触发 key 范围重平衡；重平衡窗口内可能短暂重复或延迟。  
-- 无 key 的消息策略见发行说明（勿假设）。
+- 粘性键优先 `orderingKey`，其次 `partitionKey`；两者皆空则按 payload 哈希（兼容旧消息）。
 
 ## 7. 分区 Topic（SDK）
 

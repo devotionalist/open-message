@@ -84,7 +84,8 @@ sequenceDiagram
 | 项 | 约定 |
 |---|---|
 | 物理名 | 永远 `{logical}-partition-{i}`（默认 N=1） |
-| 生产路由 | 有 key → `FNV-1a32(key)%N`；无 key → RR（batching 时 linger 粘滞） |
+| 生产路由 | 有 key → `FNV-1a32(key)%N`；无 key → RR（batching 时 linger 粘滞）。Send 用 body `partitionKey`；BatchSend 用帧级 `partitionKey`，否则当 `messages[]` 每条 key 相同则用该 key |
+| 消息头 | **透传** `partitionKey` / `orderingKey` / `properties`；只改写 topic / producerId / consumerId；不解析业务消息体 |
 | 扇出 | **一个 Client 会话** → Proxy 内 **N 条 Owner 上游** |
 | 加分区 | 运维 `PUT .../partitions?n=N`；Proxy 感知后开新上游；**应用无感** |
 | 缩分区 | v1 禁止 |
@@ -184,7 +185,7 @@ sequenceDiagram
 | M2.2 | 消费侧合并 Subscribe / Flow / Ack（**已落地**） |
 | M3 | 认证透传、多协议、可观测；Broker 数据面网络策略加固（NetworkPolicy 等） |
 
-**实现状态（对照代码）**：M2 哑转发已有；**M2.1/M2.2 已落地**（扇出 + 合并）。**加分区热扩**：Send/Flow 懒探测 Admin N（1s TTL）+ **`part/` Oxia watch** 立即失效缓存；N↑ 开新上游，无需重建 Producer/Consumer。Lookup 对客户端回写 **Proxy**。K8s：Broker Service 仅 headless/内网；用户入口为 Proxy。SDK/`ServiceURL` **只指向 Proxy**。Proxy 在 `OM_METRICS_ADDR`（默认 `:9090`）暴露 Prometheus `/metrics`（连接数、Lookup、上游失败、花名册/分区探测失败）；应用不刮此口。
+**实现状态（对照代码）**：M2 哑转发已有；**M2.1/M2.2 已落地**（扇出 + 合并）。**加分区热扩**：Send/Flow 懒探测 Admin N（1s TTL）+ **`part/` Oxia watch** 立即失效缓存；N↑ 开新上游，无需重建 Producer/Consumer。Lookup 对客户端回写 **Proxy**。K8s：Broker Service 仅 headless/内网；用户入口为 Proxy。SDK/`ServiceURL` **只指向 Proxy**。Proxy 在 `OM_METRICS_ADDR`（默认 `:9090`）暴露 Prometheus `/metrics`（连接数、Lookup、上游失败、花名册/分区探测失败）；应用不刮此口。Send / BatchSend / Message 的消息头（`partitionKey` / `orderingKey` / `properties`）透传，不解析业务消息体。
 
 ## 10. 文档关系修正
 

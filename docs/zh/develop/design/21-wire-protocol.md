@@ -38,7 +38,7 @@ magic     = 0x4F4D  ('O''M')
 ver       = 1
 total_len = 从 header 起至帧尾的字节数（不含 magic/ver/total_len 自身 7 字节）
 header    = Protobuf `CommandHeader`（见下）
-payload   = 可选；Send/Message 为原始消息字节（或再包一层 MessageMetadata）
+payload   = 可选；Send/Message 为**业务消息体**（原始字节）。消息头在 JSON body，不塞进 payload
 ```
 
 ```text
@@ -61,11 +61,11 @@ CommandHeader {
 | Ping / Pong | 双向 | — | — |
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
 | Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
-| Send / SendReceipt / SendError | C↔B | producer_id, sequence_id；Receipt: ledger_id, entry_id, sequence_id | 消息体 |
-| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id；`messages[]` / `results[]`（每条仍一个 ledger entry） | N 段消息体按序拼接 |
+| Send / SendReceipt / SendError | C↔B | producer_id, sequence_id；可选消息头 `partitionKey` / `orderingKey` / `properties`；Receipt: ledger_id, entry_id, sequence_id | 消息体 |
+| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id；`messages[]` 每条自带消息头 + `payloadLen`；`results[]` | N 段消息体按序拼接 |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
 | Flow | C→B | consumer_id, permits | — |
-| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | 消息体 |
+| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?；**原样回传**消息头 `partitionKey` / `orderingKey` / `properties` | 消息体 |
 | Ack / AckResponse | C↔B | cumulative 或 individual 位点 | — |
 | Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 超限 → `{topic}-dlq` |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | 回 CloseProducerSuccess / CloseConsumerSuccess；缺 id 仍成功（幂等） |
@@ -102,6 +102,9 @@ Producer {
 }
 Send {
   producer_id, sequence_id
+  partitionKey?: string
+  orderingKey?: string
+  properties?: map<string,string>
   num_messages?: uint32        // entry 内多消息打包（M3，与 BatchSend 不同）
 }
 SendReceipt {
@@ -112,8 +115,16 @@ SendReceipt {
 // Client 攒批发送：一条帧 N 条业务消息 → 打进同一 ledger entry。
 BatchSend {
   producer_id
-  messages: [ { sequence_id, payload_len } ]   // N≥1；帧 payload = 各消息体按序拼接
+  partitionKey?: string        // 可选；整批同 key 时 Proxy 可用来路由
+  messages: [ {
+    sequence_id, payload_len
+    partitionKey?, orderingKey?, properties?
+  } ]   // N≥1；帧 payload = 各消息体按序拼接
 }
+// header_len 为 u16。messages[] 含 properties 后 JSON 可能超 65535：
+// 此时 header body 只留 producer_id + messagesInPayload=true，
+// payload = meta_len(u32 BE) | messages[] JSON | 各消息体拼接。
+// Broker / SDK 两种形态都要能解析。Proxy 改写 producerId，并可读取 messages[] 的 partitionKey 做路由，**不**解析业务消息体。
 BatchSendReceipt {
   producer_id
   results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // 同 lid/eid + batchIndex 0..N-1
@@ -127,13 +138,47 @@ BatchSendError {
 }
 ```
 
-**BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（`OMB1` magic + 条数 + 各 `len‖bytes`），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`。消费侧拆包按 `batchIndex` 投递 `Message`。Proxy 透传整帧、不解析 payload。与 `Send.num_messages`（单 Send 帧内打包）正交。
+**BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（见下「Ledger 内 payload」），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`；**首次写入的消息头**随该 MessageID 保留，重发不覆盖。消费侧拆包按 `batchIndex` 投递 `Message`，每条带该条消息头。Proxy 改写 id、透传消息头；不解析业务消息体。与 `Send.num_messages`（单 Send 帧内打包）正交。
 
 **为何 results 可改走 payload**：问题是 `header_len` 只有 u16，N=1000 的完整 `results[]`（每条含 lid/eid/batchIndex）会超过 65535，Broker 写不出回执，生产侧一直等。选型是保留小批次 header 形态，仅超限时把同一 JSON 数组放到 payload。放弃把 `header_len` 改成 u32（破现有帧布局）以及砍掉每条 lid/eid（改已定 schema）。代价是 Client 必须兼容两种回执位置。验收：N=32 仍走 header；N=1000 回执可编码且压测能收到 BatchSendReceipt。
 
 **已放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨；见 37）。
 
-**Ledger 内 payload 格式（N≥2）**：`magic(u32 BE)=OMB1` | `num(u32)` | 重复 `len(u32) | bytes`。单消息 / 旧 entry 仍为原始字节（无 magic）。
+**Ledger 内 payload 格式**：
+
+| 形态 | 何时写入 | 布局 |
+|---|---|---|
+| 原始字节 | 单消息且消息头为空 | 仅业务 payload（兼容旧 Client / 旧 entry） |
+| `OMB1` | N≥2 且**每条**消息头皆空 | `magic=OMB1` \| `num` \| 重复 `len\|bytes`（兼容旧 packed） |
+| `OMH1` | 单消息且消息头非空 | `magic=OMH1` \| `header_len(u32)` \| header JSON \| `payload_len(u32)` \| payload |
+| `OMB2` | N≥2 且任一条消息头非空 | `magic=OMB2` \| `num` \| 重复 `header_len\|header JSON\|payload_len\|payload` |
+
+header JSON 仅含 `partitionKey` / `orderingKey` / `properties`（缺省省略）。消费须识别四种形态；无法识别 magic 则当原始字节。重投与 DLQ **保留**原消息头与 payload。
+
+### 4.2.1 消息头与 properties（已定）
+
+业务消息 = **消息头 + payload**。帧上的 `request_id` 只关联本跳 RPC，**不是**消息头。
+
+| 字段 | 约定 |
+|---|---|
+| `partitionKey` | 可选；Proxy 分区路由键；随消息持久化并在 `Message` 投递 |
+| `orderingKey` | 可选；Key_Shared 粘性键；缺省时回退 `partitionKey`，再回退 payload 哈希 |
+| `properties` | 可选 `map<string,string>`；应用打标 / 追踪透传 |
+| 上限 | ≤64 个 key；key ≤256 字节；value ≤1024 字节；全部 key+value UTF-8 合计 ≤8192 字节；路由键 ≤1024 字节 |
+| 平台前缀 | 键名可用 `om.`（如 `om.traceparent`）；本阶段不保留其它命名空间 |
+| 非法 / 超限 | `InvalidFrame` |
+| 指标 | Prometheus **不得**把 property 值做成 label；日志可记 key 名，**禁止**记 payload |
+| 消费过滤 | 本阶段只做持久化与全链路透传；按 property 过滤不在本交付 |
+
+**路径**：SDK 写入 → Proxy 只改写 topic / producerId / consumerId，**复制**消息头 → Broker 随 ledger entry 存储 → `Message` 投递同一消息头。
+
+**为何合理**
+
+1. **问题**：流量打标、追踪、租户标识若塞进 payload，消费端与 DLQ 必须约定私有编码；`partitionKey` 若只用于当次路由，重投后丢失。  
+2. **选型**：消息头与 payload 分离，全链路透传并落盘。  
+3. **放弃**：把标识只放帧 `request_id`（跳变、不落盘）；只在 payload 内自描述（Broker/Proxy/DLQ 无法统一投递）。  
+4. **代价**：header JSON 与 ledger 信封增大；须兼容无头旧 entry。  
+5. **验收**：Send 带 properties → 消费 `Message` 带回；BatchSend 每条独立头；Proxy 转发后 Broker 仍收到 properties；DLQ / 重投不丢头。
 
 重复 `sequence_id` 行为见 [23-producer-idempotency.md](./23-producer-idempotency.md)。
 
@@ -187,7 +232,8 @@ Position { ledger_id, entry_id, batch_index? }
 | 项 | 默认（可配） |
 |---|---|
 | 单帧 `total_len` 上限 | 与 `max_message_size` + header 一致（如 5MiB） |
-| `header_len` | `u16`，JSON header ≤65535 字节；超限的 BatchSendReceipt `results[]` 改走 payload |
+| `header_len` | `u16`，JSON header ≤65535 字节；超限的 BatchSendReceipt `results[]` 改走 payload；超限的 BatchSend `messages[]` 同样改走 payload（`messagesInPayload`） |
+| 消息头 properties | ≤64 key；key≤256B；value≤1KiB；合计≤8KiB；超限 `InvalidFrame` |
 | 单连接最大 pending Send | 与 Client pending 队列对齐 |
 | 空闲超时 | 30s 无 Ping/业务 → 断开 |
 
@@ -198,6 +244,7 @@ Position { ledger_id, entry_id, batch_index? }
 - 入站帧校验 magic/ver/长度上限（防爆）。  
 - Lookup 可由 Proxy 代劳或透传；缓存 owner，见 [14](./14-proxy.md)。  
 - 转发 Send/Message **不解析业务 payload**（除限流统计可选）。  
+- 透传消息头（`partitionKey` / `orderingKey` / `properties`）；只改写 topic / `producerId` / `consumerId`。BatchSend 可读取 `messages[]`（含溢出到 payload 的 descriptors）取路由键。  
 - 上游 `NotOwner` → Proxy 可清缓存并重 Lookup 再试（次数有限），或把错误回 Client。  
 - **不**改写 `sequence_id` / `request_id`。
 
@@ -216,3 +263,4 @@ Position { ledger_id, entry_id, batch_index? }
 2. 旧 Client 连新 Server：协商失败则干净断开。  
 3. Proxy 杀连接后 Client 重连 Lookup 可恢复。  
 4. 同 sequence_id 重发（幂等开）→ 相同 MessageID Receipt。  
+5. Send / BatchSend 消息头与 properties 经 Proxy 落盘后，消费 `Message` 原样带回；旧无头 entry 投递空头。  

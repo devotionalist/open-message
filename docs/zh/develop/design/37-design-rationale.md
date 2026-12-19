@@ -170,6 +170,14 @@
 4. **代价与风险**：消费须拆 `batchIndex`；失败整 entry 重试；Key_Shared 本阶段按整 entry / 首条子消息哈希（未做 KEY_BASED 分条）；幂等混合命中 → `InvalidFrame`。  
 5. **验收**：`omstress` `OM_BATCH_*`；同 lid/eid + `batchIndex`；`OM_CONSUME=1` 条数对齐；见 21 / produce。
 
+### 8.2 消息头与 properties（打标全链路透传）
+
+1. **问题**：业务打标、追踪、租户标识若只放 payload 或 hop 级 `request_id`，消费、重投、DLQ 无法统一拿到同一组标识；`partitionKey` 若只用于当次 Proxy 路由，落盘后丢失。  
+2. **选型**：业务消息 = 消息头（`partitionKey` / `orderingKey` / `properties`）+ payload；SDK → Proxy 复制 → Broker 随 ledger 持久化 → `Message` 投递。BatchSend **每条**自带头。  
+3. **放弃**：只改 payload 私有编码；把 properties 做成 Prometheus label；本阶段做消费侧按 property 过滤。  
+4. **代价**：JSON header 与 OMH1/OMB2 信封；须兼容旧 raw / OMB1；properties 有上限，超限 `InvalidFrame`。  
+5. **验收**：见 [21 §4.2.1 / §10](./21-wire-protocol.md)；用户文档 [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md)。
+
 ---
 
 ## 9. 相关文档

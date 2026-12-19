@@ -40,6 +40,10 @@ c, err := om.Connect(ctx, om.Config{
 p, err := c.CreateProducer(ctx, "tenant/ns/topic", "my-producer", true) // 末参=幂等
 ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
 // 仅收到 Receipt（无 error）才算成功；失败见 errors-and-retries
+_, err = p.SendWithHeader(ctx, om.MessageHeader{
+  PartitionKey: "order-1",
+  Properties:   map[string]string{"tenant": "acme"},
+}, []byte("payload"))
 ```
 
 同 Owner 存活期内，开启幂等后相同 `sequence_id` 不会重复落盘（M2）。**不要**宣称崩溃切主后仍精确一次（见 [delivery-semantics](./delivery-semantics.md)）。
@@ -50,6 +54,7 @@ ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
 co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
 _ = co.Flow(ctx, 10)
 msg, err := co.Receive(ctx)
+_ = msg.Header.Properties["tenant"] // 与发送时相同的消息头
 _ = co.AckCumulative(ctx, msg)
 _ = co.Close()
 _ = p.Close()

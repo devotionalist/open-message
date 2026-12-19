@@ -38,7 +38,7 @@ magic     = 0x4F4D  ('O''M')
 ver       = 1
 total_len = byte count from header through frame end (excludes magic/ver/total_len themselves, 7 bytes)
 header    = Protobuf `CommandHeader` (below)
-payload   = optional; Send/Message are raw message bytes (or another MessageMetadata wrapper)
+payload   = optional; Send/Message carry the **business body** (raw bytes). The message header lives in the JSON body, not inside payload
 ```
 
 ```text
@@ -61,11 +61,11 @@ Impl convention: **Header Protobuf is self-describing**; `header_len` covers all
 | Ping / Pong | Bidirectional | — | — |
 | Lookup / LookupResponse | C↔B | topic → broker_url, error | — |
 | Producer / ProducerSuccess | C↔B | topic, producer_name, epoch?, enable_idempotency? | — |
-| Send / SendReceipt / SendError | C↔B | producer_id, sequence_id; Receipt: ledger_id, entry_id, sequence_id | message body |
-| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id; `messages[]` / `results[]` (still one ledger entry per message) | N payloads concatenated in order |
+| Send / SendReceipt / SendError | C↔B | producer_id, sequence_id; optional message header `partitionKey` / `orderingKey` / `properties`; Receipt: ledger_id, entry_id, sequence_id | message body |
+| BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id; each `messages[]` item carries its own header + `payloadLen`; `results[]` | N bodies concatenated in order |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest | — |
 | Flow | C→B | consumer_id, permits | — |
-| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | message body |
+| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?; **echo** message header `partitionKey` / `orderingKey` / `properties` | message body |
 | Ack / AckResponse | C↔B | cumulative or individual positions | — |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | Reply CloseProducerSuccess / CloseConsumerSuccess; missing id still succeeds (idempotent) |
 | GetLastMessageId | C↔B | topic / producer scope | — |
@@ -101,6 +101,9 @@ Producer {
 }
 Send {
   producer_id, sequence_id
+  partitionKey?: string
+  orderingKey?: string
+  properties?: map<string,string>
   num_messages?: uint32        // in-entry multi-message pack (M3; distinct from BatchSend)
 }
 SendReceipt {
@@ -111,8 +114,17 @@ SendReceipt {
 // Client-coalesced send: one frame, N business messages → one ledger entry.
 BatchSend {
   producer_id
-  messages: [ { sequence_id, payload_len } ]   // N≥1; frame payload = bodies concatenated in order
+  partitionKey?: string        // optional; Proxy may route the whole batch when all keys match
+  messages: [ {
+    sequence_id, payload_len
+    partitionKey?, orderingKey?, properties?
+  } ]   // N≥1; frame payload = bodies concatenated in order
 }
+// header_len is u16. messages[] with properties can exceed 65535 JSON bytes:
+// then the header body keeps only producer_id + messagesInPayload=true,
+// and payload = meta_len(u32 BE) | messages[] JSON | concatenated bodies.
+// Broker / SDK must parse both shapes. Proxy rewrites producerId and may read
+// messages[].partitionKey for routing; it does **not** parse business bodies.
 BatchSendReceipt {
   producer_id
   results: [ { sequence_id, ledger_id, entry_id, batch_index } ]  // same lid/eid + batchIndex 0..N-1
@@ -126,13 +138,47 @@ BatchSendError {
 }
 ```
 
-**BatchSend semantics**: Broker encodes N bodies into **one** ledger payload (`OMB1` magic + count + each `len‖bytes`), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`. Consume unpacks and delivers `Message` with `batchIndex`. Proxy forwards the whole frame without parsing payload. Orthogonal to `Send.num_messages`.
+**BatchSend semantics**: Broker encodes N messages into **one** ledger payload (see “In-ledger payload” below), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`; the **first-write message header** stays with that MessageID and a resend does not overwrite it. Consume unpacks and delivers `Message` with `batchIndex` and that item’s header. Proxy rewrites ids and copies the message header; it does not parse business bodies. Orthogonal to `Send.num_messages`.
 
 **Why results may ride in payload**: `header_len` is u16, so a full `results[]` for N=1000 (each item carrying lid/eid/batchIndex) exceeds 65535 and the Broker cannot write the receipt; producers wait forever. Small batches keep results in the header; only the overflow path puts the same JSON array in the payload. Rejected: widening `header_len` to u32 (breaks the current frame layout) and dropping per-item lid/eid (changes the decided schema). Cost: clients must accept both receipt placements. Acceptance: N=32 still uses the header; N=1000 receipts encode and stress receives BatchSendReceipt.
 
 **Rejected**: BatchSend → N×Append (message QPS barely rose; see 37).
 
-**In-ledger payload (N≥2)**: `magic(u32 BE)=OMB1` | `num(u32)` | repeated `len(u32) | bytes`. Single-message / legacy entries stay raw (no magic).
+**In-ledger payload**:
+
+| Shape | When written | Layout |
+|---|---|---|
+| Raw bytes | Single message and empty header | Business payload only (legacy Client / legacy entry) |
+| `OMB1` | N≥2 and **every** header empty | `magic=OMB1` \| `num` \| repeated `len\|bytes` (legacy packed) |
+| `OMH1` | Single message with a non-empty header | `magic=OMH1` \| `header_len(u32)` \| header JSON \| `payload_len(u32)` \| payload |
+| `OMB2` | N≥2 and any header non-empty | `magic=OMB2` \| `num` \| repeated `header_len\|header JSON\|payload_len\|payload` |
+
+Header JSON contains only `partitionKey` / `orderingKey` / `properties` (omit defaults). Consume must recognize all four shapes; unknown magic is treated as raw bytes. Redelivery and DLQ **keep** the original header and payload.
+
+### 4.2.1 Message header and properties (decided)
+
+A business message = **message header + payload**. Frame `request_id` only correlates this-hop RPC; it is **not** the message header.
+
+| Field | Rule |
+|---|---|
+| `partitionKey` | Optional; Proxy partition routing key; persisted with the message and delivered on `Message` |
+| `orderingKey` | Optional; Key_Shared sticky key; if absent, fall back to `partitionKey`, then payload hash |
+| `properties` | Optional `map<string,string>`; app tags / trace pass-through |
+| Limits | ≤64 keys; key ≤256 bytes; value ≤1024 bytes; UTF-8 key+value total ≤8192 bytes; routing key ≤1024 bytes |
+| Platform prefix | Keys may use `om.` (e.g. `om.traceparent`); no other namespace is reserved in this land |
+| Invalid / oversize | `InvalidFrame` |
+| Metrics | Prometheus **must not** use property values as labels; logs may name keys and **must not** log payload |
+| Consume filter | This land is persist + full-path pass-through; filter-by-property is out of scope |
+
+**Path**: SDK writes → Proxy rewrites only topic / producerId / consumerId and **copies** the header → Broker stores with the ledger entry → `Message` delivers the same header.
+
+**Why this is sound**
+
+1. **Problem**: Traffic tags, traces, and tenant ids stuffed into payload force private encodings on consume and DLQ; a `partitionKey` used only for this-hop routing is lost on redelivery.  
+2. **Choice**: Keep header separate from payload, persist it, and pass it end to end.  
+3. **Rejected**: Putting identifiers only on frame `request_id` (hop-local, not durable); self-describing payload only (Broker/Proxy/DLQ cannot deliver a uniform header).  
+4. **Cost**: Larger header JSON and ledger envelopes; must stay compatible with header-less legacy entries.  
+5. **Acceptance**: Send with properties → consume `Message` returns them; BatchSend keeps per-message headers; after Proxy forward the Broker still sees properties; DLQ / redelivery keep the header.
 
 Duplicate `sequence_id` behavior: [23-producer-idempotency.md](./23-producer-idempotency.md).
 
@@ -186,7 +232,8 @@ Dispatch semantics authority: [18-dispatch-modes.md](./18-dispatch-modes.md).
 | Item | Default (configurable) |
 |---|---|
 | Per-frame `total_len` cap | Align with `max_message_size` + header (e.g. 5MiB) |
-| `header_len` | `u16`; JSON header ≤65535 bytes; oversized BatchSendReceipt `results[]` move to payload |
+| `header_len` | `u16`; JSON header ≤65535 bytes; oversized BatchSendReceipt `results[]` move to payload; oversized BatchSend `messages[]` likewise move to payload (`messagesInPayload`) |
+| Message-header properties | ≤64 keys; key≤256B; value≤1KiB; total≤8KiB; oversize → `InvalidFrame` |
 | Max pending Send per connection | Align with Client pending queue |
 | Idle timeout | 30s without Ping/traffic → disconnect |
 
@@ -197,6 +244,7 @@ Over limit: `InvalidFrame` or disconnect, anti-explosion.
 - Inbound frame validate magic/ver/length cap (anti-explosion).  
 - Lookup may be done by Proxy or passthrough; cache owner, see [14](./14-proxy.md).  
 - Forward Send/Message **without parsing business payload** (except optional rate-limit stats).  
+- Copy the message header (`partitionKey` / `orderingKey` / `properties`); rewrite only topic / `producerId` / `consumerId`. BatchSend may read `messages[]` (including descriptors spilled to payload) for the routing key.  
 - Upstream `NotOwner` → Proxy may clear cache, re-Lookup and retry (bounded), or return error to Client.  
 - **Does not** rewrite `sequence_id` / `request_id`.
 
@@ -215,3 +263,4 @@ Over limit: `InvalidFrame` or disconnect, anti-explosion.
 2. Old Client to new Server: negotiation failure → clean disconnect.  
 3. After Proxy kills connection, Client reconnect Lookup recovers.  
 4. Same sequence_id resend (idempotency on) → same MessageID Receipt.  
+5. Send / BatchSend headers and properties persist through Proxy; consume `Message` returns them; legacy header-less entries deliver an empty header.  
