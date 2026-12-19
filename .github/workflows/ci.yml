@@ -32,4 +32,4 @@ jobs:
       - name: Test
         run: cargo test -p om-wire -p om-broker -p om-proxy -p om-admin -p om-metadata -p om-ol -p om-tests -- --test-threads=4
       - name: Build bins
-        run: cargo build -p broker -p proxy -p faultdrill -p omexample -p omstress -p omscenario
+        run: cargo build -p broker -p proxy -p faultdrill -p omctl -p omexample -p omstress -p omscenario

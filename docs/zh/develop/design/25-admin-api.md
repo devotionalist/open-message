@@ -99,11 +99,11 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 
 ## 7. Ops CLI（`omctl`）
 
-脚本与值班用的 Admin 客户端；只打已发布 Admin HTTP。独立仓 `open-message-omctl`，依赖本仓 `om-admin`，目标是 Broker Admin 地址。
+脚本与值班用的 Admin 客户端；只打已发布 Admin HTTP。本仓工具 crate `bins/omctl`，依赖 `om-admin`，目标是 Broker Admin 地址。
 
 | 项 | 约定 |
 |---|---|
-| 二进制 | `omctl`（兄弟仓 `open-message-omctl`） |
+| 二进制 | `omctl`（`bins/omctl`） |
 | 目标 | `--admin` 或 `OM_ADMIN_URL`，默认 `http://127.0.0.1:8080` |
 | 鉴权 | `--token` 或 `AUTH_TOKEN`，Bearer 与 Broker 相同 |
 | 输出 | `--output json`（默认）或 `text`；非 2xx 打印 body 并以非零退出 |

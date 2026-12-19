@@ -104,7 +104,7 @@
 
 - Topic / 队列语义；订阅 **Exclusive · Failover · Shared · Key_Shared**（按里程碑）
 - 官方 SDK：**Go** / **Rust**（Produce · Consume · Ack；默认可重试码集对齐）
-- 多租户与配额：tenant / namespace；Broker Admin HTTP + 兄弟仓 `omctl`；stats / metrics
+- 多租户与配额：tenant / namespace；Broker Admin HTTP + `omctl`；stats / metrics
 
 ---
 
@@ -114,7 +114,7 @@
 |---|---|
 | `broker` | Oxia Meta + OM 协议 + Admin + open-ledger Client |
 | `proxy` | 生产入口；多 Broker bootstrap |
-| `omctl` | 兄弟仓；经 `om-admin` 调用 Broker Admin HTTP（[25 §7](./docs/zh/develop/design/25-admin-api.md)） |
+| `omctl` | 运维 CLI；经 `om-admin` 调用 Broker Admin HTTP（[25 §7](./docs/zh/develop/design/25-admin-api.md)） |
 | `faultdrill` | Admin Drain 演练 |
 | `omexample` / `omstress` | 验收示例 / 压测 |
 
@@ -141,7 +141,7 @@ OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
 
 ## 构建与运行
 
-依赖：sibling checkout [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust)。`omctl` 在兄弟仓，path 依赖本仓 `om-admin`。
+依赖：sibling checkout [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust)。
 
 ```bash
 cargo build --release

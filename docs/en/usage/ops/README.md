@@ -11,10 +11,9 @@ Local test topology (not production): [local K8s](../../zh/test/deploy/local-k8s
 Scripts and on-call use published Admin HTTP ([Admin API](../../zh/develop/design/25-admin-api.md) §7). Apps / SDKs **still dial Proxy only**.
 
 ```bash
-# sibling: ../open-message-omctl  (path-depends on ../open-message/crates/om-admin)
-(cd ../open-message-omctl && cargo run -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health)
-(cd ../open-message-omctl && cargo run -- brokers)
-(cd ../open-message-omctl && cargo run -- namespaces create public default --min-bookies 3)
+cargo run -p omctl -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
+cargo run -p omctl -- brokers
+cargo run -p omctl -- namespaces create public default --min-bookies 3
 # --output json is the default; non-2xx exits non-zero
 
 # K8s: port-forward Broker Admin, then run omctl

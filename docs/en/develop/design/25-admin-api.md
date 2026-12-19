@@ -99,11 +99,11 @@ Cross-broker Load / automatic orphan reconcile remain later milestones. Automati
 
 ## 7. Ops CLI (`omctl`)
 
-Scriptable Admin client for on-call and automation. Speaks only published Admin HTTP. Lives in sibling repo `open-message-omctl`, depends on this repo's `om-admin`, and targets Broker Admin bases.
+Scriptable Admin client for on-call and automation. Speaks only published Admin HTTP. In-repo tool crate `bins/omctl`, depends on `om-admin`, and targets Broker Admin bases.
 
 | Item | Convention |
 |---|---|
-| Binary | `omctl` (sibling repo `open-message-omctl`) |
+| Binary | `omctl` (`bins/omctl`) |
 | Target | `--admin` or `OM_ADMIN_URL`, default `http://127.0.0.1:8080` |
 | Auth | `--token` or `AUTH_TOKEN`, same Bearer as Broker |
 | Output | `--output json` (default) or `text`; non-2xx prints the body and exits non-zero |

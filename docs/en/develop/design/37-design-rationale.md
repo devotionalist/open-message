@@ -126,7 +126,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | **SDK** | Users self-write retries, error-prone | Default retry + idempotency fields | Bare protocol as default |
 | **Admin/LoadManager** | Can only kill process to migrate | Controlled Unload/density; **Admin HTTP hosted only on Broker** | SSH-edit Meta; standalone Admin service that proxies back to Broker |
 | **`om-admin` contract crate** | Proxy/CLI each copy paths and drift | Path/JSON/query published in one place; Broker implements, others consume; crate is not a cluster service | Clients depending on `om-broker` internals; treating the crate as a standalone Admin process |
-| **`omctl`** | On-call can only hand-write curl; scripts stay unstable | Script client of published Admin; separate repo targeting Broker Admin | CLI writes Meta directly; move the Admin service off Broker |
+| **`omctl`** | On-call can only hand-write curl; scripts stay unstable | Script client of published Admin; in-repo tool crate targeting Broker Admin | CLI writes Meta directly; move the Admin service off Broker |
 
 ---
 

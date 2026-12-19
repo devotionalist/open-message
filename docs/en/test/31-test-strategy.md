@@ -227,7 +227,7 @@ Matrix includes P0 boundaries (AuthFailed, send-without-Producer, mode conflict,
 | Exclusive / Failover / Shared / Key_Shared / Nack | **required** full omscenario modes (part of stress) | post-fault matrix smoke (in gate) | post-scale matrix smoke (in gate) |
 | Ping/Pong | long-lived sessions (stress/fault) | same | same |
 
-Admin HTTP is **not** the SDK customer plane; out of this gate (O* / Admin drills). This repo's `om-admin` unit tests freeze paths. `omctl` builds in a sibling repo, depends on that contract, and targets Broker Admin bases.
+Admin HTTP is **not** the SDK customer plane; out of this gate (O* / Admin drills). This repo's `om-admin` unit tests freeze paths. `omctl` builds in this repo, depends on that contract, and targets Broker Admin bases.
 
 ---
 

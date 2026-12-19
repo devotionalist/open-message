@@ -11,10 +11,9 @@
 脚本与值班走已发布 Admin HTTP（[Admin API](../../develop/design/25-admin-api.md) §7）。应用 / SDK **仍只拨 Proxy**。
 
 ```bash
-# sibling: ../open-message-omctl  （path 依赖 ../open-message/crates/om-admin）
-(cd ../open-message-omctl && cargo run -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health)
-(cd ../open-message-omctl && cargo run -- brokers)
-(cd ../open-message-omctl && cargo run -- namespaces create public default --min-bookies 3)
+cargo run -p omctl -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
+cargo run -p omctl -- brokers
+cargo run -p omctl -- namespaces create public default --min-bookies 3
 # --output json 为默认；非 2xx 非零退出
 
 # K8s：先把 Broker Admin 转到本机，再打 omctl

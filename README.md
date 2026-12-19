@@ -104,7 +104,7 @@ Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/develop/design/32-op
 
 - Topic / queue semantics; subscriptions: **Exclusive · Failover · Shared · Key_Shared** (by milestone)
 - Official SDKs: **Go** / **Rust** (Produce · Consume · Ack; the default retryable error set is aligned)
-- Multi-tenancy and quotas: tenant / namespace; Broker Admin HTTP + sibling `omctl`; stats / metrics
+- Multi-tenancy and quotas: tenant / namespace; Broker Admin HTTP + `omctl`; stats / metrics
 
 ---
 
@@ -114,7 +114,7 @@ Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/develop/design/32-op
 |---|---|
 | `broker` | Oxia Meta + OM protocol + Admin + open-ledger Client |
 | `proxy` | Produce entry point; multi-Broker bootstrap |
-| `omctl` | Sibling repo; ops CLI over Broker Admin HTTP via `om-admin` ([25 §7](./docs/en/develop/design/25-admin-api.md)) |
+| `omctl` | Ops CLI over Broker Admin HTTP via `om-admin` ([25 §7](./docs/en/develop/design/25-admin-api.md)) |
 | `faultdrill` | Admin Drain drill |
 | `omexample` / `omstress` | Acceptance example / stress test |
 
@@ -141,7 +141,7 @@ OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
 
 ## Build and Run
 
-Requires a sibling checkout of [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust). `omctl` lives in a sibling repo and path-depends on this tree's `om-admin`.
+Requires a sibling checkout of [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust).
 
 ```bash
 cargo build --release
