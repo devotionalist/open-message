@@ -552,7 +552,7 @@ flowchart TB
 | **Owner / Standby** | 单写 / 热备预热 | 双主成功写；跳过 Fence | 见 [35](./design/35-component-roles.md) §2 |
 | **Bookie / AR** | 存字节 / 补副本 | 解释 topic；写 OM Meta | OL |
 | **MetadataStore** | 分片 KV；Oxia（生产）/ memory（单测）；异 key Cas | 存消息；全表扫描 Lookup | Oxia |
-| **Admin / LoadManager** | Unload、策略、半自动迁主 | 绕过 CAS 假迁主；搬历史消息体 | 见 25 / 05 / 35 §6 |
+| **Admin / LoadManager** | Unload、策略、半自动迁主；**Admin HTTP 只挂 Broker 进程** | 绕过 CAS 假迁主；搬历史消息体；单独 Admin 服务 | 见 25 / 05 / 35 §6 |
 
 产品边界外 / 远期另章：Functions、IO、SQL、跨 topic 事务、Geo。  
 下列为 **分期交付（非砍项）**：LoadManager **半自动（M2 退出条件）** / 自动 split（M3）、open-ledger AutoRecovery 集成验收、Tiered offload、双 Meta 对账（[design/27](./design/27-dual-meta-ops.md)）。  

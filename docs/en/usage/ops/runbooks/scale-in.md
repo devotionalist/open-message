@@ -17,7 +17,7 @@ kubectl -n open-message exec broker-0 -- wget -qO- \
 4. `kubectl -n open-message scale statefulset/broker --replicas=N` (N≥min).  
 5. Verify no rogue owners; traffic recovers.
 
-Planned Bookie scale-in: after AR completes and nodes are gone, on each Broker (or via Console):
+Planned Bookie scale-in: after AR completes and nodes are gone, on each Broker (or via `omctl`):
 
 ```bash
 kubectl -n open-message exec broker-0 -- wget -qO- \

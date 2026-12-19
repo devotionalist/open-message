@@ -6,7 +6,7 @@ members = [
     "crates/om-ol",
     "crates/om-broker",
     "crates/om-proxy",
-    "crates/om-console",
+    "crates/om-admin",
     "crates/om-tests",
     "bins/broker",
     "bins/proxy",
@@ -14,7 +14,6 @@ members = [
     "bins/omexample",
     "bins/omstress",
     "bins/omscenario",
-    "bins/om-console",
 ]
 default-members = [
     "bins/broker",
@@ -23,7 +22,6 @@ default-members = [
     "bins/omexample",
     "bins/omstress",
     "bins/omscenario",
-    "bins/om-console",
 ]
 
 [workspace.package]
@@ -38,7 +36,7 @@ om-metadata = { path = "crates/om-metadata" }
 om-ol = { path = "crates/om-ol" }
 om-broker = { path = "crates/om-broker" }
 om-proxy = { path = "crates/om-proxy" }
-om-console = { path = "crates/om-console" }
+om-admin = { path = "crates/om-admin" }
 # Same tree as https://github.com/devotionalist/open-ledger-client-rust (rev f4092df).
 # Prefer sibling checkout for local/Docker builds; CI may substitute a git source.
 open-ledger-client = { path = "../open-ledger-client-rust" }

@@ -100,7 +100,7 @@ sequenceDiagram
 | 分区 / Owner | Proxy 内完成；Client 不感知 Broker 地址 |
 | 网络 | Client ↔ Proxy；Proxy ↔ Broker（内网） |
 | 扩 Broker / 加分区 | Client 无感 |
-| Admin HTTP | 运维面（Console/BFF）；**不是**消息数据面入口 |
+| Admin HTTP | Broker 本机运维面（`omctl` / CI）；**不是**消息数据面入口 |
 | 单测 / CI | 可用 loopback 假 Broker 夹具；**不**构成对用户开放的直连模式 |
 
 **已定**：取消「直连 Broker」产品双模式。

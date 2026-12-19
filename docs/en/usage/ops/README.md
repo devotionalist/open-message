@@ -6,20 +6,19 @@ Category: **Usage** (on-call). Hub: [README.md](../../zh/README.md).
 Design requirements: [operations spec](../../zh/develop/design/32-operations.md).  
 Local test topology (not production): [local K8s](../../zh/test/deploy/local-k8s.md).
 
-## Console (topology + Admin)
+## Ops CLI (`omctl`)
 
-Local ops Web entry (capabilities: [Admin API](../../zh/develop/design/25-admin-api.md)):
+Scripts and on-call use published Admin HTTP ([Admin API](../../zh/develop/design/25-admin-api.md) §7). Apps / SDKs **still dial Proxy only**.
 
 ```bash
-# Local: build SPA then start BFF (default :8090)
-(cd web/console && npm ci && npm run build)
-cargo run -p console
-# Env: METADATA_* / OXIA_*, OM_CONSOLE_BROKER_ADMIN, optional OM_CONSOLE_TOKEN / PROXY_URLS / BOOKIE_ADDRS
+# sibling: ../open-message-omctl  (path-depends on ../open-message/crates/om-admin)
+(cd ../open-message-omctl && cargo run -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health)
+(cd ../open-message-omctl && cargo run -- brokers)
+(cd ../open-message-omctl && cargo run -- namespaces create public default --min-bookies 3)
+# --output json is the default; non-2xx exits non-zero
 
-# K8s (via ./scripts/k8s-up.sh): deploy/k8s/console.yaml
-kubectl -n open-message port-forward svc/console 8090:8090
-# Open http://127.0.0.1:8090
-# Local manifests omit OM_CONSOLE_TOKEN (Browser→BFF open); Broker Admin uses OM_CONSOLE_UPSTREAM_TOKEN=dev-token
+# K8s: port-forward Broker Admin, then run omctl
+kubectl -n open-message port-forward svc/broker 8080:8080
 ```
 
 ## Runbook index

@@ -107,5 +107,5 @@ RTO：秒～数十秒级（Recover 链尾 ledger + 加载热 topic）。
 | 密度告警 | **已实现**：topic 密度 + 半自动 unload 告警 |
 | 半自动 Unload | **已实现**：renew 环内若超 `MAX_BUNDLES_PER_BROKER` 或 `local > cluster_min+1`（带冷却）Unload 一个 bundle |
 | LoadManager↔Broker 控制面 | **已做（Admin HTTP 转发）**：`POST .../load?broker=` → 查 NodeStore `admin_http` → 对端本地 `/load`（`X-OM-Load-Forwarded` 防环）；**不**引入专用 gRPC |
-| Console hop | 按拓扑 `owned` 选最闲 + 409 `preferredBroker` 重试 |
+| Topic PUT hop | 非 least-loaded 返回 409 `preferredBroker`；调用方可 hop 重试 |
 | 分区元数据 | **已实现**：`part/` Meta；`PUT/GET .../partitions`；SDK 自动发现 N（Go/Rust） |

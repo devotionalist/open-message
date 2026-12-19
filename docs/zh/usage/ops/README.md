@@ -6,20 +6,19 @@
 设计要求见 [运维规格](../../develop/design/32-operations.md)。  
 本地测试拓扑（非生产）：[本地 K8s](../../test/deploy/local-k8s.md)。
 
-## Console（拓扑 + Admin）
+## Ops CLI（`omctl`）
 
-本地运维 Web 入口（能力说明见 [Admin API](../../develop/design/25-admin-api.md)）：
+脚本与值班走已发布 Admin HTTP（[Admin API](../../develop/design/25-admin-api.md) §7）。应用 / SDK **仍只拨 Proxy**。
 
 ```bash
-# 本地：构建 SPA 后启动 BFF（默认 :8090）
-(cd web/console && npm ci && npm run build)
-cargo run -p console
-# 环境：METADATA_* / OXIA_*、OM_CONSOLE_BROKER_ADMIN、可选 OM_CONSOLE_TOKEN / PROXY_URLS / BOOKIE_ADDRS
+# sibling: ../open-message-omctl  （path 依赖 ../open-message/crates/om-admin）
+(cd ../open-message-omctl && cargo run -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health)
+(cd ../open-message-omctl && cargo run -- brokers)
+(cd ../open-message-omctl && cargo run -- namespaces create public default --min-bookies 3)
+# --output json 为默认；非 2xx 非零退出
 
-# K8s（随 ./scripts/k8s-up.sh）：deploy/k8s/console.yaml
-kubectl -n open-message port-forward svc/console 8090:8090
-# 浏览器打开 http://127.0.0.1:8090
-# 本地清单不设 OM_CONSOLE_TOKEN（Browser→BFF 免登）；Broker Admin 靠 OM_CONSOLE_UPSTREAM_TOKEN=dev-token
+# K8s：先把 Broker Admin 转到本机，再打 omctl
+kubectl -n open-message port-forward svc/broker 8080:8080
 ```
 
 ## Runbook 目录

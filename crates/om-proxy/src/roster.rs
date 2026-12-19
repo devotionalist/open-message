@@ -17,14 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::lookup_host;
 
-/// Admin JSON / path tokens (aligned with `om_broker::keys`).
-mod admin {
-    pub const PATH_BROKERS: &str = "/admin/v1/brokers";
-    pub const ADDR: &str = "addr";
-    pub const STATUS: &str = "status";
+/// NodeStore status value kept when filtering Serving brokers.
+mod node_status {
     pub const SERVING: &str = "Serving";
-    pub const AUTHORIZATION: &str = "Authorization";
-    pub const BEARER_PREFIX: &str = "Bearer ";
 }
 
 /// Live bootstrap addresses used by [`crate::Proxy::dial_bootstrap`].
@@ -172,12 +167,12 @@ async fn fetch_serving_addrs(
         admin_base_from_om(om_addr, admin_port)
             .ok_or_else(|| anyhow::anyhow!("bad om addr {om_addr}"))?
     };
-    let url = format!("{base}{}", admin::PATH_BROKERS);
+    let url = om_admin::join(&base, om_admin::paths::BROKERS);
     let mut req = http.get(&url);
     if !auth_token.is_empty() {
         req = req.header(
-            admin::AUTHORIZATION,
-            format!("{}{auth_token}", admin::BEARER_PREFIX),
+            om_admin::admin::AUTHORIZATION,
+            format!("{}{auth_token}", om_admin::admin::BEARER_PREFIX),
         );
     }
     let body = req.send().await?.error_for_status()?.text().await?;
@@ -188,13 +183,13 @@ async fn fetch_serving_addrs(
     let mut out = Vec::new();
     for row in arr {
         let status = row
-            .get(admin::STATUS)
+            .get(om_admin::stats::STATUS)
             .and_then(|x| x.as_str())
             .unwrap_or("");
-        if status != admin::SERVING {
+        if status != node_status::SERVING {
             continue;
         }
-        if let Some(addr) = row.get(admin::ADDR).and_then(|x| x.as_str()) {
+        if let Some(addr) = row.get(om_admin::stats::ADDR).and_then(|x| x.as_str()) {
             if !addr.is_empty() {
                 out.push(addr.to_string());
             }
@@ -281,11 +276,7 @@ mod tests {
 
     #[test]
     fn empty_publish_keeps_prior() {
-        let r = BrokerRoster::new(
-            vec!["127.0.0.1:6651".into()],
-            String::new(),
-            8080,
-        );
+        let r = BrokerRoster::new(vec!["127.0.0.1:6651".into()], String::new(), 8080);
         r.publish(BTreeSet::new());
         assert_eq!(r.snapshot(), vec!["127.0.0.1:6651".to_string()]);
     }

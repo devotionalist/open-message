@@ -17,7 +17,7 @@ kubectl -n open-message exec broker-0 -- wget -qO- \
 4. `kubectl -n open-message scale statefulset/broker --replicas=N`（N≥min）。  
 5. 验证无野主、流量恢复。
 
-Bookie 计划内缩容：AR 完成并下线后，对各 Broker（或经 Console）执行：
+Bookie 计划内缩容：AR 完成并下线后，对各 Broker（或经 `omctl`）执行：
 
 ```bash
 kubectl -n open-message exec broker-0 -- wget -qO- \

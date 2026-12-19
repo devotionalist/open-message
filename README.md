@@ -54,8 +54,6 @@ Concurrency scales approximately linearly with resources: adding nodes raises pa
 | **Bookie** | Register; new ledgers/fragments land on the new node | Remove from candidates + AutoRecovery; does not rely on moving CLOSED data |
 | **Meta (Oxia)** | Add shards / replicas | ErrRetry allowed within the window; pretending failover completed is forbidden |
 | **Proxy** | Add replicas + entry LB; **same service URL** | Remove replicas; unacknowledged Sends recover via retry |
-| **Console** | Add replicas | Update `OM_CONSOLE_BROKER_ADMIN`, then roll |
-
 - Clients handle `NotOwner` / `Timeout` / disconnects with **Lookup → switch backend → bounded backoff retry** (Go / Rust SDK)
 - **Must** use Proxy as the sole entry; apps **must not** dial Broker data plane
 - Runbooks: [Scale out](./docs/en/usage/ops/runbooks/scale-out.md) · [Scale in](./docs/en/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/en/usage/ops/runbooks/broker-drain-unload.md)
@@ -106,7 +104,7 @@ Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/develop/design/32-op
 
 - Topic / queue semantics; subscriptions: **Exclusive · Failover · Shared · Key_Shared** (by milestone)
 - Official SDKs: **Go** / **Rust** (Produce · Consume · Ack; the default retryable error set is aligned)
-- Multi-tenancy and quotas: tenant / namespace; Admin HTTP + Console; stats / metrics
+- Multi-tenancy and quotas: tenant / namespace; Broker Admin HTTP + sibling `omctl`; stats / metrics
 
 ---
 
@@ -116,7 +114,7 @@ Drills: `faultdrill`, local K8s fault drill ([32](./docs/en/develop/design/32-op
 |---|---|
 | `broker` | Oxia Meta + OM protocol + Admin + open-ledger Client |
 | `proxy` | Produce entry point; multi-Broker bootstrap |
-| `om-console` | Operations console (topology + Admin BFF; [25 §6](./docs/en/develop/design/25-admin-api.md)) |
+| `omctl` | Sibling repo; ops CLI over Broker Admin HTTP via `om-admin` ([25 §7](./docs/en/develop/design/25-admin-api.md)) |
 | `faultdrill` | Admin Drain drill |
 | `omexample` / `omstress` | Acceptance example / stress test |
 
@@ -143,7 +141,7 @@ OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
 
 ## Build and Run
 
-Requires a sibling checkout of [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust).
+Requires a sibling checkout of [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust). `omctl` lives in a sibling repo and path-depends on this tree's `om-admin`.
 
 ```bash
 cargo build --release

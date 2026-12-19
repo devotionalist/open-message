@@ -30,16 +30,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
       - name: Test
-        run: cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-console -p om-tests -- --test-threads=4
+        run: cargo test -p om-wire -p om-broker -p om-proxy -p om-admin -p om-metadata -p om-ol -p om-tests -- --test-threads=4
       - name: Build bins
-        run: cargo build -p broker -p proxy -p faultdrill -p omexample -p omstress -p omscenario -p om-console
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: open-message/web/console/package-lock.json
-      - name: Build console SPA
-        working-directory: open-message/web/console
-        run: |
-          npm ci
-          npm run build
+        run: cargo build -p broker -p proxy -p faultdrill -p omexample -p omstress -p omscenario

@@ -125,8 +125,9 @@
 | **Dispatcher** | 四模式无法统一 | 同日志多订阅语义 | 每模式一份存储 |
 | **Dispatcher per subscription**（非 per topic） | 多 sub 无法独立积压/模式；Exclusive busy 误伤整 topic | 一份 ML × N cursor；对齐 Pulsar PersistentSubscription；mode 固定在 sub 创建 | Topic 级单 Dispatcher（实现捷径，语义错误） |
 | **SDK** | 用户自写重试易错 | 默认重试+幂等字段 | 裸协议当默认 |
-| **Admin/LoadManager** | 只能杀进程迁主 | 受控 Unload/密度 | SSH 改 Meta |
-| **Console BFF + SPA** | 运维直连多 Broker Admin（CORS/token 散落）；或嵌进单 Broker 只见局部 | 聚合 Meta+Admin 画拓扑；统一反代；缺口显式 | 浏览器直连各 Admin；嵌进 Broker 冒充全集群面；编造未实现 API |
+| **Admin/LoadManager** | 只能杀进程迁主 | 受控 Unload/密度；**Admin HTTP 只挂 Broker** | SSH 改 Meta；独立 Admin 服务再反代回 Broker |
+| **`om-admin` 合同 crate** | Proxy/CLI 各抄一份路径，改一处漏一处 | 路径/JSON/query 只在一处发布；Broker 实现、其余只消费；crate 不是集群服务 | 各客户端依赖 `om-broker` 内部；把 crate 当成独立 Admin 进程 |
+| **`omctl`** | 值班只能手写 curl；脚本不稳定 | 已发布 Admin 的脚本客户端；独立仓，目标 Broker Admin | CLI 直写 Meta；把 Admin 服务从 Broker 拆走 |
 
 ---
 

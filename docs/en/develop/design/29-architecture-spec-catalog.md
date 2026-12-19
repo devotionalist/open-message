@@ -56,6 +56,7 @@ Architects must day-to-day obey: **00 three hard constraints + architecture deli
 | Dual-Meta ops blind spots | Reconcile + per-face faults | Full-ref export; C13–C15; runbook | 27, 32 |
 | Blast radius too large | LoadManager M2 bar | Semi-auto Unload + density caps | 05 |
 | New ledgers overload survivors after multi-bookie loss | Create writable floor | writable ≥ max(E, min_bookies, high-water ratio); OPEN ledgers keep writing while Qa holds | 07, 20 |
+| Ops can only hand-write curl | Admin HTTP as published contract; **service only on Broker** | `om-admin` freezes paths (contract crate, not a service); `omctl` / Proxy only consume the contract and target Broker Admin | 25, 35 |
 | HA narrative only, cannot on-call | Ops specs + Runbook gates | Detect→isolate→recover; alerts must link handbooks; no handbook ⇒ no production-HA claim | 32, ops/ |
 | Integration requires reading internal design | Customer usage specs + user docs | Send/receive possible from docs/user+SDK alone; forbid fake exactly-once | 33, user/ |
 

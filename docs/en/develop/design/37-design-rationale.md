@@ -124,8 +124,9 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | **Ownership/Index/Cursor Store** | State dies with process | External, movable, shardable | Broker-local authoritative disk |
 | **Dispatcher** | Four modes cannot unify | Multi-subscription semantics on one log | Separate storage per mode |
 | **SDK** | Users self-write retries, error-prone | Default retry + idempotency fields | Bare protocol as default |
-| **Admin/LoadManager** | Can only kill process to migrate | Controlled Unload/density | SSH-edit Meta |
-| **Console BFF + SPA** | Ops dial many Broker Admins (CORS/token sprawl); or embed in one Broker and see only a slice | Aggregate Meta+Admin for topology; unified proxy; gaps explicit | Browser direct to each Admin; embed in Broker pretending cluster-wide; invent unimplemented APIs |
+| **Admin/LoadManager** | Can only kill process to migrate | Controlled Unload/density; **Admin HTTP hosted only on Broker** | SSH-edit Meta; standalone Admin service that proxies back to Broker |
+| **`om-admin` contract crate** | Proxy/CLI each copy paths and drift | Path/JSON/query published in one place; Broker implements, others consume; crate is not a cluster service | Clients depending on `om-broker` internals; treating the crate as a standalone Admin process |
+| **`omctl`** | On-call can only hand-write curl; scripts stay unstable | Script client of published Admin; separate repo targeting Broker Admin | CLI writes Meta directly; move the Admin service off Broker |
 
 ---
 

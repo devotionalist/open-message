@@ -32,7 +32,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 
 | 项 | 要求 |
 |---|---|
-| 组件清单 | Proxy、Broker、openledgerd、AR sidecar、OM Meta（Oxia/OpenKV）、OL Meta（可同集群不同前缀）、可选 Admin |
+| 组件清单 | Proxy、Broker（含本机 Admin HTTP）、openledgerd、AR sidecar、OM Meta（Oxia/OpenKV）、OL Meta（可同集群不同前缀）、运维 CLI `omctl` |
 | 镜像/版本 | 发布说明含 OM↔OL 兼容矩阵 |
 | 存储 | Bookie/Meta 需要持久卷；Broker **无**消息权威盘 |
 | 网络 | Broker↔Bookie、Broker↔Meta、Client↔Proxy；端口约定 |

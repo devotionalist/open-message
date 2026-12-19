@@ -584,7 +584,10 @@ async fn topic_put(
         );
     }
     if let Some(topic) = path.strip_suffix(paths::TOPIC_SCHEMA_SUFFIX) {
-        let type_name = q.get(admin::TYPE).map(|s| s.as_str()).unwrap_or("Bytes");
+        let type_name = q
+            .get(admin::TYPE)
+            .map(|s| s.as_str())
+            .unwrap_or(admin::SCHEMA_TYPE_BYTES);
         let data = q.get(admin::DATA).map(|s| s.as_str()).unwrap_or("");
         return match b.put_topic_schema(topic, type_name, data).await {
             Ok(version) => (

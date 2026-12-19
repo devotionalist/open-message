@@ -9,19 +9,25 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 | Q | A |
 |---|---|
 | Problem | Ops/CI need controlled Unload and topic create; cannot SSH-edit Meta |
-| Choice | Separate **HTTP Admin**; LoadManager↔Broker uses Admin HTTP forward (aligned with [05](./05-routing-bundle.md)); auth independent |
-| Rejected | Admin on Client hot-path frames; only change local map pretending ownership moved; **dedicated LoadManager gRPC** |
-| Cost | Extra API surface |
+| Choice | **Admin HTTP service lives only on the Broker process** (`ADMIN_ADDR`); separate from Client hot-path frames; LoadManager↔Broker uses Admin HTTP forward (aligned with [05](./05-routing-bundle.md)); auth independent. `crates/om-admin` publishes the contract and client only — **not** a cluster service |
+| Rejected | Admin on Client hot-path frames; only change local map pretending ownership moved; **dedicated LoadManager gRPC**; a standalone Admin service for `omctl` / Proxy (Unload/drain/local stats still have to run on Broker; extra hop with no new authority) |
+| Cost | Extra API surface; ops must reach each Broker Admin |
 | Acceptance | After Unload old owner rejects writes; no token → reject |
 
 ## 1. Channels
 
 | Channel | Use |
 |---|---|
-| HTTP Admin (Broker or standalone admin) | Ops, CI, console, load forward |
+| HTTP Admin (**Broker process only**) | Ops, CI, `omctl`, load forward |
 | Client / Bookie hot path | **Not** Admin; see [21](./21-wire-protocol.md), OL `bookie-wire` |
 
+**Decided**: there is no separate Admin process in the cluster. Each Broker serves local Admin HTTP on `ADMIN_ADDR`; cross-broker Load is forwarded to the peer Broker Admin. `omctl` / Proxy / CI all target Broker Admin bases.
+
 **Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token). Meta (Oxia) protocols are unchanged.
+
+**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; Admin is not a message entry.
+
+Changing a path or field name is an ops-contract break and must update `om-admin`, Broker, Proxy, `omctl`, and this chapter together.
 
 ## 2. Resource surface (minimal set)
 
@@ -54,7 +60,7 @@ Unload/Load **must** go through Ownership CAS + epoch; Admin must not “only ch
 | Phase | Deliverable |
 |---|---|
 | M1 | unload/load, topic CRUD minimal HTTP |
-| M2 | stats, quota, orphan/MarkOrphan, **bundle density**, LoadManager RPC |
+| M2 | stats, quota, orphan/MarkOrphan, **bundle density**, LoadManager HTTP forward |
 | M3 | offload trigger, Standby assign/promote query |
 
 ## 5. Acceptance
@@ -65,32 +71,9 @@ Unload/Load **must** go through Ownership CAS + epoch; Admin must not “only ch
 
 ---
 
-## 6. Console (Web UI + BFF)
+## 6. Implemented vs §2
 
-Human topology view and click-ops entry; **does not** replace Broker Admin as the semantic authority. Implementation: `crates/om-console` + `bins/om-console` (binary `om-console`) + `web/console` ([35](./35-component-roles.md) §6).
-
-### 6.1 Auth
-
-| Rule | Notes |
-|---|---|
-| Browser → BFF | Optional `OM_CONSOLE_TOKEN`; when set, require `Authorization: Bearer …` |
-| BFF → Broker Admin | **Forward** the browser Bearer as-is (aligned with Broker `AUTH_TOKEN`) |
-| Forbidden | Browser talking directly to each Broker Admin (CORS / multi-origin tokens) |
-
-### 6.2 BFF aggregation API
-
-| API | Semantics |
-|---|---|
-| `GET /api/v1/topology` | Topology JSON: Meta NodeStore brokers + optional env-decorated Proxy/Bookie/Oxia |
-| `GET /api/v1/capabilities` | `{ implemented, gaps }` drives the UI; never fake gap requests |
-| `GET /api/v1/catalog` | Resource catalog from Meta: tenants / ns policy / bundle ownership / topic indexes (not broker-scoped) |
-| `ANY /api/v1/brokers/{brokerId}/admin/{*path}` | Reverse-proxy to that Broker Admin HTTP; UI routes writes to the owner or a chosen target |
-
-Console nav: **Ledger is not a first-class resource**; chains live under Topic Internal; the **Orphan** page is MarkOrphan list + force-delete only (reachable from a Topic chain id).
-
-BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONSOLE_BROKER_ADMIN=id=http://host:8080,...`.
-
-### 6.3 Implemented vs §2 (Console capabilities)
+The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl` (§7); paths live in `om-admin`.
 
 | §2 / ops surface | Status |
 |---|---|
@@ -104,11 +87,34 @@ BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONS
 | Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
 | `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load; not full throughput histograms; **no** full `ledgerIds`) |
 | `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; entries/size pending OL) |
-| `GET /api/v1/catalog` topics | **Summary**: `ledgerCount` + `openLedgerId` (Pulsar-style list; no embedded chain) |
-| `GET .../brokers` | **Implemented** (NodeStore); Console topology may still synthesize via Meta |
+| `GET .../brokers` | **Implemented** (NodeStore) |
 | `POST .../load` | **Implemented** (local Acquire); `?broker=` → **Admin HTTP forward** to peer local load (NodeStore `admin_http`; `X-OM-Load-Forwarded` anti-loop) |
-| Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (Console may hop/retry) |
+| Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (clients may hop/retry) |
 | `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
 | `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
 
-`GET /api/v1/capabilities` `gaps` is empty once the §2 minimum surface lands; cross-broker Load / automatic orphan reconcile remain later milestones — **must not** pretend delivery in the UI. Automatic trim scheduling is in [41](./41-trim.md).  
+Cross-broker Load / automatic orphan reconcile remain later milestones. Automatic trim scheduling is in [41](./41-trim.md).
+
+---
+
+## 7. Ops CLI (`omctl`)
+
+Scriptable Admin client for on-call and automation. Speaks only published Admin HTTP. Lives in sibling repo `open-message-omctl`, depends on this repo's `om-admin`, and targets Broker Admin bases.
+
+| Item | Convention |
+|---|---|
+| Binary | `omctl` (sibling repo `open-message-omctl`) |
+| Target | `--admin` or `OM_ADMIN_URL`, default `http://127.0.0.1:8080` |
+| Auth | `--token` or `AUTH_TOKEN`, same Bearer as Broker |
+| Output | `--output json` (default) or `text`; non-2xx prints the body and exits non-zero |
+| Scope | health/stats/metrics, brokers, drain, scale-in-check, tenants/namespaces/policies (incl. `MinBookies`), topics, bundles, create-highwater, orphans, debug fault |
+| Forbidden | SSH-edit Meta; dial Broker data plane; invent unpublished Admin paths; use as an application SDK |
+
+Examples:
+
+```bash
+omctl --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
+omctl namespaces create public default --min-bookies 3 --persistence-e 3 --persistence-qw 3 --persistence-qa 2
+omctl topics stats public/default/orders
+omctl bookies set-create-highwater --writable-highwater 6
+```  

@@ -100,7 +100,7 @@ To Client: **only Proxy + logical topic**; partitions, Owners, and failover are 
 | Partitions / Owner | Inside Proxy; Client never sees Broker addresses |
 | Network | Client ↔ Proxy; Proxy ↔ Broker (internal) |
 | Add Broker / partitions | Client unaware |
-| Admin HTTP | Ops plane (Console/BFF); **not** the messaging data-plane entry |
+| Admin HTTP | Broker-local ops plane (`omctl` / CI); **not** the messaging data-plane entry |
 | Unit/CI | Loopback fake Brokers OK as fixtures; **not** a user-facing direct mode |
 
 **Decided**: the “direct Broker” product dual-mode is **removed**.

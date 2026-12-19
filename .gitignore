@@ -5,8 +5,6 @@
 tmp/
 .DS_Store
 .cursor/
-web/console/node_modules/
-web/console/dist/
 # Process artifacts (see docs/README.md): keep local only
 docs/zh/usage/ops/records/
 docs/en/usage/ops/records/

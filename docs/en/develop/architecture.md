@@ -552,7 +552,7 @@ flowchart TB
 | **Owner / Standby** | Single write / warm-standby warm-up | Dual-primary successful write; skip Fence | See [35](./design/35-component-roles.md) §2 |
 | **Bookie / AR** | Store bytes / repair replicas | Interpret topic; write OM Meta | OL |
 | **MetadataStore** | Sharded KV; Oxia/OpenKV; cross-key Cas | Store messages; full-table Lookup | Oxia or OpenKV |
-| **Admin / LoadManager** | Unload, policy, semi-auto migrate | Fake migrate bypassing CAS; move historical message bodies | See 25 / 05 / 35 §6 |
+| **Admin / LoadManager** | Unload, policy, semi-auto migrate; **Admin HTTP hosted only on the Broker process** | Fake migrate bypassing CAS; move historical message bodies; standalone Admin service | See 25 / 05 / 35 §6 |
 
 Outside product boundary / later chapters: Functions, IO, SQL, cross-topic transactions, Geo.  
 The following are **phased delivery (not cut items)**: LoadManager **semi-auto (M2 exit)** / auto split (M3), open-ledger AutoRecovery integration acceptance, Tiered offload, dual-Meta reconcile ([design/27](./design/27-dual-meta-ops.md)).  

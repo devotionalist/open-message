@@ -781,7 +781,7 @@ impl Broker {
                     && rec.broker_id != self.cfg.broker_id =>
             {
                 self.not_owner.fetch_add(1, Ordering::Relaxed);
-                // Surface live owner so Admin/Console can hop (same shape as placement redirect).
+                // Surface live owner so Admin clients can hop (same shape as placement redirect).
                 anyhow::bail!(
                     "{}:{}:{}",
                     fail::NOT_PREFERRED,

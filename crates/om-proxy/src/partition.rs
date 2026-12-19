@@ -1,17 +1,8 @@
 //! Logical → physical partition naming, Admin N lookup, and produce routing (design/14 §3.1).
 
-use om_metadata::{fnv1a32, is_physical_partition_leaf, physical_partition_leaf, meta_kv};
+use om_metadata::{fnv1a32, is_physical_partition_leaf, meta_kv, physical_partition_leaf};
 use serde_json::Value;
 use std::time::{Duration, Instant};
-
-/// Admin JSON / path tokens aligned with `om_broker::keys`.
-mod admin {
-    pub const PARTITIONS: &str = "partitions";
-    pub const PATH_PREFIX: &str = "/admin/v1/topics/";
-    pub const PATH_SUFFIX: &str = "/partitions";
-    pub const AUTHORIZATION: &str = "Authorization";
-    pub const BEARER_PREFIX: &str = "Bearer ";
-}
 
 /// Sticky RR window when batching without a key (matches SDK linger default).
 pub const STICKY_RR_MS: u64 = 10;
@@ -132,21 +123,16 @@ async fn fetch_partitions_once(
     auth_token: &str,
     logical_topic: &str,
 ) -> anyhow::Result<i32> {
-    let host = om_addr
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(om_addr);
+    let host = om_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(om_addr);
     let url = format!(
-        "http://{host}:{admin_port}{}{}{}",
-        admin::PATH_PREFIX,
-        logical_topic,
-        admin::PATH_SUFFIX
+        "http://{host}:{admin_port}{}",
+        om_admin::topic_partitions(logical_topic)
     );
     let mut req = http.get(&url);
     if !auth_token.is_empty() {
         req = req.header(
-            admin::AUTHORIZATION,
-            format!("{}{auth_token}", admin::BEARER_PREFIX),
+            om_admin::admin::AUTHORIZATION,
+            format!("{}{auth_token}", om_admin::admin::BEARER_PREFIX),
         );
     }
     let resp = req.send().await?;
@@ -155,7 +141,7 @@ async fn fetch_partitions_once(
     }
     let v: Value = resp.json().await?;
     let n = v
-        .get(admin::PARTITIONS)
+        .get(om_admin::admin::PARTITIONS)
         .and_then(|x| x.as_i64())
         .unwrap_or(1) as i32;
     Ok(n.max(1))

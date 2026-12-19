@@ -54,8 +54,6 @@
 | **Bookie** | 注册；新 ledger/fragment 落新节点 | 摘候选 + AutoRecovery；不靠搬 CLOSED |
 | **Meta（Oxia）** | 加 shard / 扩副本 | 窗口内允许 ErrRetry；禁假装切主完成 |
 | **Proxy** | 加副本 + 入口 LB；**同一 service URL** | 摘副本；未确认 Send 可重试恢复 |
-| **Console** | 扩副本 | 更新 `OM_CONSOLE_BROKER_ADMIN` 后滚动 |
-
 - 客户端对 `NotOwner` / `Timeout` / 断连：**Lookup → 换后端 → 有限退避重试**（Go / Rust SDK）
 - **必须**经 Proxy 统一入口；**禁止**应用直连 Broker 数据面
 - 手册：[扩容](./docs/zh/usage/ops/runbooks/scale-out.md) · [缩容](./docs/zh/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/zh/usage/ops/runbooks/broker-drain-unload.md)
@@ -106,7 +104,7 @@
 
 - Topic / 队列语义；订阅 **Exclusive · Failover · Shared · Key_Shared**（按里程碑）
 - 官方 SDK：**Go** / **Rust**（Produce · Consume · Ack；默认可重试码集对齐）
-- 多租户与配额：tenant / namespace；Admin HTTP + Console；stats / metrics
+- 多租户与配额：tenant / namespace；Broker Admin HTTP + 兄弟仓 `omctl`；stats / metrics
 
 ---
 
@@ -116,7 +114,7 @@
 |---|---|
 | `broker` | Oxia Meta + OM 协议 + Admin + open-ledger Client |
 | `proxy` | 生产入口；多 Broker bootstrap |
-| `om-console` | 运维 Console（拓扑 + Admin BFF；[25 §6](./docs/zh/develop/design/25-admin-api.md)） |
+| `omctl` | 兄弟仓；经 `om-admin` 调用 Broker Admin HTTP（[25 §7](./docs/zh/develop/design/25-admin-api.md)） |
 | `faultdrill` | Admin Drain 演练 |
 | `omexample` / `omstress` | 验收示例 / 压测 |
 
@@ -143,7 +141,7 @@ OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
 
 ## 构建与运行
 
-依赖：sibling checkout [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust)。
+依赖：sibling checkout [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust)。`omctl` 在兄弟仓，path 依赖本仓 `om-admin`。
 
 ```bash
 cargo build --release

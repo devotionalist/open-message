@@ -227,7 +227,7 @@ cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tes
 | Exclusive / Failover / Shared / Key_Shared / Nack | **必须** omscenario 完整 modes（压力阶段组成部分） | 矩阵冒烟（gate 内 post-fault） | 矩阵冒烟（gate 内 post-scale） |
 | Ping/Pong | 长连接保活（stress/fault 会话） | 同左 | 同左 |
 
-Admin HTTP **不是**客户 SDK 面；不纳入本门禁（走 O* / Admin 演练）。
+Admin HTTP **不是**客户 SDK 面；不纳入本门禁（走 O* / Admin 演练）。本仓 `om-admin` 合同单测冻结路径。`omctl` 在兄弟仓构建，只依赖该合同，目标是 Broker Admin 地址。
 
 ---
 

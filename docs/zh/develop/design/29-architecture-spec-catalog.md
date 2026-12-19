@@ -56,6 +56,7 @@
 | 双 Meta 运维盲区 | 对账 + 分面故障 | 全量引用导出；C13–C15；runbook | 27、32 |
 | 爆炸半径过大 | LoadManager M2 门槛 | 半自动 Unload + 密度上限 | 05 |
 | 多 Bookie 故障后新本压垮剩余节点 | Create 可写门槛 | writable ≥ max(E, min_bookies, high-water 比例)；旧本 Qa 仍满足则继续写 | 07、20 |
+| 运维只能手写 curl | Admin HTTP 为已发布合同；**服务只在 Broker** | `om-admin` 冻结路径（合同 crate，不是服务）；`omctl` / Proxy 只消费合同，目标 Broker Admin | 25、35 |
 | 只有 HA 叙事不可值班 | 运维规格 + Runbook 门禁 | 检测→隔离→恢复；告警必链手册；无手册不宣称生产 HA | 32、ops/ |
 | 集成必须读内部设计 | 客户使用规格 + user 文档 | 仅凭 docs/user+SDK 可收发；禁止假 exactly-once | 33、user/ |
 

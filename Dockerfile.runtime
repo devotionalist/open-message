@@ -1,8 +1,7 @@
 # Prefer multi-stage Dockerfile. This runtime image expects prebuilt binaries in .build/
+# omctl ships from sibling repo open-message-omctl.
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY .build/broker .build/proxy .build/om-console .build/omexample .build/faultdrill .build/omstress /usr/local/bin/
-COPY .build/om-console-dist /usr/share/om-console/dist
+COPY .build/broker .build/proxy .build/omexample .build/faultdrill .build/omstress /usr/local/bin/
 ENV RUST_LOG=info
-ENV OM_CONSOLE_STATIC=/usr/share/om-console/dist
 ENTRYPOINT ["/usr/local/bin/broker"]

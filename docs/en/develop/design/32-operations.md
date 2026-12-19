@@ -32,7 +32,7 @@ Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** 
 
 | Item | Requirement |
 |---|---|
-| Component list | Proxy, Broker, openledgerd, AR sidecar, OM Meta (Oxia/OpenKV), OL Meta (same cluster OK with different prefix), optional Admin |
+| Component list | Proxy, Broker (includes local Admin HTTP), openledgerd, AR sidecar, OM Meta (Oxia/OpenKV), OL Meta (same cluster OK with different prefix), ops CLI `omctl` |
 | Images/versions | Release notes include OM↔OL compatibility matrix |
 | Storage | Bookie/Meta need persistent volumes; Broker has **no** authoritative message disk |
 | Network | Broker↔Bookie, Broker↔Meta, Client↔Proxy; port conventions |

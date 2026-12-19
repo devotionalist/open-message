@@ -107,5 +107,5 @@ Policy: over quota Unload heaviest; forbid back-and-forth moves without cool-dow
 | Density alerts | **Done**: topic density + semi-auto unload alerts |
 | Semi-auto Unload | **Done**: renew loop unloads one bundle when over `MAX_BUNDLES_PER_BROKER` or `local > cluster_min+1` (with cool-down) |
 | LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); **no** dedicated gRPC |
-| Console hop | Least `owned` from topology + retry on 409 `preferredBroker` |
+| Topic PUT hop | Non least-loaded returns 409 `preferredBroker`; caller may hop and retry |
 | Partition metadata | **Done**: Meta `part/`; `PUT/GET .../partitions`; SDK discovers N (Go/Rust) |
