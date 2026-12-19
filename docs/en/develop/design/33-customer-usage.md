@@ -66,7 +66,7 @@ Applications should depend only on:
 
 | Item | Convention summary |
 |---|---|
-| Entry | **Must use Proxy** (single service URL); user **must not** dial Broker data plane |
+| Entry | **Must use Proxy** (single service URL); user **must not** dial Broker data plane; SDK `Connect` does **not** take an Admin URL |
 | Lookup | Address changes via Lookup / SDK auto-refresh; do not hardcode Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`; BatchSend Receipt same entry + `batchIndex` |
 | Produce backpressure | `maxPending`; full → block or fail (SDK configurable); BatchSend uses **1** slot |
@@ -80,7 +80,7 @@ Applications should depend only on:
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
 | Auth | token or mTLS; failure codes clear |
 
-**Invisible / must not depend on**: ownership epoch, LedgerMeta, ensemble, orphan, Standby internal protocol, Admin forced ledger delete.
+**Invisible / must not depend on**: ownership epoch, LedgerMeta, ensemble, orphan, Standby internal protocol, Admin forced ledger delete, Broker Admin HTTP, partition count N.
 
 ---
 
@@ -89,7 +89,7 @@ Applications should depend only on:
 Once implemented, SDKs must satisfy (write into user docs “default behavior”):
 
 ```text
-1. Connect: default Proxy URL; Connect carries protocol_version
+1. Connect: Proxy URL only (no Admin URL); Connect carries protocol_version
 2. Retryable errors: backoff + jitter within RetryTimeout (default 45s) (NotOwner / Timeout / Unavailable / disconnect); after disconnect, background session restore continues until the Client closes
 3. NotOwner / Fenced: do not hammer Send on the same connection; reconnect to the original Proxy and restore live producers / consumers
 4. No Receipt: do not callback business “success”

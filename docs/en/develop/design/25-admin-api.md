@@ -25,7 +25,7 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 
 **Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token). Meta (Oxia) protocols are unchanged.
 
-**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; Admin is not a message entry.
+**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; SDK `Connect` does not take an Admin URL; Admin is not a message entry.
 
 Changing a path or field name is an ops-contract break and must update `om-admin`, Broker, Proxy, `omctl`, and this chapter together.
 

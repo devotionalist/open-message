@@ -32,7 +32,7 @@ c, err := om.Connect(ctx, om.Config{
 })
 ```
 
-`ServiceURL` **必须**填 **Proxy** 绝对地址 `om://host:port`（亦接受裸 `host:port`；SDK 拨号剥掉 scheme 后 TCP）。**禁止**写 Broker 数据面地址。
+`ServiceURL` **必须**填 **Proxy** 绝对地址 `om://host:port`（亦接受裸 `host:port`；SDK 拨号剥掉 scheme 后 TCP）。**禁止**写 Broker 数据面地址。应用 **不**配置 Admin URL；建 topic / 改分区走运维 `omctl`。
 
 ## 生产
 

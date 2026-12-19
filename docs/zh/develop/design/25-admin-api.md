@@ -25,7 +25,7 @@
 
 **不**走 Client 二进制热路径帧（[21](./21-wire-protocol.md)）；Admin 鉴权独立（mTLS / token）。Meta（Oxia）协议 **不动**。
 
-**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，禁止把 Admin 当消息入口。
+**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，`Connect` 不配置 Admin URL，禁止把 Admin 当消息入口。
 
 改路径或字段名即破坏运维合同，须同步 `om-admin`、Broker、Proxy、`omctl` 与本文。
 

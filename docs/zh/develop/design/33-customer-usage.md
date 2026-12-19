@@ -66,7 +66,7 @@
 
 | 项 | 约定摘要 |
 |---|---|
-| 入口 | **必须经 Proxy**（单一 service URL）；**禁止**用户直连 Broker 数据面 |
+| 入口 | **必须经 Proxy**（单一 service URL）；**禁止**用户直连 Broker 数据面；SDK `Connect` **不**配置 Admin URL |
 | Lookup | 地址变化靠 Lookup / SDK 自动刷新；勿写死 Owner IP |
 | MessageID | `(ledgerId, entryId[, batchIndex])`；BatchSend Receipt 同 entry + `batchIndex` |
 | 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配）；BatchSend 占 **1** 槽 |
@@ -80,7 +80,7 @@
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
 | 鉴权 | token 或 mTLS；失败码明确 |
 
-**不可见 / 不可依赖**：ownership epoch、LedgerMeta、ensemble、orphan、Standby 内部协议、Admin 强制删 ledger。
+**不可见 / 不可依赖**：ownership epoch、LedgerMeta、ensemble、orphan、Standby 内部协议、Admin 强制删 ledger、Broker Admin HTTP、分区数 N。
 
 ---
 
@@ -89,7 +89,7 @@
 实现后 SDK 须满足（写入用户文档「默认行为」）：
 
 ```text
-1. 连接：默认 Proxy URL；Connect 带 protocol_version
+1. 连接：只配 Proxy URL（不配 Admin URL）；Connect 带 protocol_version
 2. 可重试错误：在 RetryTimeout（默认 45s）内退避 + jitter（NotOwner / Timeout / Unavailable / 断连）；断连后后台恢复会话直到 Client 关闭
 3. NotOwner / Fenced：禁止同连接死磕 Send；重连原 Proxy 并恢复仍存活的 Producer / Consumer
 4. 未 Receipt：不向业务回调「成功」

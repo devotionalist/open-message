@@ -32,7 +32,7 @@ c, err := om.Connect(ctx, om.Config{
 })
 ```
 
-`ServiceURL` **must** be the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). **Do not** point it at Broker data-plane ports.
+`ServiceURL` **must** be the **Proxy** absolute address `om://host:port` (bare `host:port` also accepted; the SDK dials TCP after stripping any scheme). **Do not** point it at Broker data-plane ports. Apps do **not** set an Admin URL; topic create / partition changes go through ops `omctl`.
 
 ## Produce
 
