@@ -9,7 +9,7 @@
 //!   ADMIN_ADDR               admin HTTP listen (ops plane; not the user message path)
 //!   AUTH_TOKEN               optional shared auth token
 //!   OL_E / OL_QW / OL_QA     open-ledger quorum
-//!   MIN_BOOKIES / MIN_BROKERS readiness floors
+//!   MIN_BOOKIES / MIN_BROKERS / MIN_BOOKIE_CREATE_RATIO_PCT  Create admission floors
 //!   PERSIST_IDEM             persist idempotency keys (`1`/`true`)
 //!   RUST_LOG                 tracing filter
 //!

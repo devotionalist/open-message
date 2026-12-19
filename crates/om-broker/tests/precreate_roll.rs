@@ -4,7 +4,7 @@
 //! bookies still passes.
 
 use om_broker::keys::topic::{DEFAULT_NS, DEFAULT_TENANT};
-use om_broker::{FaultInject, ManagedLedger};
+use om_broker::{FaultInject, Limiter, ManagedLedger};
 use om_metadata::Store;
 use om_ol::{QuorumPolicy, RemoteOl};
 use std::sync::atomic::AtomicU64;
@@ -53,6 +53,7 @@ async fn fixture(tag: &str) -> Option<Fixture> {
         Arc::clone(&meta),
         Arc::clone(&ol),
         QuorumPolicy::default(),
+        Arc::new(Limiter::new()),
         Arc::new(FaultInject::from_env()),
         Arc::new(AtomicU64::new(0)),
     );
@@ -199,6 +200,7 @@ async fn attach_fail_keeps_writes_on_old_when_index_unchanged() {
         Arc::clone(&meta),
         ol,
         QuorumPolicy::default(),
+        Arc::new(Limiter::new()),
         Arc::clone(&inject),
         Arc::new(AtomicU64::new(0)),
     );

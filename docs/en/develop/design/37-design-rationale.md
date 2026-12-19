@@ -148,6 +148,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | DM | Dual-Meta reconcile | Gaps discoverable in non-atomic world | Full-ref diff | Pretend two Metas are atomic |
 | UX | User-transparent | Apps do not manually fix cluster | SDK retry+Proxy | Require apps change Owner IP |
 | S1–S3/SI | Scale in/out | Add nodes raise concurrency without moving history | Migrate ownership / new ledgers | Move historical message bodies |
+| BK-pool | Bookie candidates and Create admission | Scale-out stays transparent; multi-node loss does not pack new ledgers onto survivors | Registry hot-refresh + high-water ratio floor | Create gated only on writable≥E; immediately move all cluster writes after failure |
 
 ---
 

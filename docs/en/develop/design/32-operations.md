@@ -98,7 +98,7 @@ Details: [05](./05-routing-bundle.md), architecture §6. Drills: **O2, O4, O5, O
 | Face | Required order | Guardrails |
 |---|---|---|
 | **Broker** | Empty bundles → Drain → Unload → decommission | `max_bundles` not broken into single-point over-density by shrink; no wild primary |
-| **Bookie** | Confirm no underreplicated dependency / AR done → deregister → decommission | Qa durability; do not remove disks while under-replicated |
+| **Bookie** | Confirm no underreplicated dependency / AR done → deregister → decommission → `PUT .../bookies/create-highwater` down to the post-shrink writable count | Qa durability; do not remove disks while under-replicated; leaving high-water high keeps Create refused against the old cluster size |
 | **Proxy** | Drain conns → leave LB → decommission | Prevent thundering herd |
 | **Isolation group** | Alive ≥ `min_brokers_in_isolation_group` / `min_bookies_in_isolation_group` | Else refuse scale-in ([07 §4.1](./07-multitenancy.md)) |
 

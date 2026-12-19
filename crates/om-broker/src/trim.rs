@@ -86,7 +86,7 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Return immediately unless status is Serving.
-    /// 2. Reload durable namespace policies so retention survives broker restart.
+    /// 2. Reload durable namespace policies so retention and Create `MinBookies` stay current.
     /// 3. Flush coalesced cursors so roll and trim read durable marks.
     /// 4. [`Self::roll_loaded_topics`] so consumed data can leave the OPEN ledger.
     /// 5. List every Index; skip topics whose bundle this broker does not own.

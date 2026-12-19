@@ -42,4 +42,6 @@ pub mod kv {
     pub const PART_PREFIX: &str = "part/";
     /// Infix between logical topic leaf and partition index (`{topic}-partition-{i}`).
     pub const PARTITION_NAME_INFIX: &str = "-partition-";
+    /// Durable Create-admission high-water: `meta/bookie-create`.
+    pub const BOOKIE_CREATE: &str = "meta/bookie-create";
 }

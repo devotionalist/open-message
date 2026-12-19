@@ -34,6 +34,7 @@ Optional:
 | `BOOKIE_ADDRS` | Cold-start **seed** (e.g. `bookie-0..2...:3181`); runtime Create candidates hot-refresh from OL registry `/open-ledger/bookies/` — bookie scale-out needs **no** Broker env patch/roll (design/20 §3.1) |
 | `OL_OXIA_PREFIX` | `/open-ledger/` (LedgerMeta, isolated from `/om/`) |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
+| `MIN_BOOKIES` / `MIN_BOOKIE_CREATE_RATIO_PCT` | `3` / `80` (Create requires writable ≥ max(E, min_bookies, ceil(highwater×80%)); [07 §4.1](../../develop/design/07-multitenancy.md)) |
 
 `BOOKIE_ADDRS` is required (no in-process memory OL fallback).
 

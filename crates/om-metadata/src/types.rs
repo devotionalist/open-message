@@ -174,10 +174,23 @@ pub struct NamespacePolicyValue {
     pub ttl_ms: i64,
     #[serde(default)]
     pub min_brokers: i32,
+    /// Namespace Create floor; `0` = unset (do not raise above E / cluster MIN_BOOKIES / ratio).
     #[serde(default)]
     pub min_bookies: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub isolation_group: String,
+}
+
+/// Cluster-wide writable bookie high-water used to admit new ledger Create.
+///
+/// Brokers raise this when the Create pool grows. Planned bookie scale-in lowers
+/// it through Admin after the smaller set is live. Restart must not treat the
+/// post-failure writable count as the full cluster size.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BookieCreateCapacity {
+    /// Largest writable bookie count observed for this cluster (or set by Admin).
+    pub writable_highwater: u32,
 }
 
 /// Returns true if `a` is strictly after `b` in ledger/entry order.

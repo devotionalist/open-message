@@ -15,6 +15,7 @@ pub struct Policy {
     pub backlog_bytes: i64,
     /// Floor used by [`allow_scale_in`].
     pub min_brokers: i32,
+    /// Namespace Create floor; `<= 0` means unset (Create uses E / cluster `MIN_BOOKIES` / ratio).
     pub min_bookies: i32,
     pub isolation_group: String,
     /// Retention after mark-delete (ms); `0` = unset.
@@ -36,7 +37,7 @@ impl Default for Policy {
             publish_rate_byte: 0,
             backlog_bytes: 0,
             min_brokers: 1,
-            min_bookies: 1,
+            min_bookies: 0,
             isolation_group: String::new(),
             retention_ms: 0,
             ttl_ms: 0,
@@ -160,6 +161,15 @@ impl Limiter {
     /// Steps: lock policies → clone entry or return default (unlimited).
     pub fn policy(&self, ns: &str) -> Policy {
         self.policies.lock().get(ns).cloned().unwrap_or_default()
+    }
+
+    /// Stored policy for `ns`, if the cache has an entry.
+    ///
+    /// Steps: lock policies → clone the entry when present.
+    ///
+    /// Returns `None` on cache miss so callers can treat unset `MinBookies` as no extra Create floor.
+    pub fn get_policy(&self, ns: &str) -> Option<Policy> {
+        self.policies.lock().get(ns).cloned()
     }
 
     /// Purpose: Consume one message token (and enforce per-message byte cap when set).

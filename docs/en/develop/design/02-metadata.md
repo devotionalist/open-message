@@ -27,6 +27,7 @@ Every record also has a common envelope field **`version` (Cas monotonic +1)**; 
 | **NamespacePolicyStore** | `ns/policy/{tenant}/{ns}` | `retentionMs`; `backlogBytes`; `persistence{E,Qw,Qa}`; `publishRate*`; `dispatchRateMsg`; `ttlMs`; `minBrokers`/`minBookies`; `isolationGroup` | hash(tenant/ns) |
 | **SchemaStore** | `sch/{tenant}/{ns}/{topic}` | `versions[]`; `compatibility` | hash(topic) |
 | **RoutingTable** | `meta/routing` | `epoch`; `numShards`; `shards[]` | coordinator shard / fixed config shard |
+| **BookieCreateCapacity** | `meta/bookie-create` | `writableHighwater` (Create-admission high-water, [07 §4.1](./07-multitenancy.md)) | single key |
 
 **Not in this repo**: `led/{ledgerId}` LedgerMeta, bookie registry, underreplicated queue → **open-ledger Metadata**.
 

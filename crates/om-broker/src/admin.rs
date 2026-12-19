@@ -5,7 +5,7 @@
 use crate::inject::kind as inject_kind;
 use crate::keys::{admin, fail, paths, policy, topic};
 
-/// Keep in sync with `PolicyBody` `#[serde(rename = ...)]` literals.
+/// Keep in sync with `PolicyBody` / `BookieCreateBody` `#[serde(rename = ...)]` literals.
 const _POLICY_JSON_KEYS: &[&str] = &[
     policy::PUBLISH_RATE_MSG,
     policy::PUBLISH_RATE_BYTE,
@@ -19,6 +19,7 @@ const _POLICY_JSON_KEYS: &[&str] = &[
     policy::PERSISTENCE_E,
     policy::PERSISTENCE_QW,
     policy::PERSISTENCE_QA,
+    admin::WRITABLE_HIGHWATER,
 ];
 use crate::quota::Policy;
 use crate::server::Broker;
@@ -44,6 +45,10 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         .route(paths::STATS, get(stats))
         .route(paths::DRAIN, post(drain))
         .route(paths::SCALE_IN_CHECK, get(scale_in))
+        .route(
+            paths::BOOKIE_CREATE,
+            get(get_bookie_create).put(put_bookie_create),
+        )
         .route(paths::BROKERS, get(list_brokers))
         .route(paths::TENANT, put(put_tenant).delete(delete_tenant))
         .route(
@@ -213,6 +218,63 @@ async fn scale_in(
         StatusCode::CONFLICT
     };
     (code, body)
+}
+
+#[derive(Deserialize)]
+struct BookieCreateBody {
+    #[serde(rename = "writableHighwater")]
+    writable_highwater: u32,
+}
+
+/// Purpose: Return live writable count and the Create high-water (design/07).
+///
+/// Steps:
+/// 1. Reject unauthorized callers.
+/// 2. Snapshot OL pool stats and durable Meta high-water when present.
+/// 3. Return JSON `{ writableHighwater, bookieWritable }`.
+async fn get_bookie_create(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    let pool = b.ol.bookie_pool_stats();
+    let stored = b
+        .meta
+        .get_bookie_create_capacity()
+        .await
+        .ok()
+        .map(|r| r.value.writable_highwater)
+        .unwrap_or(pool.writable_highwater as u32);
+    (
+        StatusCode::OK,
+        json!({
+            (admin::WRITABLE_HIGHWATER): stored.max(pool.writable_highwater as u32),
+            (admin::BOOKIE_WRITABLE): pool.writable,
+        })
+        .to_string(),
+    )
+}
+
+/// Purpose: Set Create high-water after planned bookie scale-in (design/07 §4.1).
+///
+/// Steps:
+/// 1. Reject unauthorized callers.
+/// 2. Parse `{ writableHighwater }`.
+/// 3. [`Broker::set_bookie_create_highwater`]; refuse values below live writable.
+async fn put_bookie_create(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Json(body): Json<BookieCreateBody>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    match b.set_bookie_create_highwater(body.writable_highwater).await {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({ (admin::WRITABLE_HIGHWATER): body.writable_highwater }).to_string(),
+        ),
+        Err(e) => (StatusCode::CONFLICT, e.to_string()),
+    }
 }
 
 /// Purpose: List brokers from Meta NodeStore (design/25 GET /brokers).

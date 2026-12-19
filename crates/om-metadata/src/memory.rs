@@ -52,25 +52,13 @@ impl RawStore for MemoryStore {
                 if expect_version != 0 {
                     return Err(Error::VersionConflict);
                 }
-                g.insert(
-                    key.to_string(),
-                    Entry {
-                        value,
-                        version: 1,
-                    },
-                );
+                g.insert(key.to_string(), Entry { value, version: 1 });
                 Ok(1)
             }
             Some(e) if e.version != expect_version => Err(Error::VersionConflict),
             Some(e) => {
                 let nv = e.version + 1;
-                g.insert(
-                    key.to_string(),
-                    Entry {
-                        value,
-                        version: nv,
-                    },
-                );
+                g.insert(key.to_string(), Entry { value, version: nv });
                 Ok(nv)
             }
         }

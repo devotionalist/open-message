@@ -27,6 +27,7 @@
 | **NamespacePolicyStore** | `ns/policy/{tenant}/{ns}` | `retentionMs`；`backlogBytes`；`persistence{E,Qw,Qa}`；`publishRate*`；`dispatchRateMsg`；`ttlMs`；`minBrokers`/`minBookies`；`isolationGroup` | hash(tenant/ns) |
 | **SchemaStore** | `sch/{tenant}/{ns}/{topic}` | `versions[]`；`compatibility` | hash(topic) |
 | **RoutingTable** | `meta/routing` | `epoch`；`numShards`；`shards[]` | 协调分片 / 固定配置片 |
+| **BookieCreateCapacity** | `meta/bookie-create` | `writableHighwater`（Create 准入高水位，[07 §4.1](./07-multitenancy.md)） | 单 key |
 
 **不在本仓**：`led/{ledgerId}` LedgerMeta、bookie registry、underreplicated 队列 → **open-ledger Metadata**。
 

@@ -26,6 +26,8 @@ pub struct BookiePoolStats {
     pub known: usize,
     /// Ids eligible for new Create ensembles.
     pub writable: usize,
+    /// Largest writable count observed (Create capacity high-water).
+    pub writable_highwater: usize,
 }
 
 /// Live bookie connections + Create candidate set.
@@ -36,6 +38,8 @@ struct PoolState {
     addrs: HashMap<BookieId, String>,
     /// Ordered ids for round-robin Create / fragment pick (Writable only).
     writable: Vec<BookieId>,
+    /// High-water of `writable.len()`; never drops on bookie loss (Admin may lower).
+    writable_highwater: usize,
 }
 
 /// Thread-safe pool with atomic publish of connection maps.
@@ -62,11 +66,13 @@ impl BookiePool {
             addr_map.insert(id.clone(), addr.clone());
             writable.push(id.clone());
         }
+        let highwater = writable.len();
         Ok(Self {
             inner: RwLock::new(PoolState {
                 conns: Arc::new(conns),
                 addrs: addr_map,
                 writable,
+                writable_highwater: highwater,
             }),
         })
     }
@@ -87,7 +93,32 @@ impl BookiePool {
         BookiePoolStats {
             known: g.conns.len(),
             writable: g.writable.len(),
+            writable_highwater: g.writable_highwater,
         }
+    }
+
+    /// Current writable high-water for Create admission.
+    ///
+    /// Steps: read-lock → copy `writable_highwater`.
+    pub fn writable_highwater(&self) -> usize {
+        self.inner.read().writable_highwater
+    }
+
+    /// Purpose: Raise the in-memory writable high-water if `n` is larger.
+    ///
+    /// Steps: write-lock → `writable_highwater = max(current, n)`.
+    pub fn raise_writable_highwater(&self, n: usize) {
+        let mut g = self.inner.write();
+        if n > g.writable_highwater {
+            g.writable_highwater = n;
+        }
+    }
+
+    /// Purpose: Set the in-memory writable high-water (planned scale-in lower).
+    ///
+    /// Steps: write-lock → store `n`. Callers refuse `n` below live writable.
+    pub fn set_writable_highwater(&self, n: usize) {
+        self.inner.write().writable_highwater = n;
     }
 
     /// Apply a successful registry snapshot without disrupting live traffic.
@@ -144,10 +175,7 @@ impl BookiePool {
                     }
                 }
             }
-            if info.is_writable()
-                && info.matches_isolation(isolation)
-                && conns.contains_key(id)
-            {
+            if info.is_writable() && info.matches_isolation(isolation) && conns.contains_key(id) {
                 desired_writable.push(id.clone());
             }
         }
@@ -169,6 +197,9 @@ impl BookiePool {
         g.conns = Arc::new(conns);
         g.addrs = addrs;
         g.writable = desired_writable;
+        if writable_n > g.writable_highwater {
+            g.writable_highwater = writable_n;
+        }
         tracing::info!(
             known,
             writable = writable_n,
@@ -185,7 +216,11 @@ impl BookiePool {
 /// 2. Optional isolation from `OL_ISOLATION_GROUP`.
 /// 3. Spawn Oxia notification watch → ping channel.
 /// 4. Loop: wait ping or timeout → `registry.list_alive` → `pool.reconcile_registry`.
-pub fn spawn_reconcile_loop(pool: Arc<BookiePool>, registry: Arc<dyn BookieRegistry>, oxia_addr: String) {
+pub fn spawn_reconcile_loop(
+    pool: Arc<BookiePool>,
+    registry: Arc<dyn BookieRegistry>,
+    oxia_addr: String,
+) {
     let secs = std::env::var(ol_env::OL_BOOKIE_RECONCILE_SECS)
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -240,6 +275,7 @@ mod tests {
                 conns: Arc::new(HashMap::new()),
                 addrs: HashMap::new(),
                 writable: vec!["bookie-0".into()],
+                writable_highwater: 1,
             }),
         };
         pool.reconcile_registry(&[], None);
@@ -255,11 +291,30 @@ mod tests {
                 conns: Arc::new(HashMap::new()),
                 addrs: HashMap::new(),
                 writable: vec!["seed".into()],
+                writable_highwater: 1,
             }),
         };
         let mut ro = BookieInfo::new("bookie-1", "127.0.0.1:1");
         ro.state = state::READONLY.into();
         pool.reconcile_registry(&[ro], None);
         assert_eq!(pool.writable_ids(), vec!["seed".to_string()]);
+    }
+
+    #[test]
+    fn highwater_does_not_drop_when_writable_shrinks() {
+        let pool = BookiePool {
+            inner: RwLock::new(PoolState {
+                conns: Arc::new(HashMap::new()),
+                addrs: HashMap::new(),
+                writable: vec!["a".into(), "b".into(), "c".into()],
+                writable_highwater: 6,
+            }),
+        };
+        pool.reconcile_registry(&[], None);
+        assert_eq!(pool.writable_highwater(), 6);
+        pool.set_writable_highwater(4);
+        assert_eq!(pool.writable_highwater(), 4);
+        pool.raise_writable_highwater(5);
+        assert_eq!(pool.writable_highwater(), 5);
     }
 }

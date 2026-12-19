@@ -898,6 +898,7 @@ mod tests {
             meta,
             ol,
             QuorumPolicy::default(),
+            Arc::new(crate::quota::Limiter::new()),
             Arc::new(crate::inject::FaultInject::from_env()),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
         ));

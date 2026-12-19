@@ -9,6 +9,7 @@
 //! clears the index open pointer.
 
 use crate::inject::FaultInject;
+use crate::quota::Limiter;
 use om_metadata::Store;
 use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
@@ -49,6 +50,8 @@ pub struct ManagedLedger {
     meta: Arc<Store>,
     ol: Arc<RemoteOl>,
     policy: QuorumPolicy,
+    /// Broker quota cache; Create reads namespace `MinBookies` from here.
+    quota: Arc<Limiter>,
     inject: Arc<FaultInject>,
     /// Shared with Broker so MarkOrphan inject path bumps `orphan_marked`.
     orphan_marked: Arc<std::sync::atomic::AtomicU64>,
@@ -85,7 +88,8 @@ impl ManagedLedger {
     /// Steps:
     /// 1. Copy tenant/namespace/topic identity strings.
     /// 2. Initialize inner state as not-ready with no open ledger and not fenced.
-    /// 3. Callers must invoke [`Self::load`] before append.
+    /// 3. Share the broker quota cache so each Create reads the latest local `MinBookies`.
+    /// 4. Callers must invoke [`Self::load`] before append.
     pub fn new(
         tenant: &str,
         ns: &str,
@@ -93,6 +97,7 @@ impl ManagedLedger {
         meta: Arc<Store>,
         ol: Arc<RemoteOl>,
         policy: QuorumPolicy,
+        quota: Arc<Limiter>,
         inject: Arc<FaultInject>,
         orphan_marked: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
@@ -103,6 +108,7 @@ impl ManagedLedger {
             meta,
             ol,
             policy,
+            quota,
             inject,
             orphan_marked,
             inner: Arc::new(Mutex::new(Inner {
@@ -211,7 +217,7 @@ impl ManagedLedger {
     /// Purpose: Create an OL ledger and CAS-append it as the topic's open ledger.
     ///
     /// Steps:
-    /// 1. OL `create` with the configured quorum policy (honors inject arms).
+    /// 1. [`Self::create_open_ledger`] (inject gate, then quota-cache `MinBookies` + OL Create).
     /// 2. Metadata `append_open_ledger` to link the new id into the index.
     /// 3. Store `open_id`, set `ready=true`, clear `fenced`.
     ///
@@ -235,14 +241,26 @@ impl ManagedLedger {
         self.create_ledger().await
     }
 
+    /// Purpose: Read namespace `minBookies` from the broker quota cache for the next Create.
+    ///
+    /// Steps:
+    /// 1. Look up `tenant/ns` in the in-memory limiter.
+    /// 2. Return `0` on cache miss or when `min_bookies <= 0` so Create uses E / cluster `MIN_BOOKIES` / ratio.
+    fn cached_ns_min_bookies(&self) -> usize {
+        cached_ns_min_bookies(self.quota.as_ref(), &self.tenant, &self.namespace)
+    }
+
     /// Purpose: Create one OPEN ledger in open-ledger (writer slot installed locally).
     ///
-    /// Steps: `RemoteOl::create` with this topic's quorum policy.
+    /// Steps:
+    /// 1. [`Self::cached_ns_min_bookies`] so Admin `MinBookies` updates apply after the local cache refresh.
+    /// 2. `RemoteOl::create` with this topic's quorum policy and that namespace floor.
     ///
-    /// Failure: not enough bookies or OL meta errors. Pre-create uses this path so it
-    /// does not consume produce-path inject arms.
+    /// Failure: Create admission, not enough bookies, or OL meta errors. Pre-create uses
+    /// this path so it does not consume produce-path inject arms.
     async fn create_ledger(&self) -> anyhow::Result<u64> {
-        Ok(self.ol.create(self.policy).await?)
+        let ns_min = self.cached_ns_min_bookies();
+        Ok(self.ol.create(self.policy, ns_min).await?)
     }
 
     /// Purpose: Publish `id` as the local open writer after Index already names it open.
@@ -410,7 +428,7 @@ impl ManagedLedger {
         let handle = self.clone();
         tokio::spawn(async move {
             if let Err(e) = handle.ensure_prepared().await {
-                tracing::debug!(error=%e, "ledger pre-create failed");
+                tracing::warn!(error=%e, "ledger pre-create failed");
             }
         });
     }
@@ -864,5 +882,45 @@ impl ManagedLedger {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// Purpose: Resolve namespace `minBookies` for Create from the broker quota cache.
+///
+/// Steps:
+/// 1. `Limiter::get_policy` for `tenant/ns`.
+/// 2. On miss, return `0` (unset: do not raise the Create floor).
+/// 3. Return the stored floor when `min_bookies > 0`; otherwise `0`.
+fn cached_ns_min_bookies(quota: &Limiter, tenant: &str, ns: &str) -> usize {
+    let Some(policy) = quota.get_policy(&om_metadata::ns_id(tenant, ns)) else {
+        return 0;
+    };
+    if policy.min_bookies > 0 {
+        policy.min_bookies as usize
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::Policy;
+
+    #[test]
+    fn cached_ns_min_bookies_follows_quota_set() {
+        let quota = Limiter::new();
+        // Cache miss / unset: do not raise the Create floor.
+        assert_eq!(cached_ns_min_bookies(&quota, "t", "ns"), 0);
+        let mut policy = Policy::default();
+        policy.min_bookies = 5;
+        quota.set_policy(&om_metadata::ns_id("t", "ns"), policy.clone());
+        assert_eq!(cached_ns_min_bookies(&quota, "t", "ns"), 5);
+        policy.min_bookies = 2;
+        quota.set_policy(&om_metadata::ns_id("t", "ns"), policy.clone());
+        assert_eq!(cached_ns_min_bookies(&quota, "t", "ns"), 2);
+        policy.min_bookies = 0;
+        quota.set_policy(&om_metadata::ns_id("t", "ns"), policy);
+        assert_eq!(cached_ns_min_bookies(&quota, "t", "ns"), 0);
     }
 }

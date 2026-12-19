@@ -54,12 +54,19 @@ Tenant
 |---|---|---|
 | `min_brokers_in_isolation_group` | 组内允许服务的最少 Broker | `2`（单组演示可配 `1`，**不得**标生产 HA） |
 | `min_bookies_in_isolation_group` | 组内可选 ensemble 的最少 Bookie | `max(Qa, 2)` |
+| `writableHighwater` | 本集群见过的最大可写 Bookie 数（Meta `meta/bookie-create`） | 随 Create 池升高；计划内缩容由 Admin 下调 |
+| `MIN_BOOKIE_CREATE_RATIO_PCT` | Create 所需可写数占 high-water 的百分比 | `80`（`0` 关闭比例，仍保留 E/Qa/min_bookies） |
 
 **执法**：
 
 1. Admin/LoadManager **缩容**或摘节点前：若操作后存活 &lt; min → **拒绝**并告警。  
 2. Acquire：组内无足够 Ready Broker 时不得把 owner 派到组外（除非显式 `failover-to-default`，默认关）。  
-3. 新 ledger：Client 选 ensemble 时组内候选 &lt; `min_bookies` 或 &lt; Qa → `Unavailable`，不降级偷用组外盘（默认）。  
+3. 新 ledger：Client 选 ensemble 时，可写候选须 ≥ `max(E, Qa, min_bookies, namespace minBookies, ceil(writableHighwater × ratio))`，否则 `Unavailable`。不降级偷用组外盘（默认）。  
+4. Create 被拒时：**不**把新 ensemble 铺到剩余节点。当前 OPEN 本若仍满足 Qa 则继续写；size/time 滚本跳过。Fenced / load 必须 Create 时失败并让客户端重试。  
+5. high-water 只升不自动降，避免 Broker 在故障后重启把剩余可写数当成全集群。计划内 Bookie 缩容完成后 `PUT /admin/v1/bookies/create-highwater`。  
+6. Namespace `MinBookies` 由 Admin `PUT .../namespaces/{tenant}/{ns}`（或 `/policies`）写入 Meta，并更新接到该请求的 Broker 的 quota 策略缓存。Create / 预创建 / 滚本读本机缓存，无需 Unload。其他 Broker 在启动与 trim 扫描时从 Meta 回填缓存（默认 trim 周期约 10s）。未设置或 `MinBookies≤0`（含缓存未命中）不额外抬高门槛，Create 仍走 E / 集群 `MIN_BOOKIES` / 比例。集群 `MIN_BOOKIES` 仍是进程启动配置。
+
+**为何合理**：只按 `writable ≥ E` 建本时，6 台挂 2 台仍会在剩余 4 台上铺新 ledger，写 + AR 补副本叠到幸存者，可能拖垮集群。比例门槛让「挂得太多」时停止新本，把容量留给仍能满足 Qa 的旧本与修复。放弃「故障后立刻把全集群写迁到剩余节点」。代价：多节点故障期间新 topic load / AR fence 后滚本可能暂时不可写。验收：6 台 high-water、80% 时剩 5 台可 Create、剩 4 台 Create `Unavailable`；旧本 Qa 仍满足则 produce 继续。
 
 与 [32](./32-operations.md) 缩容护栏、ops `scale-in` runbook 对齐。
 

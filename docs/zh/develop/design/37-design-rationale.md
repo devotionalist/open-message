@@ -149,6 +149,7 @@
 | DM | 双 Meta 对账 | 非原子世界可发现缺口 | 全量引用 diff | 假装两套 Meta 原子 |
 | UX | 用户无感 | 应用不人工修集群 | SDK 重试+Proxy | 要求业务改 Owner IP |
 | S1–S3/SI | 扩缩容 | 加节点抬并发不搬历史 | 迁 ownership / 新 ledger | 搬历史消息体 |
+| BK-pool | Bookie 候选与 Create 准入 | 扩容无感；多节点故障不把新本铺满剩余盘 | registry 热更新 + high-water 比例门槛 | 只按 writable≥E 建本；故障后立刻迁全集群写 |
 
 ---
 

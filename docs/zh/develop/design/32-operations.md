@@ -98,7 +98,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 面 | 必须顺序 | 护栏 |
 |---|---|---|
 | **Broker** | 迁空 bundle → Drain → Unload → 下线 | `max_bundles` 不因缩容被突破到单点过密；无野主 |
-| **Bookie** | 确认无 underreplicated 依赖 / AR 完成 → 摘注册 → 下线 | Qa 耐久；勿在副本不足时摘盘 |
+| **Bookie** | 确认无 underreplicated 依赖 / AR 完成 → 摘注册 → 下线 → `PUT .../bookies/create-highwater` 降到缩容后可写数 | Qa 耐久；勿在副本不足时摘盘；不降 high-water 则 Create 会按旧集群规模拒绝新本 |
 | **Proxy** | drain 连接 → 摘 LB → 下线 | 防惊群 |
 | **隔离组** | 存活 ≥ `min_brokers_in_isolation_group` / `min_bookies_in_isolation_group` | 否则拒缩容（[07 §4.1](./07-multitenancy.md)） |
 

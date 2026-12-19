@@ -203,7 +203,8 @@ impl Store {
     /// (errors with `NotFound` if absent).
     pub async fn lookup(&self, tenant: &str, ns: &str, bundle_id: &str) -> Result<OwnershipRecord> {
         let rec =
-            get_json::<OwnershipRecord>(self.raw.as_ref(), &ownership_key(tenant, ns, bundle_id)).await?;
+            get_json::<OwnershipRecord>(self.raw.as_ref(), &ownership_key(tenant, ns, bundle_id))
+                .await?;
         Ok(rec.value)
     }
 
@@ -227,12 +228,7 @@ impl Store {
             }
             let (tenant, ns, bundle) = (parts[0], parts[1], parts[2]);
             match self.lookup(tenant, ns, bundle).await {
-                Ok(rec) => out.push((
-                    tenant.to_string(),
-                    ns.to_string(),
-                    bundle.to_string(),
-                    rec,
-                )),
+                Ok(rec) => out.push((tenant.to_string(), ns.to_string(), bundle.to_string(), rec)),
                 Err(Error::NotFound) => continue,
                 Err(e) => return Err(e),
             }

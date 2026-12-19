@@ -34,6 +34,7 @@
 | `BOOKIE_ADDRS` | 冷启动 **seed**（如 `bookie-0..2...:3181`）；运行期 Create 候选跟 OL registry `/open-ledger/bookies/` 热更新，扩容 bookie **无需**改此项并滚动 Broker（design/20 §3.1） |
 | `OL_OXIA_PREFIX` | `/open-ledger/`（LedgerMeta，与 `/om/` 隔离） |
 | `OL_E` / `OL_QW` / `OL_QA` | `3` / `3` / `2` |
+| `MIN_BOOKIES` / `MIN_BOOKIE_CREATE_RATIO_PCT` | `3` / `80`（Create 须可写 ≥ max(E, min_bookies, ceil(highwater×80%))；[07 §4.1](../../develop/design/07-multitenancy.md)） |
 
 `BOOKIE_ADDRS` 必填（无内存 OL 回退）。
 

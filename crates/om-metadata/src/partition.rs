@@ -3,9 +3,7 @@
 //! One model only: every logical topic has N≥1 physical shards named
 //! `{logical}-partition-{i}` (design/05).
 
-use crate::{
-    cas_json, get_json, meta_kv, Error, PartitionMetaValue, Record, Result, Store,
-};
+use crate::{cas_json, get_json, meta_kv, Error, PartitionMetaValue, Record, Result, Store};
 
 /// Key for logical-topic partition metadata.
 ///
@@ -18,10 +16,7 @@ pub fn partition_meta_key(tenant: &str, ns: &str, topic: &str) -> String {
 ///
 /// Example: `orders` + `0` → `orders-partition-0`.
 pub fn physical_partition_leaf(logical_topic: &str, index: i32) -> String {
-    format!(
-        "{logical_topic}{}{index}",
-        meta_kv::PARTITION_NAME_INFIX
-    )
+    format!("{logical_topic}{}{index}", meta_kv::PARTITION_NAME_INFIX)
 }
 
 /// True when `topic_leaf` looks like `{name}-partition-{i}` (physical shard name).
@@ -92,12 +87,7 @@ impl Store {
     /// Delete partition metadata (topic delete path).
     ///
     /// Steps: load version → `raw.delete`; `NotFound` is Ok; retry on version conflict.
-    pub async fn delete_partition_meta(
-        &self,
-        tenant: &str,
-        ns: &str,
-        topic: &str,
-    ) -> Result<()> {
+    pub async fn delete_partition_meta(&self, tenant: &str, ns: &str, topic: &str) -> Result<()> {
         let key = partition_meta_key(tenant, ns, topic);
         for _ in 0..16 {
             let expect = match get_json::<PartitionMetaValue>(self.raw.as_ref(), &key).await {

@@ -53,6 +53,8 @@ Cover `om-*` crates and forced themes in `crates/om-tests`. Also forced:
 - Cursor CasAdvance forbids rollback; Shared skip-hole Cas must fail (M3)  
 - MarkOrphan / ledger-rollover Cas idempotent reentry  
 - Trim: no subscription → keep; any lagging cursor → keep; OPEN stays off the prefix; Index before OL Delete; retention not elapsed → keep ([41](../develop/design/41-trim.md))
+- Create admission: high-water=6 at 80% allows writable=5 and refuses writable=4; high-water does not auto-drop when writable shrinks ([07 §4.1](../develop/design/07-multitenancy.md))
+- After an Admin namespace `MinBookies` update, the local quota cache changes and the next Create on an already-loaded topic reads that cache; Unload is not required. Unset or `≤0` does not raise the Create floor
 
 ### 2.4 Gate
 

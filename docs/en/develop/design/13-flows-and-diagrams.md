@@ -482,7 +482,7 @@ sequenceDiagram
 
 ## 7. Scale-out: add Bookie (primary store)
 
-Authoritative hot-refresh algorithm and smoothness: [20 §3.1](./20-broker-openledger-contract.md) (**BK-pool**). `BOOKIE_ADDRS` is seed only; runtime SoT = OL Bookie Registry; **no** Broker rollout.
+Authoritative hot-refresh algorithm and smoothness: [20 §3.1](./20-broker-openledger-contract.md) (**BK-pool**). `BOOKIE_ADDRS` is seed only; runtime SoT = OL Bookie Registry; **no** Broker rollout. Create admission (writable ≥ E / min_bookies / high-water ratio) is [07 §4.1](./07-multitenancy.md): after multi-node loss, do not place new ledgers on the survivors.
 
 ### 7.1 Design diagram
 

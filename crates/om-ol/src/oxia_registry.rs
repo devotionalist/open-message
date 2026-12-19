@@ -2,7 +2,9 @@
 
 use om_metadata::OxiaKv;
 use open_ledger_client::bookie_registry::{keys as reg_keys, BookieInfo, BookieRegistry};
-use open_ledger_client::{parse_bookie_info_json, Error as OlClientError, Result as OlClientResult};
+use open_ledger_client::{
+    parse_bookie_info_json, Error as OlClientError, Result as OlClientResult,
+};
 
 /// Oxia list adapter for the OL bookie registry.
 pub struct OxiaBookieRegistry {

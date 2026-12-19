@@ -29,7 +29,7 @@
 |---|---|
 | `PUT /admin/v1/tenants/{t}` | 建租户 |
 | `DELETE /admin/v1/tenants/{t}` | 删租户（有下属 ns/topic 时 409；`?force=true` 级联） |
-| `PUT .../namespaces/{tenant}/{ns}` | 策略：persistence E/Qw/Qa、retention、quota（Namespace 挂在租户下） |
+| `PUT .../namespaces/{tenant}/{ns}` | 策略：persistence E/Qw/Qa、retention、quota、`MinBookies`（写入 Meta 与本机 quota 缓存；Create 读缓存，[07 §4.1](./07-multitenancy.md)） |
 | `DELETE .../namespaces/{tenant}/{ns}` | 删 ns（有 topic/ownership 时 409；`?force=true` 级联） |
 | `PUT .../topics/{topic}` | 建逻辑 topic（默认 N=1，物理 `{topic}-partition-0`） |
 | `PUT .../topics/{topic}/partitions?n=N` | 持久化分区元数据并 ensure `{topic}-partition-{0..N-1}`（N≥1）；禁止缩小 N |
@@ -97,8 +97,9 @@ BrokerNode 只存线协议 `addr`，**不含** Admin HTTP；v1 **必须**配置 
 | Unload（ns/bundle） | **已实现** |
 | Standby assign / promote | **已实现** |
 | health / stats / metrics / load alerts / drain / scale-in-check | **已实现** |
+| `GET/PUT /admin/v1/bookies/create-highwater` | **已实现**（Create 高水位；PUT 不得低于当前 `bookieWritable`；计划内 Bookie 缩容后下调，[07 §4.1](./07-multitenancy.md)） |
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
-| `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership） |
+| `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership；`MinBookies` 写入后本机 Create 读 quota 缓存；其他 Broker 随 trim 回填，无需 Unload） |
 | `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index；链非空须 `.../force` 或先 trim） |
 | Topic partitions ensure / GET meta / orphan reconcile | **已实现**（Meta `part/`；PUT 禁 shrink） |
 | `GET .../topics/{topic}/stats` | **已实现**（owner + 链长 + open LAC + 本地 load；非完整吞吐直方图；**不含**全量 `ledgerIds`） |

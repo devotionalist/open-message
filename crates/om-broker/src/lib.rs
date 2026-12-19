@@ -19,6 +19,7 @@ mod trim;
 
 pub use inject::FaultInject;
 pub use managed::ManagedLedger;
+pub use quota::Limiter;
 
 pub use server::Broker;
 
@@ -52,6 +53,8 @@ pub struct Config {
     pub persist_idem: bool,
     pub min_brokers: usize,
     pub min_bookies: usize,
+    /// Percent of writable high-water required before Create (design/07; default 80).
+    pub create_ratio_pct: u32,
     /// Fixed number of hash ranges per namespace (design/05); default 4.
     pub num_bundles: u32,
     /// Soft density cap for semi-auto unload (design/05 `max_bundles_per_broker`).
@@ -77,6 +80,7 @@ impl Default for Config {
             persist_idem: true,
             min_brokers: 1,
             min_bookies: 1,
+            create_ratio_pct: om_ol::DEFAULT_CREATE_RATIO_PCT,
             num_bundles: om_metadata::DEFAULT_NUM_BUNDLES,
             max_bundles_per_broker: 32,
             rebalance_cooldown: Duration::from_secs(30),
@@ -97,7 +101,7 @@ pub struct BrokerDeps {
 /// 2. Override `broker_id` from `BROKER_ID` or else `HOSTNAME`.
 /// 3. Set `advertise` from `ADVERTISE_ADDR`, else `{broker_id}{ADVERTISE_SUFFIX}` (default `:6650`).
 /// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` via [`normalize_listen`].
-/// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `PERSIST_IDEM`.
+/// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `MIN_BOOKIE_CREATE_RATIO_PCT`, `PERSIST_IDEM`.
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();
@@ -136,6 +140,9 @@ pub fn env_config() -> Config {
     }
     if let Some(n) = env_parse(env::MIN_BOOKIES) {
         c.min_bookies = n;
+    }
+    if let Some(n) = env_parse::<u32>(env::MIN_BOOKIE_CREATE_RATIO_PCT) {
+        c.create_ratio_pct = n.min(100);
     }
     if let Some(n) = env_parse(env::MIN_BROKERS) {
         c.min_brokers = n;

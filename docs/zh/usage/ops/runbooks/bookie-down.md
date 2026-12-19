@@ -15,14 +15,15 @@ Bookie 宕机/磁盘坏；`ol_underreplicated_ledgers` > 0；写超时。
 ## 3. 立即隔离
 
 - **Create 候选自动收敛**：进程挂 → registry ephemeral 消失；磁盘满/`--readonly` → `Readonly`。Broker reconcile 将其移出 `writable`（conn 可保留给 OPEN ledger）。**不必**人工改 `BOOKIE_ADDRS` 或滚动 Broker。  
-- **Qa 不足时禁止继续硬写**（让客户端重试/换 ledger）。
+- **Qa 不足时禁止继续硬写**（让客户端重试/换 ledger）。  
+- **Create 准入**：可写数低于 `max(E, min_bookies, ceil(highwater×ratio))` 时不再新建 ledger（默认 ratio 80%）。仍满足 Qa 的 OPEN 本继续写。看 Broker `stats` 的 `bookieWritable` / `bookieWritableHighwater` / `bookieCreateFloor`。
 
 ## 4. 步骤
 
 1. 确认节点与盘；确认 registry / Broker `bookieWritable` 已不再含故障节点。  
 2. 触发/等待 AutoRecovery。  
 3. 观察 underreplicated → 0。  
-4. 长期下线则走缩容 Bookie runbook（护栏）；人工只处理 AR / 缩容，不手改 Broker seed env。
+4. 长期下线则走缩容 Bookie 步骤（护栏）；缩容完成后 `PUT /admin/v1/bookies/create-highwater` 把 `writableHighwater` 降到当前可写数。人工只处理 AR / 缩容，不手改 Broker seed env。
 
 ## 5. 验证
 

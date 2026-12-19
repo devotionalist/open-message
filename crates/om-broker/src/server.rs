@@ -338,7 +338,7 @@ pub struct Broker {
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
     inject: Arc<crate::inject::FaultInject>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
-    pub(crate) quota: Limiter,
+    pub(crate) quota: Arc<Limiter>,
     load: LoadManager,
     flush: Arc<CursorFlusher>,
     /// Fixed worker tasks + bounded multi-consumer queue for Send → produce.
@@ -360,6 +360,8 @@ impl Broker {
         let rebalance_cooldown = cfg.rebalance_cooldown;
         let (workers, queue) = produce_pool_sizing();
         let produce_pool = AsyncPool::spawn(workers, queue, ProduceWork::run);
+        deps.ol
+            .configure_create_admission(cfg.min_bookies, cfg.create_ratio_pct);
         Arc::new(Self {
             cfg,
             meta: deps.meta,
@@ -379,7 +381,7 @@ impl Broker {
             ledger_rolls: AtomicU64::new(0),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
-            quota: Limiter::new(),
+            quota: Arc::new(Limiter::new()),
             load: LoadManager::new(100, rebalance_cooldown),
             flush,
             produce_pool,
@@ -421,15 +423,19 @@ impl Broker {
     /// Purpose: Bring the broker online—register the node, accept wire clients, renew leases, and optionally start admin HTTP.
     ///
     /// Steps:
-    /// 1. Write a Serving heartbeat into metadata (`put_node`).
-    /// 2. Bind the data TCP listener on `cfg.listen_addr`.
-    /// 3. Store a oneshot stop sender so [`Self::stop`] can tear down the accept loop.
-    /// 4. Spawn the accept loop: while not stopped, accept connections; drop new sockets when `accepting` is false (drain); otherwise spawn [`Self::serve_conn`].
-    /// 5. Spawn [`Self::renew_loop`] for node heartbeat + owned-bundle lease renewals.
-    /// 6. If `admin_addr` is non-empty, spawn the HTTP admin server.
+    /// 1. Sync Create high-water with durable Meta ([`Self::sync_bookie_create_capacity`]).
+    /// 2. Reload namespace policies into the quota cache so Create sees `MinBookies` after restart.
+    /// 3. Write a Serving heartbeat into metadata (`put_node`).
+    /// 4. Bind the data TCP listener on `cfg.listen_addr`.
+    /// 5. Store a oneshot stop sender so [`Self::stop`] can tear down the accept loop.
+    /// 6. Spawn the accept loop: while not stopped, accept connections; drop new sockets when `accepting` is false (drain); otherwise spawn [`Self::serve_conn`].
+    /// 7. Spawn [`Self::renew_loop`] for node heartbeat + owned-bundle lease renewals.
+    /// 8. If `admin_addr` is non-empty, spawn the HTTP admin server.
     ///
     /// Failure: bind / `put_node` errors abort start; accept errors log and end the accept task.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.sync_bookie_create_capacity().await;
+        self.reload_ns_policies_for_trim().await;
         self.meta
             .put_node(&self.cfg.broker_id, &self.node_record(status::SERVING))
             .await?;
@@ -498,13 +504,14 @@ impl Broker {
         self.flush.flush_now().await;
     }
 
-    /// Purpose: Mirror durable namespace policies into the in-memory limiter before trim.
+    /// Purpose: Mirror durable namespace policies into the in-memory limiter.
     ///
     /// Steps:
     /// 1. `list_ns_policies` from metadata.
-    /// 2. [`Self::set_policy`] each `(tenant, ns)` so `retention_ms` is current after restart.
+    /// 2. [`Self::set_policy`] each `(tenant, ns)` so retention and Create `MinBookies` match Meta.
     ///
-    /// Failure: list errors are logged; trim continues with whatever policies are already cached.
+    /// Failure: list errors are logged; callers continue with whatever policies are already cached.
+    /// Called at broker start and on each trim scan so other Brokers pick up Admin PUT.
     pub(crate) async fn reload_ns_policies_for_trim(&self) {
         match self.meta.list_ns_policies().await {
             Ok(rows) => {
@@ -545,7 +552,7 @@ impl Broker {
     /// Steps:
     /// 1. Tick on `cfg.trim_every`.
     /// 2. Exit when status is Stopped.
-    /// 3. [`crate::trim::Broker::trim_once`] while Serving.
+    /// 3. [`Self::sync_bookie_create_capacity`] then [`crate::trim::Broker::trim_once`] while Serving.
     async fn trim_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.cfg.trim_every);
         loop {
@@ -553,8 +560,57 @@ impl Broker {
             if self.status.lock().as_str() == status::STOPPED {
                 break;
             }
+            self.sync_bookie_create_capacity().await;
             self.trim_once().await;
         }
+    }
+
+    /// Purpose: Keep Create high-water aligned with durable Meta and the live pool.
+    ///
+    /// Steps:
+    /// 1. Read live pool high-water and writable count.
+    /// 2. Load durable `meta/bookie-create`; if missing, treat stored as 0.
+    /// 3. Raise the in-memory pool to the durable value so restart does not forget a larger cluster.
+    /// 4. If live high-water is above durable, CAS-raise Meta.
+    ///
+    /// Failure: Meta errors are logged; Create continues with the in-memory high-water.
+    pub(crate) async fn sync_bookie_create_capacity(&self) {
+        let stats = self.ol.bookie_pool_stats();
+        let stored = match self.meta.get_bookie_create_capacity().await {
+            Ok(rec) => rec.value.writable_highwater as usize,
+            Err(om_metadata::Error::NotFound) => 0,
+            Err(e) => {
+                tracing::warn!(error=%e, "bookie create highwater load failed");
+                return;
+            }
+        };
+        if stored > stats.writable_highwater {
+            self.ol.raise_writable_highwater(stored);
+        }
+        let live = self.ol.bookie_pool_stats().writable_highwater;
+        if live > stored {
+            if let Err(e) = self.meta.raise_bookie_create_highwater(live as u32).await {
+                tracing::warn!(error=%e, "bookie create highwater persist failed");
+            }
+        }
+    }
+
+    /// Purpose: Lower or set Create high-water after planned bookie scale-in.
+    ///
+    /// Steps:
+    /// 1. Refuse `highwater` below the live writable count.
+    /// 2. Persist `meta/bookie-create`.
+    /// 3. Install the value on the OL pool.
+    ///
+    /// Failure: below live writable, or Meta CAS errors.
+    pub async fn set_bookie_create_highwater(&self, highwater: u32) -> anyhow::Result<()> {
+        let writable = self.ol.bookie_pool_stats().writable as u32;
+        if highwater < writable {
+            anyhow::bail!("{}", crate::keys::admin::HIGHWATER_BELOW_WRITABLE);
+        }
+        self.meta.set_bookie_create_highwater(highwater).await?;
+        self.ol.set_writable_highwater(highwater as usize);
+        Ok(())
     }
 
     /// Purpose: Keep the broker node heartbeat fresh and renew every owned-bundle lease until Stopped.
@@ -806,9 +862,8 @@ impl Broker {
                 return Ok(rt);
             }
         }
-        let quorum = self
-            .policy(&tn.tenant, &tn.namespace)
-            .quorum_or(self.cfg.quorum);
+        let ns_policy = self.policy(&tn.tenant, &tn.namespace);
+        let quorum = ns_policy.quorum_or(self.cfg.quorum);
         let ml = Arc::new(ManagedLedger::new(
             &tn.tenant,
             &tn.namespace,
@@ -816,6 +871,7 @@ impl Broker {
             Arc::clone(&self.meta),
             Arc::clone(&self.ol),
             quorum,
+            Arc::clone(&self.quota),
             Arc::clone(&self.inject),
             Arc::clone(&self.orphan_marked),
         ));
@@ -2193,7 +2249,7 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Snapshot owned-bundle count and status string under their locks.
-    /// 2. Snapshot OL bookie pool known/writable (design/20 §3.1).
+    /// 2. Snapshot OL bookie pool known/writable/high-water and Create floor (design/20 §3.1, design/07).
     /// 3. Emit brokerId, status, owned, produce counters, topics, idempotentHit, orphanMarked, bookie pool, trimDeleted, ledgerRolls.
     pub fn stats_json(&self) -> String {
         let owned = self.owned.lock().len();
@@ -2211,6 +2267,11 @@ impl Broker {
             (stats_keys::ORPHAN_MARKED): self.orphan_marked.load(Ordering::Relaxed),
             (stats_keys::BOOKIE_KNOWN): pool.known,
             (stats_keys::BOOKIE_WRITABLE): pool.writable,
+            (stats_keys::BOOKIE_WRITABLE_HIGHWATER): pool.writable_highwater,
+            (stats_keys::BOOKIE_CREATE_FLOOR): self.ol.create_capacity_floor(
+                self.cfg.quorum.e as usize,
+                self.cfg.quorum.qa as usize,
+            ),
             (stats_keys::TRIM_DELETED): self.trim_deleted.load(Ordering::Relaxed),
             (stats_keys::LEDGER_ROLLS): self.ledger_rolls.load(Ordering::Relaxed),
         })

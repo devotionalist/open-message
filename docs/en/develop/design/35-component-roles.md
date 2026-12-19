@@ -133,7 +133,7 @@ All below live **inside the Broker process**; authoritative durability remains e
 | **OwnershipService** | Bundle lease and epoch | TryAcquire / Renew / Unload / Promote CAS | Move ledger bytes, change cursor | OwnershipStore |
 | **TopicManager** | Topic runtime assembly | Lazy Load ML+Dispatcher+Cursor; tear down on Unload | Storage replication | Memory |
 | **ManagedLedger** | Logical-log orchestration | Assign entryId; pre-create successor; roll and attach; call OL Client; Cas LedgerIndex; owner trim unlink | Write LedgerMeta; run AR; scan Bookie disk; treat unattached successor as open | Chain in LedgerIndex; bytes in OL |
-| **open-ledger Client (in-process lib)** | Storage RPC facade | Create/Append/Fence/Recover/Close/Read/Offload/MarkOrphan | Business Ownership/Cursor | Writes OL Meta via it |
+| **open-ledger Client (in-process lib)** | Storage RPC facade | Create (writable-floor admission) / Append / Fence / Recover / Close / Read / Offload / MarkOrphan | Business Ownership/Cursor; spreading new ensembles across survivors after multi-bookie loss | Writes OL Meta via it |
 | **CursorService** | Subscription positions | Create/Get; Ack merge; CasAdvance; forced flush on Unload | Message bodies; Standby overwrite authority | CursorStore |
 | **Dispatcher** | Pick Consumer by mode | Exclusive/Failover/Shared/Key_Shared; permits; redelivery queues | Persist positions (CursorService) | Memory |
 | **EntryCache** | Hot-read acceleration | Tailing hits | Act as durable authority | Disposable |

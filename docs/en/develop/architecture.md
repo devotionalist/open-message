@@ -478,6 +478,7 @@ Broker **must not** maintain authoritative Ownership / LedgerIndex / Cursor on l
 - New bookie joins ensemble **candidate pool**  
 - **Default: do not move historical ledgers**; **newly Created ledgers** may pick the new bookie  
 - Writes to a single OPEN ledger still limited by its ensemble members’ capacity → rely on **Close + new ledger** to scatter subsequent writes  
+- After multi-bookie loss, do not place new ledgers on the survivors: Create must meet the writable floor in [07 §4.1](./design/07-multitenancy.md); OPEN ledgers that still meet Qa keep writing  
 - Replica repair (AutoRecovery) is not a scale-out prerequisite, but is a **durability closed-loop must (M3)**; M1 may start with `E=Qw=Qa=1`, true quorum from M2
 
 ### 6.3 Metadata

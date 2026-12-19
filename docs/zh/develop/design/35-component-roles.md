@@ -133,7 +133,7 @@ flowchart TB
 | **OwnershipService** | bundle 租约与 epoch | TryAcquire / Renew / Unload / Promote CAS | 搬账本字节、改 cursor | OwnershipStore |
 | **TopicManager** | topic 运行时装配 | 懒 Load ML；按需建 **SubscriptionRuntime**（每 sub 一个 Dispatcher+cursor）；Unload 停全部 sub 并刷 Cursor | 存储复制 | 内存 |
 | **ManagedLedger** | 逻辑日志编排 | 赋序 entryId；预先 Create 后继；滚本挂链；调 OL Client；Cas LedgerIndex；Owner trim 摘链 | 写 LedgerMeta；跑 AR；自扫 Bookie 盘；把未挂链后继当 open | 链在 LedgerIndex；字节在 OL |
-| **open-ledger Client（进程内库）** | 存储 RPC 门面 | Create/Append/Fence/Recover/Close/Read/Offload/MarkOrphan | 业务 Ownership/Cursor | 经其写 OL Meta |
+| **open-ledger Client（进程内库）** | 存储 RPC 门面 | Create（含可写门槛准入）/Append/Fence/Recover/Close/Read/Offload/MarkOrphan | 业务 Ownership/Cursor；多 Bookie 故障后把新 ensemble 铺满剩余节点 | 经其写 OL Meta |
 | **CursorService** | 订阅位点 | Create/Get/`ensure_cursor`；Ack 合并；CasAdvance（Shared 禁跳洞）；Unload 强制刷 | 消息体；Standby 覆盖权威 | CursorStore |
 | **Dispatcher** | **一个 subscription** 内按模式选 Consumer | Exclusive/Failover/Shared/Key_Shared；permits；Nack 重投队列 | 持久化位点（交给 CursorService）；跨 sub 分发 | 内存 |
 | **EntryCache** | 热读加速 | tailing 命中 | 当权威耐久 | 可丢 |

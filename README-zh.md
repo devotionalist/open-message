@@ -160,6 +160,7 @@ cargo test
 | `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` | 客户端 `BatchSend` 攒批（omstress）：linger / 条数 / 字节；Broker 把 N 条打进同一 ledger entry |
 | `OPENLEDGER_QW_TAIL` | Qa 早返回后的异步 Qw-tail 信号量 permits（K8s：`512`；默认 `max(128,4×CPU)`）。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` sync 桥 OS 池默认/上限 **`2×CPU`**；produce 走 Tokio `append_entry_async`。Broker/proxy Tokio：workers=`1×CPU`，`max_blocking_threads`=`2×CPU` |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum（k8s 默认 3/2/2） |
+| `MIN_BOOKIES` / `MIN_BOOKIE_CREATE_RATIO_PCT` | Create 准入：可写 ≥ max(E, MIN_BOOKIES, ceil(highwater×ratio))；ratio 默认 80 |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker 监听与 Admin |
 
 本地 K8s：

@@ -54,12 +54,19 @@ Config keys (Namespace or cluster default; implementation names may vary, **sema
 |---|---|---|
 | `min_brokers_in_isolation_group` | minimum Brokers allowed to serve in group | `2` (single-group demo may set `1`, **must not** label production HA) |
 | `min_bookies_in_isolation_group` | minimum Bookies selectable for ensemble in group | `max(Qa, 2)` |
+| `writableHighwater` | largest writable Bookie count seen for this cluster (Meta `meta/bookie-create`) | rises with the Create pool; planned scale-in lowers it via Admin |
+| `MIN_BOOKIE_CREATE_RATIO_PCT` | percent of high-water required as writable count before Create | `80` (`0` disables the ratio; E/Qa/min_bookies still apply) |
 
 **Enforcement**:
 
 1. Before Admin/LoadManager **scale-in** or node removal: if surviving &lt; min after op → **reject** and alert.  
 2. Acquire: when group lacks enough Ready Brokers, must not place owner outside group (unless explicit `failover-to-default`, default off).  
-3. New ledger: when Client selects ensemble, if in-group candidates &lt; `min_bookies` or &lt; Qa → `Unavailable`; do not silently use out-of-group disks (default).  
+3. New ledger: writable candidates must be ≥ `max(E, Qa, min_bookies, namespace minBookies, ceil(writableHighwater × ratio))`, else `Unavailable`. Do not silently use out-of-group disks (default).  
+4. When Create is refused: **do not** place new ensembles on the survivors. The current OPEN ledger keeps writing while Qa still holds; size/time roll is skipped. Fenced / load that must Create fails and clients retry.  
+5. High-water only rises automatically, so a Broker restart after failure does not treat the remaining writable count as the full cluster. After planned Bookie scale-in, `PUT /admin/v1/bookies/create-highwater`.  
+6. Namespace `MinBookies` is written by Admin `PUT .../namespaces/{tenant}/{ns}` (or `/policies`) into Meta and into the quota policy cache of the Broker that handled the request. Create / pre-create / roll read that local cache; Unload is not required. Other Brokers refill the cache from Meta at start and on each trim scan (default trim period about 10s). Unset or `MinBookies≤0` (including a cache miss) does not raise the floor; Create still uses E / cluster `MIN_BOOKIES` / ratio. Cluster `MIN_BOOKIES` remains process-start config.
+
+**Why sound**: Create gated only on `writable ≥ E` still spreads new ledgers onto 4 survivors after 2 of 6 bookies die, stacking writes and AR copies until the cluster collapses. The ratio floor stops new ledgers when too many bookies are gone and leaves capacity for OPEN ledgers that still meet Qa plus repair. Rejected alternative: immediately move all cluster writes onto remaining nodes. Cost: during a multi-bookie outage, new topic load / roll after AR fence may be temporarily unwritable. Acceptance: high-water 6 at 80% still Creates with 5 writable and returns `Unavailable` with 4; produce continues on the old ledger while Qa holds.
 
 Aligned with [32](./32-operations.md) scale-in guardrails and ops `scale-in` runbook.
 

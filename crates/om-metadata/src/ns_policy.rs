@@ -1,8 +1,6 @@
 //! Durable namespace policy CAS (`ns/policy/{tenant}/{ns}`).
 
-use crate::{
-    cas_json, get_json, meta_kv, Error, NamespacePolicyValue, Record, Result, Store,
-};
+use crate::{cas_json, get_json, meta_kv, Error, NamespacePolicyValue, Record, Result, Store};
 
 /// Key for a namespace policy record.
 ///

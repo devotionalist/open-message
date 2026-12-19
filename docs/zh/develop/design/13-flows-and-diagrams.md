@@ -482,7 +482,7 @@ sequenceDiagram
 
 ## 7. 扩容：加 Bookie（主存）
 
-权威热更新算法与平滑约束：[20 §3.1](./20-broker-openledger-contract.md)（**BK-pool**）。`BOOKIE_ADDRS` 仅 seed；运行期 SoT = OL Bookie Registry；**无需**滚动 Broker。
+权威热更新算法与平滑约束：[20 §3.1](./20-broker-openledger-contract.md)（**BK-pool**）。`BOOKIE_ADDRS` 仅 seed；运行期 SoT = OL Bookie Registry；**无需**滚动 Broker。Create 准入（可写 ≥ E/min_bookies/high-water 比例）见 [07 §4.1](./07-multitenancy.md)：多节点故障后禁止把新 ledger 铺到剩余节点。
 
 ### 7.1 设计图
 

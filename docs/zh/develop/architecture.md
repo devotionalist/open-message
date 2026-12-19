@@ -478,6 +478,7 @@ Broker **不得**在本地磁盘维护权威 Ownership / LedgerIndex / Cursor；
 - 新 bookie 加入 ensemble **候选池**  
 - **默认不搬历史 ledger**；**新 Create 的 ledger** 可选中新 bookie  
 - 单 OPEN ledger 的写仍受其 ensemble 成员容量限制 → 靠 **Close + 新 ledger** 把后续写打散  
+- 多 Bookie 故障后禁止把新 ledger 铺到剩余节点：Create 须满足 [07 §4.1](./design/07-multitenancy.md) 可写门槛；仍满足 Qa 的 OPEN 本继续写  
 - 副本修复（AutoRecovery）不是扩容前提，但是 **耐久闭环必做（M3）**；M1 可先 `E=Qw=Qa=1`，M2 起真 quorum
 
 ### 6.3 Metadata

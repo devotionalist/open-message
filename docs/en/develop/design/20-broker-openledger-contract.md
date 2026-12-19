@@ -78,7 +78,7 @@ Client: `open_ledger_client::BookieRegistry::list_alive` / `list_writable` (OM O
 | Address change | Swap `Arc` only after new dial OK |
 | Existing ensembles | Do not rewrite OPEN; do not move CLOSED |
 
-Reconcile: **Oxia notifications watch** on `/open-ledger/bookies/` + periodic list fallback (`OL_BOOKIE_RECONCILE_SECS`, default 5). Writable &lt; E → Create `Unavailable`.
+Reconcile: **Oxia notifications watch** on `/open-ledger/bookies/` + periodic list fallback (`OL_BOOKIE_RECONCILE_SECS`, default 5). Create admission is [07 §4.1](./07-multitenancy.md): writable count must be ≥ `max(E, Qa, min_bookies, ceil(highwater×ratio))`, else `Unavailable`.
 
 **Ops**: scale bookie → registry visible → no Broker env/roll; disk full or `--readonly` → leave Create pool automatically.
 
@@ -140,7 +140,7 @@ sequenceDiagram
 |---|---|
 | Seed dial OK, registry still empty | Serve with seed as writable; grow pool when registry appears |
 | Seed &lt; E, registry lagging | Create → `Unavailable` (backoff); recovers after reconcile |
-| Writable &lt; E (isolation too tight / mostly Readonly) | Create → `Unavailable`; do not clear existing conns |
+| Writable below the Create floor (E / min_bookies / high-water ratio; isolation too tight / mostly Readonly / multi-node loss) | Create → `Unavailable`; do not clear existing conns; OPEN ledgers that still meet Qa keep writing |
 | Registry list fail / empty scan | **Do not** clear pool; warn + prior snapshot |
 | Existing OPEN / CLOSED ledgers | **Do not** rewrite fragments; history stays |
 

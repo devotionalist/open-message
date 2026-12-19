@@ -160,6 +160,7 @@ cargo test
 | `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` | Client `BatchSend` coalesce (omstress): linger / max msgs / max bytes; Broker packs N msgs into one ledger entry |
 | `OPENLEDGER_QW_TAIL` | Async Qw-tail semaphore permits after Qa return (K8s: `512`; default `max(128,4×CPU)`). `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` sync-bridge OS pools default/cap **`2×CPU`**; produce uses Tokio `append_entry_async`. Broker/proxy Tokio: workers=`1×CPU`, `max_blocking_threads`=`2×CPU` |
 | `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum (K8s default 3/2/2) |
+| `MIN_BOOKIES` / `MIN_BOOKIE_CREATE_RATIO_PCT` | Create admission: writable ≥ max(E, MIN_BOOKIES, ceil(highwater×ratio)); default ratio 80 |
 | `LISTEN_ADDR` / `ADMIN_ADDR` / `AUTH_TOKEN` | Broker listen addresses and Admin |
 
 Local K8s:

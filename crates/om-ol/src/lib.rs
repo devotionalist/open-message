@@ -7,6 +7,7 @@
 
 mod bookie_pool;
 mod constants;
+mod create_guard;
 mod oxia_meta;
 mod oxia_registry;
 mod registry_watch;
@@ -17,6 +18,7 @@ pub use constants::{
     bookie_reg, defaults as ol_defaults, env as ol_env, err_tag, identity as ol_identity,
     kv as ol_kv, meta_state,
 };
+pub use create_guard::{admit_create, create_writable_floor, DEFAULT_CREATE_RATIO_PCT};
 pub use remote::RemoteOl;
 
 use thiserror::Error;
@@ -59,11 +61,7 @@ impl Default for QuorumPolicy {
     ///
     /// Steps: return `QuorumPolicy { e: 1, qw: 1, qa: 1 }`.
     fn default() -> Self {
-        Self {
-            e: 1,
-            qw: 1,
-            qa: 1,
-        }
+        Self { e: 1, qw: 1, qa: 1 }
     }
 }
 

@@ -29,7 +29,7 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 |---|---|
 | `PUT /admin/v1/tenants/{t}` | Create tenant |
 | `DELETE /admin/v1/tenants/{t}` | Delete tenant (409 if children remain; `?force=true` cascades) |
-| `PUT .../namespaces/{tenant}/{ns}` | Policy: persistence E/Qw/Qa, retention, quota (namespace is under tenant) |
+| `PUT .../namespaces/{tenant}/{ns}` | Policy: persistence E/Qw/Qa, retention, quota, `MinBookies` (writes Meta and the local quota cache; Create reads the cache, [07 §4.1](./07-multitenancy.md)) |
 | `DELETE .../namespaces/{tenant}/{ns}` | Delete ns (409 if topics/ownership remain; `?force=true` cascades) |
 | `PUT .../topics/{topic}` | Create logical topic (default N=1, physical `{topic}-partition-0`) |
 | `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused |
@@ -97,8 +97,9 @@ BrokerNode stores wire `addr` only, **not** Admin HTTP; v1 **requires** `OM_CONS
 | Unload (ns/bundle) | **Implemented** |
 | Standby assign / promote | **Implemented** |
 | health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** |
+| `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
-| `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership) |
+| `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |
 | `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
 | Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
 | `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load; not full throughput histograms; **no** full `ledgerIds`) |

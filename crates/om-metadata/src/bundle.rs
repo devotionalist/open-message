@@ -114,10 +114,14 @@ mod tests {
 
     #[test]
     fn different_topics_can_land_on_different_bundles() {
-        let ids: std::collections::HashSet<_> = ["demo", "demo1", "demo2", "demo3", "alpha", "beta"]
-            .iter()
-            .map(|t| bundle_id_for_topic("public", "default", t, 4))
-            .collect();
-        assert!(ids.len() >= 2, "expected hash scatter across bundles, got {ids:?}");
+        let ids: std::collections::HashSet<_> =
+            ["demo", "demo1", "demo2", "demo3", "alpha", "beta"]
+                .iter()
+                .map(|t| bundle_id_for_topic("public", "default", t, 4))
+                .collect();
+        assert!(
+            ids.len() >= 2,
+            "expected hash scatter across bundles, got {ids:?}"
+        );
     }
 }

@@ -62,6 +62,8 @@ pub mod env {
     pub const OL_QA: &str = "OL_QA";
     pub const MIN_BOOKIES: &str = "MIN_BOOKIES";
     pub const MIN_BROKERS: &str = "MIN_BROKERS";
+    /// Percent of writable bookie high-water required to Create a new ledger (default 80).
+    pub const MIN_BOOKIE_CREATE_RATIO_PCT: &str = "MIN_BOOKIE_CREATE_RATIO_PCT";
     pub const PERSIST_IDEM: &str = "PERSIST_IDEM";
     /// When `1`/`true`, honor admin `/admin/v1/debug/fault` arms (design 12 / 27 chaos).
     pub const FAULT_INJECT: &str = "OM_FAULT_INJECT";
@@ -119,6 +121,10 @@ pub mod stats {
     pub const BOOKIE_KNOWN: &str = "bookieKnown";
     /// Bookies eligible for new Create ensembles (registry-reconciled).
     pub const BOOKIE_WRITABLE: &str = "bookieWritable";
+    /// Largest writable bookie count observed (Create capacity high-water).
+    pub const BOOKIE_WRITABLE_HIGHWATER: &str = "bookieWritableHighwater";
+    /// Minimum writable bookies required to Create (min_bookies and high-water ratio).
+    pub const BOOKIE_CREATE_FLOOR: &str = "bookieCreateFloor";
     /// CLOSED ledgers unlinked and deleted by the trim scheduler.
     pub const TRIM_DELETED: &str = "trimDeleted";
     /// Successful size/time ledger rolls.
@@ -131,6 +137,8 @@ pub mod paths {
     pub const STATS: &str = "/admin/v1/stats";
     pub const DRAIN: &str = "/admin/v1/brokers/drain";
     pub const SCALE_IN_CHECK: &str = "/admin/v1/brokers/scale-in-check";
+    /// GET/PUT durable Create high-water (`writableHighwater`).
+    pub const BOOKIE_CREATE: &str = "/admin/v1/bookies/create-highwater";
     pub const BROKERS: &str = "/admin/v1/brokers";
     pub const TENANT: &str = "/admin/v1/tenants/{tenant}";
     pub const NAMESPACE: &str = "/admin/v1/namespaces/{tenant}/{ns}";
@@ -192,6 +200,12 @@ pub mod admin {
     pub const STATUS: &str = "status";
     pub const ALLOWED: &str = "allowed";
     pub const MIN_BROKERS: &str = "minBrokers";
+    /// Durable / live Create high-water JSON field.
+    pub const WRITABLE_HIGHWATER: &str = "writableHighwater";
+    /// Live writable bookie count on GET create-highwater.
+    pub const BOOKIE_WRITABLE: &str = "bookieWritable";
+    /// Create refused when PUT high-water is below live writable.
+    pub const HIGHWATER_BELOW_WRITABLE: &str = "writableHighwater below live bookieWritable";
     pub const UNLOADED: &str = "unloaded";
     pub const STANDBY: &str = "standby";
     pub const PROMOTED: &str = "promoted";

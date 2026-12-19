@@ -78,7 +78,7 @@ Client：`open_ledger_client::BookieRegistry::list_alive` / `list_writable`（�
 | 地址变更 | 新地址 dial 成功后再换 `Arc` |
 | 已有 ensemble | 不改 OPEN fragment；不搬 CLOSED |
 
-调和：**Oxia notifications watch**（前缀 `/open-ledger/bookies/`）+ 周期 list 兜底（`OL_BOOKIE_RECONCILE_SECS`，默认 5）。Writable &lt; E → Create `Unavailable`。
+调和：**Oxia notifications watch**（前缀 `/open-ledger/bookies/`）+ 周期 list 兜底（`OL_BOOKIE_RECONCILE_SECS`，默认 5）。Create 准入见 [07 §4.1](./07-multitenancy.md)：可写数须 ≥ `max(E, Qa, min_bookies, ceil(highwater×ratio))`，否则 `Unavailable`。
 
 **运维**：scale bookie → registry 可见 → **无需**改 Broker env / 滚动；磁盘满或 `--readonly` → 自动退出新选点池。
 
@@ -140,7 +140,7 @@ sequenceDiagram
 |---|---|
 | Seed dial 成功、registry 尚空 | 用 seed 作 writable；registry 出现后扩池 |
 | Seed 不足 E、registry 滞后 | Create → `Unavailable`（退避）；调和后恢复 |
-| Writable &lt; E（隔离组过窄 / 多数 Readonly） | Create → `Unavailable`；不清空已有 conn |
+| 可写 &lt; Create 门槛（E / min_bookies / high-water 比例；隔离组过窄 / 多数 Readonly / 多节点宕机） | Create → `Unavailable`；不清空已有 conn；仍满足 Qa 的 OPEN 本继续写 |
 | Registry list 失败 / 扫空 | **不**清空池；warn + 上一快照 |
 | 已有 OPEN / CLOSED ledger | **不改** fragment；历史不动 |
 

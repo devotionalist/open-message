@@ -6,6 +6,7 @@
 //! Dial / recover / fence stay on blocking edges (`spawn_blocking` / dedicated threads).
 
 use crate::bookie_pool::{spawn_reconcile_loop, BookiePool, BookiePoolStats};
+use crate::create_guard::{admit_create, DEFAULT_CREATE_RATIO_PCT};
 use crate::oxia_meta::OxiaLedgerMetaStore;
 use crate::oxia_registry::OxiaBookieRegistry;
 use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
@@ -16,7 +17,7 @@ use open_ledger_client::{
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -45,6 +46,10 @@ struct Inner {
     orphans: Mutex<HashSet<u64>>,
     offload: Mutex<std::collections::HashMap<u64, String>>,
     master_key: Vec<u8>,
+    /// Cluster Create floor from `MIN_BOOKIES` (design/07).
+    min_bookies: AtomicUsize,
+    /// Percent of writable high-water required before Create (default 80).
+    create_ratio_pct: AtomicU32,
 }
 
 /// Production OL adapter: dial openledgerd bookies, CAS LedgerMeta via Oxia.
@@ -171,13 +176,58 @@ impl RemoteOl {
                 orphans: Mutex::new(HashSet::new()),
                 offload: Mutex::new(std::collections::HashMap::new()),
                 master_key: crate::ol_identity::MASTER_KEY.to_vec(),
+                min_bookies: AtomicUsize::new(1),
+                create_ratio_pct: AtomicU32::new(DEFAULT_CREATE_RATIO_PCT),
             }),
         }))
     }
 
-    /// Snapshot bookie pool sizes (known conns / Create-writable).
+    /// Snapshot bookie pool sizes (known conns / Create-writable / high-water).
     pub fn bookie_pool_stats(&self) -> BookiePoolStats {
         self.inner.pool.stats()
+    }
+
+    /// Purpose: Install cluster Create admission floors from broker config.
+    ///
+    /// Steps:
+    /// 1. Store `min_bookies` (at least 1).
+    /// 2. Store `ratio_pct` capped at 100 (`0` disables the high-water ratio).
+    pub fn configure_create_admission(&self, min_bookies: usize, ratio_pct: u32) {
+        self.inner
+            .min_bookies
+            .store(min_bookies.max(1), Ordering::Relaxed);
+        self.inner
+            .create_ratio_pct
+            .store(ratio_pct.min(100), Ordering::Relaxed);
+    }
+
+    /// Purpose: Raise the Create high-water from durable Meta or a live pool peak.
+    ///
+    /// Steps: [`BookiePool::raise_writable_highwater`].
+    pub fn raise_writable_highwater(&self, n: usize) {
+        self.inner.pool.raise_writable_highwater(n);
+    }
+
+    /// Purpose: Set the Create high-water after planned bookie scale-in.
+    ///
+    /// Steps: [`BookiePool::set_writable_highwater`]. Callers refuse values below live writable.
+    pub fn set_writable_highwater(&self, n: usize) {
+        self.inner.pool.set_writable_highwater(n);
+    }
+
+    /// Purpose: Snapshot the Create writable floor for stats using this process quorum.
+    ///
+    /// Steps: [`create_writable_floor`] with `ensemble`/`qa`, cluster `min_bookies`, and high-water ratio.
+    pub fn create_capacity_floor(&self, ensemble: usize, qa: usize) -> usize {
+        let stats = self.inner.pool.stats();
+        crate::create_writable_floor(
+            ensemble,
+            qa,
+            self.inner.min_bookies.load(Ordering::Relaxed),
+            0,
+            stats.writable_highwater,
+            self.inner.create_ratio_pct.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -223,12 +273,15 @@ impl RemoteOl {
     /// Allocate a ledger id, create open meta on Oxia, and install a pipeline writer.
     ///
     /// Steps:
-    /// 1. On a blocking task: clamp/validate quorum; pick round-robin ensemble of size `e`.
-    /// 2. `alloc_ledger_id` + `create_open_ledger` with the shared master key.
-    /// 3. Insert [`WriterSlot`] (`lac=-1`, empty pending/completed, fresh `Notify`) and return id.
+    /// 1. On a blocking task: clamp/validate quorum; refuse Create when writable is below
+    ///    `max(E, Qa, min_bookies, ns_min_bookies, ceil(highwater * ratio))`.
+    /// 2. Pick a round-robin ensemble of size `e`.
+    /// 3. `alloc_ledger_id` + `create_open_ledger` with the shared master key.
+    /// 4. Insert [`WriterSlot`] (`lac=-1`, empty pending/completed, fresh `Notify`) and return id.
     ///
-    /// Failure: not enough bookies → `Unavailable`; invalid quorum / meta errors mapped.
-    pub async fn create(&self, policy: QuorumPolicy) -> Result<u64> {
+    /// Failure: Create admission or not enough bookies → `Unavailable`; invalid quorum / meta errors mapped.
+    /// Existing OPEN ledgers are not closed by this check.
+    pub async fn create(&self, policy: QuorumPolicy, ns_min_bookies: usize) -> Result<u64> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let q = Quorum {
@@ -242,8 +295,21 @@ impl RemoteOl {
             let ensemble = {
                 let n = writable.len();
                 let e = q.e as usize;
-                if e > n {
-                    return Err(Error::Unavailable(format!("need {e} bookies, have {n}")));
+                let highwater = inner.pool.writable_highwater();
+                let min_bookies = inner.min_bookies.load(Ordering::Relaxed);
+                let ratio_pct = inner.create_ratio_pct.load(Ordering::Relaxed);
+                if let Err(need) = admit_create(
+                    n,
+                    e,
+                    q.qa as usize,
+                    min_bookies,
+                    ns_min_bookies,
+                    highwater,
+                    ratio_pct,
+                ) {
+                    return Err(Error::Unavailable(format!(
+                        "need {need} writable bookies to create, have {n} (highwater {highwater})"
+                    )));
                 }
                 let start = inner.ens_start.fetch_add(1, Ordering::Relaxed) as usize % n;
                 (0..e)

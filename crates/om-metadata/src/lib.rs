@@ -2,6 +2,7 @@
 //!
 //! Backends: Oxia (production default) and in-memory (tests). OpenKV is not supported.
 
+mod bookie_create;
 mod bundle;
 mod constants;
 mod cursor;
@@ -17,8 +18,9 @@ mod schema;
 mod tenant;
 mod types;
 
+pub use bookie_create::bookie_create_key;
 pub use bundle::{
-    bundle_id_for_topic, bundle_ids, format_bundle_id, fnv1a32, DEFAULT_NUM_BUNDLES,
+    bundle_id_for_topic, bundle_ids, fnv1a32, format_bundle_id, DEFAULT_NUM_BUNDLES,
     FULL_RANGE_BUNDLE,
 };
 pub use constants::{
@@ -154,10 +156,7 @@ pub fn cursor_ledger_acks_key(
     sub: &str,
     ledger_id: u64,
 ) -> String {
-    format!(
-        "{}/{tenant}/{ns}/{topic}/{sub}/l/{ledger_id}",
-        meta_kv::CUR
-    )
+    format!("{}/{tenant}/{ns}/{topic}/{sub}/l/{ledger_id}", meta_kv::CUR)
 }
 
 /// Key for subscription cursor.
@@ -178,13 +177,7 @@ pub fn node_key(broker_id: &str) -> String {
 ///
 /// Steps: format `schema/{tenant}/{ns}/{topic}`.
 pub fn schema_key(tenant: &str, ns: &str, topic: &str) -> String {
-    format!(
-        "{}{}/{}/{}",
-        meta_kv::SCHEMA_PREFIX,
-        tenant,
-        ns,
-        topic
-    )
+    format!("{}{}/{}/{}", meta_kv::SCHEMA_PREFIX, tenant, ns, topic)
 }
 
 pub fn idem_key(tenant: &str, ns: &str, topic: &str, producer: &str) -> String {
