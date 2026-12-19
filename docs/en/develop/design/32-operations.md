@@ -155,7 +155,7 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 |---|---|---|
 | Broker | `GET /metrics` on `ADMIN_ADDR` (no Bearer; cluster scrape only) | Prometheus text |
 | Proxy | `GET /metrics` on `OM_METRICS_ADDR` (default `:9090`) | Prometheus text |
-| Bookie / AR / OL admin | open-ledger `:3182` / `:3183` / OL `:8080` | already Prometheus |
+| Bookie / AR | open-ledger `:3182` / `:3183`; each node reports only itself | already Prometheus |
 | Oxia | Meta's own port | quorum / Cas; OM does not fake these |
 
 `GET /admin/v1/stats` **stays JSON** for `omctl` snapshots. `/metrics` is **not** JSON.

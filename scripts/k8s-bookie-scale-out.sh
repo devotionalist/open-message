@@ -76,31 +76,36 @@ bookie_addrs_csv() {
   echo "${parts[*]}"
 }
 
-# Robust parse: strip trailing kubectl "pod deleted" noise if present.
+# Count bookies whose local AR sidecar reports registered + Writable.
 cluster_json_alive() {
-  # Retry: ephemeral curl pods occasionally return empty under API pressure.
-  local attempt raw n
+  local attempt n pod raw registered
   for attempt in 1 2 3; do
-    raw="$(kubectl -n "$OL_NS" run "bk-cl-${RANDOM}" --rm -i --restart=Never \
-      --image=curlimages/curl:8.5.0 -- \
-      curl -sfS --max-time 15 \
-      "http://openledger-admin.${OL_NS}.svc.cluster.local:8080/api/v1/cluster" 2>/dev/null || true)"
-    n="$(printf '%s' "$raw" | python3 -c '
+    n=0
+    for pod in $(kubectl -n "$OL_NS" get pods -l app=bookie \
+      --field-selector=status.phase=Running \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
+      [[ -z "$pod" ]] && continue
+      raw="$(kubectl get --raw \
+        "/api/v1/namespaces/${OL_NS}/pods/${pod}:3183/proxy/api/v1/status" 2>/dev/null || true)"
+      registered="$(printf '%s' "$raw" | python3 -c '
 import sys, json, re
 s = sys.stdin.read()
 m = re.search(r"\{.*\}", s, re.S)
 if not m:
-    print(-1)
     raise SystemExit
 d = json.loads(m.group(0))
-books = d.get("bookies") or []
-print(len(books) if books else int(d.get("alive_bookies") or d.get("aliveBookies") or 0))
-' 2>/dev/null || echo -1)"
-    if [[ "${n:- -1}" -ge 0 ]]; then
-      echo "$n"
-      return 0
-    fi
-    sleep 2
+ok = d.get("registry_registered")
+if ok is None:
+    ok = d.get("registryRegistered")
+writable = d.get("writable")
+print("1" if ok and writable else "0")
+' 2>/dev/null || echo 0)"
+      if [[ "$registered" == "1" ]]; then
+        n=$((n + 1))
+      fi
+    done
+    echo "$n"
+    return 0
   done
   echo 0
 }
@@ -301,7 +306,7 @@ echo "==> scale bookie StatefulSet ${BEFORE_REPLICAS} -> ${SCALE_TO}"
 kubectl -n "$OL_NS" scale sts/bookie --replicas="$SCALE_TO"
 kubectl -n "$OL_NS" rollout status sts/bookie --timeout=420s
 
-echo "==> wait for openledger-admin to list $SCALE_TO bookies (heal stuck Oxia sessions)"
+echo "==> wait for $SCALE_TO bookie sidecars to report Writable registry (heal stuck Oxia sessions)"
 ALIVE_MID=0
 DEADLINE=$((SECONDS + 240))
 HEAL_ATTEMPTED=0

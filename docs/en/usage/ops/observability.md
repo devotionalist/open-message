@@ -12,12 +12,12 @@ Series names follow the Prometheus constants in `crates/om-admin`.
 |---|---|---|
 | Broker | `:8080/metrics` | Prometheus text; no Bearer |
 | Proxy | `:9090/metrics` (`OM_METRICS_ADDR`) | Prometheus text |
-| Bookie / AR / OL admin | existing open-ledger ports | includes `openledger_cluster_underreplicated_tasks` |
+| Bookie / AR | open-ledger `:3182` / `:3183` | per-node metrics; under-replicated via `max(openledger_ar_underreplicated_seen)` |
 | Oxia | Meta's own port | quorum / Cas |
 
 `omctl stats` still reads `/admin/v1/stats` JSON. `omctl metrics` prints `/metrics` text.
 
-K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:8080` / `:9090` and the existing OL bookie `:3182`, AR `:3183`, and OL admin `:8080`.
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:8080` / `:9090` and the existing OL bookie `:3182` and AR `:3183`.
 
 ## 2. Metrics (minimum set)
 
@@ -39,7 +39,7 @@ K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Op
 | `om_create_refused_total` | counter | yes | bookie-down |
 | `om_proxy_connections` | gauge | capacity | scale-out |
 | `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | yes | owner-crash |
-| `openledger_cluster_underreplicated_tasks` | gauge | yes | bookie-down |
+| `openledger_ar_underreplicated_seen` | gauge | yes (`max()`) | bookie-down |
 
 Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`.
 

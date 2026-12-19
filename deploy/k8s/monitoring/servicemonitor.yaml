@@ -1,7 +1,7 @@
 # Requires Prometheus Operator (ServiceMonitor CRD).
 # Apply with: kubectl apply -k deploy/k8s/monitoring
 # OL already publishes Prometheus on
-# bookie :3182, AR :3183, and cluster admin :8080 (`openledger_*` series).
+# bookie :3182 and AR sidecar :3183 (`openledger_*` series).
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -59,24 +59,5 @@ spec:
       path: /metrics
       interval: 15s
     - port: ar-http
-      path: /metrics
-      interval: 15s
----
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: open-message-ol-admin
-  namespace: open-message
-  labels:
-    release: prometheus
-spec:
-  namespaceSelector:
-    matchNames:
-      - open-ledger
-  selector:
-    matchLabels:
-      app: openledger-admin
-  endpoints:
-    - port: http
       path: /metrics
       interval: 15s

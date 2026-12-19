@@ -12,12 +12,12 @@
 |---|---|---|
 | Broker | `:8080/metrics` | Prometheus 文本；无 Bearer |
 | Proxy | `:9090/metrics`（`OM_METRICS_ADDR`） | Prometheus 文本 |
-| Bookie / AR / OL admin | open-ledger 既有口 | 含 `openledger_cluster_underreplicated_tasks` |
+| Bookie / AR | open-ledger `:3182` / `:3183` | 每节点本机指标；欠副本用 `max(openledger_ar_underreplicated_seen)` |
 | Oxia | Meta 自带 | 法定人数 / Cas |
 
 `omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 打印 `/metrics` 文本。
 
-K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:8080` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`、OL admin `:8080`。
+K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:8080` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。
 
 ## 2. 指标（最低集）
 
@@ -39,7 +39,7 @@ K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator
 | `om_create_refused_total` | counter | 是 | bookie-down |
 | `om_proxy_connections` | gauge | 容量 | scale-out |
 | `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | 是 | owner-crash |
-| `openledger_cluster_underreplicated_tasks` | gauge | 是 | bookie-down |
+| `openledger_ar_underreplicated_seen` | gauge | 是（`max()`） | bookie-down |
 
 对账任务落地前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。
 

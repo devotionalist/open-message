@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Heal bookies that are Ready but missing from the OL Writable registry.
 #
-# Symptom (gate flake): Pod Ready, openledger-admin alive count lags, broker
-# bookieWritable < replicas. Root cause is often a dead Oxia client session
-# (`oxia: session no longer exists`) after Oxia recycle or long-lived pods —
-# registry refresh fails while the process stays up.
+# Symptom (gate flake): Pod Ready, AR sidecar reports registry_registered=false
+# or writable=false, broker bookieWritable < replicas. Root cause is often a
+# dead Oxia client session (`oxia: session no longer exists`) after Oxia recycle
+# or long-lived pods — registry refresh fails while the process stays up.
 #
 # Steps:
-# 1. Compare ready bookie pods vs openledger-admin `/api/v1/cluster` bookie ids.
-# 2. Delete Ready pods missing from the alive/Writable set (fresh session).
+# 1. For each Ready bookie pod, read that sidecar's `/api/v1/status`.
+# 2. Delete Ready pods whose sidecar is not registered Writable (fresh session).
 # 3. After Ready, poll registry up to OM_HEAL_REGISTER_S before deleting again.
 # 4. If the same ordinals stay missing across rounds, bounce oxia once then bookies.
-# 5. Exit 0 when alive count >= expected replicas.
+# 5. Exit 0 when writable registered count >= expected replicas.
 #
 # Env:
 #   OL_NS                 open-ledger namespace (default open-ledger)
@@ -26,24 +26,35 @@ TIMEOUT_S="${OM_HEAL_TIMEOUT_S:-240}"
 REGISTER_S="${OM_HEAL_REGISTER_S:-45}"
 DRY="${OM_HEAL_DRY_RUN:-0}"
 
+# Read one bookie's AR status via the apiserver pod proxy (no cluster collector).
+bookie_ar_status() {
+  local pod="$1"
+  kubectl get --raw \
+    "/api/v1/namespaces/${OL_NS}/pods/${pod}:3183/proxy/api/v1/status" 2>/dev/null || true
+}
+
+# Print bookie ids whose local sidecar reports registered + Writable.
 cluster_bookie_ids() {
-  local raw
-  raw="$(kubectl -n "$OL_NS" run "heal-cl-${RANDOM}" --rm -i --restart=Never \
-    --image=curlimages/curl:8.5.0 -- \
-    curl -sfS --max-time 15 \
-    "http://openledger-admin.${OL_NS}.svc.cluster.local:8080/api/v1/cluster" 2>/dev/null || true)"
-  printf '%s' "$raw" | python3 -c '
+  local pod raw
+  for pod in $(ready_bookie_pods); do
+    [[ -z "$pod" ]] && continue
+    raw="$(bookie_ar_status "$pod")"
+    printf '%s' "$raw" | python3 -c '
 import sys, json, re
 s = sys.stdin.read()
 m = re.search(r"\{.*\}", s, re.S)
 if not m:
     raise SystemExit
 d = json.loads(m.group(0))
-for b in d.get("bookies") or []:
-    bid = b.get("bookie_id") or b.get("bookieId") or ""
-    if bid:
-        print(bid)
+registered = d.get("registry_registered")
+if registered is None:
+    registered = d.get("registryRegistered")
+writable = d.get("writable")
+bid = d.get("bookie_id") or d.get("bookieId") or ""
+if bid and registered and writable:
+    print(bid)
 ' 2>/dev/null || true
+  done
 }
 
 ready_bookie_pods() {
@@ -140,7 +151,7 @@ while (( SECONDS < DEADLINE )); do
       sleep 5
       continue
     fi
-    # Admin lag with no orphan Ready pods.
+    # Sidecar status lag with no orphan Ready pods.
     sleep 5
     continue
   fi

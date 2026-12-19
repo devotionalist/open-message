@@ -20,10 +20,8 @@ apply_ol_oxia() {
   log "OL coord → Oxia (base kustomize)"
   kubectl apply -k "$OL_ROOT/deploy/k8s" >/dev/null
   kubectl -n "$NS_OL" set env sts/bookie -c autorecovery COORD_BACKEND- OPENKV_ADDR- || true
-  kubectl -n "$NS_OL" set env deploy/openledger-admin COORD_BACKEND- OPENKV_ADDR- || true
-  kubectl -n "$NS_OL" rollout restart sts/bookie deploy/openledger-admin
+  kubectl -n "$NS_OL" rollout restart sts/bookie
   kubectl -n "$NS_OL" rollout status sts/bookie --timeout=600s
-  kubectl -n "$NS_OL" rollout status deploy/openledger-admin --timeout=180s
 }
 
 apply_om_oxia() {

@@ -155,7 +155,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 |---|---|---|
 | Broker | `ADMIN_ADDR` 上 `GET /metrics`（无 Bearer；仅集群内 scrape） | Prometheus 文本 |
 | Proxy | `OM_METRICS_ADDR`（默认 `:9090`）上 `GET /metrics` | Prometheus 文本 |
-| Bookie / AR / OL admin | 沿用 open-ledger `:3182` / `:3183` / OL `:8080` | 已是 Prometheus |
+| Bookie / AR | 沿用 open-ledger `:3182` / `:3183`；每节点只报本机 | 已是 Prometheus |
 | Oxia | Meta 自带口 | 法定人数 / Cas；OM 不伪造 |
 
 `GET /admin/v1/stats` **保持 JSON**，给 `omctl` 值班快照。`/metrics` **不是** JSON。
