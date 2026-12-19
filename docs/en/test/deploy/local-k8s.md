@@ -15,12 +15,12 @@ One-shot deploy and acceptance:
 ./scripts/k8s-roll-recover.sh
 ```
 
-**Metadata defaults to Oxia** (reuses the existing `oxia` Service in the `open-ledger` namespace):
+**Metadata defaults to Oxia** (same `open-message` namespace as Broker / Bookie; Oxia key prefixes stay `/om/` and `/open-ledger/`):
 
 | Env var | Default |
 |---|---|
 | `METADATA_BACKEND` | `oxia` |
-| `OXIA_ADDR` | `oxia.open-ledger.svc.cluster.local:6648` |
+| `OXIA_ADDR` | `oxia.open-message.svc.cluster.local:6648` |
 | `OXIA_PREFIX` | `/om/` (isolated from OL `/open-ledger/...`) |
 
 Optional:

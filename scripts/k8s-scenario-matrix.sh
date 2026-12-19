@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NS_OM=open-message
-NS_OL=open-ledger
+NS_OL=open-message
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
 SECTION="${OM_MATRIX_SECTION:-all}"
 STAMP="$(date +%Y%m%d-%H%M%S)"

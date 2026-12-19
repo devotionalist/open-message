@@ -12,13 +12,13 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${META_PROFILE_OUT:-$ROOT/tmp/ops-records}/meta-profile-oxia-${STAMP}"
 mkdir -p "$OUT_DIR"
 NS_OM=open-message
-NS_OL=open-ledger
+NS_OL=open-message
 
 log() { echo "==> $*"; echo "==> $*" >>"$OUT_DIR/run.log"; }
 
 apply_ol_oxia() {
   log "OL coord → Oxia (base kustomize)"
-  kubectl apply -k "$OL_ROOT/deploy/k8s" >/dev/null
+  kubectl apply -k "$OL_ROOT/deploy/overlays/open-message" >/dev/null
   kubectl -n "$NS_OL" set env sts/bookie -c autorecovery COORD_BACKEND- OPENKV_ADDR- || true
   kubectl -n "$NS_OL" rollout restart sts/bookie
   kubectl -n "$NS_OL" rollout status sts/bookie --timeout=600s
@@ -28,7 +28,7 @@ apply_om_oxia() {
   log "OM Meta → Oxia"
   kubectl -n "$NS_OM" set env sts/broker \
     METADATA_BACKEND=oxia \
-    OXIA_ADDR=oxia-0.oxia.open-ledger.svc.cluster.local:6648 \
+    OXIA_ADDR=oxia-0.oxia.open-message.svc.cluster.local:6648 \
     OXIA_PREFIX=/om/ \
     OPENKV_GATEWAY- \
     OPENKV_PREFIX- \

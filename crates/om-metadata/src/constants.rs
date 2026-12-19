@@ -15,7 +15,7 @@ pub mod backend {
 
 /// Defaults when env is unset.
 pub mod defaults {
-    pub const OXIA_ADDR: &str = "oxia.open-ledger.svc.cluster.local:6648";
+    pub const OXIA_ADDR: &str = "oxia.open-message.svc.cluster.local:6648";
     pub const OXIA_PREFIX: &str = "/om/";
 }
 

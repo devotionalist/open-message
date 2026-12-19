@@ -39,7 +39,7 @@ spec:
             - name: OM_BROKER_REFRESH_SECS
               value: "5"
             - name: OXIA_ADDR
-              value: "oxia.open-ledger.svc.cluster.local:6648"
+              value: "oxia.open-message.svc.cluster.local:6648"
             - name: OXIA_PREFIX
               value: "/om/"
             - name: OM_ADMIN_PORT

@@ -178,7 +178,15 @@
 4. **代价**：JSON header 与 OMH1/OMB2 信封；须兼容旧 raw / OMB1；properties 有上限，超限 `InvalidFrame`。  
 5. **验收**：见 [21 §4.2.1 / §10](./21-wire-protocol.md)；用户文档 [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md)。
 
-### 8.3 客户端 DLQ（默认关，先建 topic）
+### 8.3 OM 集群同一 Kubernetes 命名空间
+
+1. **问题**：Bookie / Oxia 放在 `open-ledger`、Broker / Proxy 放在 `open-message` 时，OM 部署要记两套 ns、DNS、脚本默认值，运维入口分裂。  
+2. **选型**：OM 集群统一 `open-message`。OL 账本 Meta 仍用 Oxia 前缀 `/open-ledger/`，与 `/om/` 隔离（[19](./19-open-ledger-integration.md)）。open-ledger 单独部署仍可用自己的 `open-ledger` 命名空间。  
+3. **放弃**：继续双命名空间；把 Oxia 前缀改成跟 K8s ns 同名。  
+4. **代价**：已有集群要把 PVC 重绑到新命名空间；Bookie 注册地址从 `*.open-ledger.svc` 换成 `*.open-message.svc`。  
+5. **验收**：`kubectl get ns` 无业务依赖的 `open-ledger`；`OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`；produce/consume 冒烟通过。
+
+### 8.4 客户端 DLQ（默认关，先建 topic）
 
 1. **问题**：毒消息若无限重投，有序订阅会卡住；Broker 默认写 `{topic}-dlq` 则未建 topic / 未订阅时行为含糊。  
 2. **选型**：DLQ 默认关；开启则客户端写事先创建的 DLQ topic，并先订阅以留下 durable cursor。权威在 [18 §5.1](./18-dispatch-modes.md)。  

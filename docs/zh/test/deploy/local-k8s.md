@@ -15,12 +15,12 @@
 ./scripts/k8s-roll-recover.sh
 ```
 
-**Metadata 默认 Oxia**（复用 `open-ledger` 命名空间已有 `oxia` Service）：
+**Metadata 默认 Oxia**（与 Broker / Bookie 同在 `open-message` 命名空间；Oxia key 前缀仍是 `/om/` 与 `/open-ledger/`）：
 
 | 环境变量 | 默认 |
 |---|---|
 | `METADATA_BACKEND` | `oxia` |
-| `OXIA_ADDR` | `oxia.open-ledger.svc.cluster.local:6648` |
+| `OXIA_ADDR` | `oxia.open-message.svc.cluster.local:6648` |
 | `OXIA_PREFIX` | `/om/`（与 OL `/open-ledger/...` 隔离） |
 
 可选：

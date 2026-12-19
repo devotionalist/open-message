@@ -37,7 +37,7 @@ spec:
             - name: METADATA_BACKEND
               value: "oxia"
             - name: OXIA_ADDR
-              value: "oxia.open-ledger.svc.cluster.local:6648"
+              value: "oxia.open-message.svc.cluster.local:6648"
             - name: OXIA_PREFIX
               value: "/om/"
             - name: OL_OXIA_PREFIX
@@ -72,7 +72,7 @@ spec:
               value: "80"
             # Seed only (design/20 §3.1); runtime Create pool follows OL bookie registry — do not list every bookie.
             - name: BOOKIE_ADDRS
-              value: "bookie-0.bookie.open-ledger.svc.cluster.local:3181,bookie-1.bookie.open-ledger.svc.cluster.local:3181,bookie-2.bookie.open-ledger.svc.cluster.local:3181"
+              value: "bookie-0.bookie.open-message.svc.cluster.local:3181,bookie-1.bookie.open-message.svc.cluster.local:3181,bookie-2.bookie.open-message.svc.cluster.local:3181"
             - name: OL_BOOKIE_RECONCILE_SECS
               value: "5"
             # Produce uses append_entry_async on Tokio; Qw-tail is a semaphore (not OS threads).

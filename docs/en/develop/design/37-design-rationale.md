@@ -177,7 +177,15 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Larger JSON headers and OMH1/OMB2 envelopes; must stay compatible with legacy raw / OMB1; properties have caps, oversize → `InvalidFrame`.  
 5. **Acceptance**: [21 §4.2.1 / §10](./21-wire-protocol.md); user docs [produce](../../usage/user/produce.md) / [consume](../../usage/user/consume.md).
 
-### 8.3 Client-side DLQ (off by default; topic pre-created)
+### 8.3 One Kubernetes namespace for an OM cluster
+
+1. **Problem**: Bookie / Oxia in `open-ledger` and Broker / Proxy in `open-message` split OM deploy across two namespaces, DNS names, and script defaults.  
+2. **Choice**: An OM cluster uses `open-message` only. OL ledger Meta still uses Oxia prefix `/open-ledger/`, isolated from `/om/` ([19](./19-open-ledger-integration.md)). Standalone open-ledger may keep its own `open-ledger` namespace.  
+3. **Rejected**: Keep two namespaces; rename the Oxia prefix to match the Kubernetes namespace.  
+4. **Cost**: An existing cluster must rebind PVCs into the new namespace; bookie registry addresses change from `*.open-ledger.svc` to `*.open-message.svc`.  
+5. **Acceptance**: no workload-bearing `open-ledger` namespace; `OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`; produce/consume smoke passes.
+
+### 8.4 Client-side DLQ (off by default; topic pre-created)
 
 1. **Problem**: A poison message that redelivers forever stalls ordered consume; a Broker default `{topic}-dlq` is ambiguous when the topic is missing or unsubscribed.  
 2. **Choice**: DLQ off by default; when on, the client writes a pre-created DLQ topic and first subscribes so a durable cursor remains. Authority: [18 §5.1](./18-dispatch-modes.md).  

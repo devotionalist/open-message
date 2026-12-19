@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NS_OM=open-message
-NS_OL=open-ledger
+NS_OL=open-message
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${OM_OUT_DIR:-$ROOT/tmp/ops-records}"
@@ -50,7 +50,7 @@ ar_curl() {
   ensure_curl_pod
   kubectl -n "$NS_OL" exec "$CURL_POD" -- \
     curl -sfS --max-time 8 \
-    "http://${bookie}.bookie.open-ledger.svc.cluster.local:3183${path}" 2>/dev/null \
+    "http://${bookie}.bookie.${NS_OL}.svc.cluster.local:3183${path}" 2>/dev/null \
     | tr -d '\r'
 }
 

@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 NS="${OM_NS:-open-message}"
-OL_NS="${OL_NS:-open-ledger}"
+OL_NS="${OL_NS:-open-message}"
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
 export OM_AUTH_TOKEN="$AUTH"
 SKIP_BUILD="${OM_SKIP_BUILD:-1}"

@@ -14,14 +14,14 @@
 # 5. Exit 0 when writable registered count >= expected replicas.
 #
 # Env:
-#   OL_NS                 open-ledger namespace (default open-ledger)
+#   OL_NS                 bookie/Oxia namespace (default open-message)
 #   OM_EXPECT             required alive Writable count (default = STS readyReplicas)
 #   OM_HEAL_TIMEOUT_S     wait budget seconds (default 240)
 #   OM_HEAL_REGISTER_S    post-Ready registry grace seconds (default 45)
 #   OM_HEAL_DRY_RUN=1     print missing ids only; do not delete
 set -euo pipefail
 
-OL_NS="${OL_NS:-open-ledger}"
+OL_NS="${OL_NS:-open-message}"
 TIMEOUT_S="${OM_HEAL_TIMEOUT_S:-240}"
 REGISTER_S="${OM_HEAL_REGISTER_S:-45}"
 DRY="${OM_HEAL_DRY_RUN:-0}"

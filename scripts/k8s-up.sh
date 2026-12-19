@@ -24,9 +24,18 @@ docker build -f "$CTX/open-message/Dockerfile" -t open-message:local "$CTX"
 echo "==> import into k3s (colima)"
 docker save open-message:local | colima ssh -- sudo k3s ctr images import -
 
+echo "==> apply open-ledger into namespace open-message"
+if [[ -d "$PARENT/open-ledger/deploy/overlays/open-message" ]]; then
+  kubectl apply -k "$PARENT/open-ledger/deploy/overlays/open-message"
+  kubectl -n open-message rollout status statefulset/oxia --timeout=180s
+  kubectl -n open-message rollout status statefulset/bookie --timeout=240s
+else
+  echo "skip OL overlay: $PARENT/open-ledger/deploy/overlays/open-message missing" >&2
+fi
+
 echo "==> apply manifests"
 kubectl apply -k "$ROOT/deploy/k8s"
-kubectl -n open-message delete deploy,svc metakv --ignore-not-found
+kubectl -n open-message delete deploy,svc metakv console --ignore-not-found
 # Same tag `open-message:local` needs an explicit restart to pick up the new digest.
 kubectl -n open-message rollout restart statefulset/broker
 kubectl -n open-message rollout restart deploy/proxy

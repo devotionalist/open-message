@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NS_OM=open-message
-NS_OL=open-ledger
+NS_OL=open-message
 TOPIC="public/default/fault-$(date +%s)"
 DRILL_POD=om-faultdrill
 DURATION="${DRILL_DURATION:-10m}"

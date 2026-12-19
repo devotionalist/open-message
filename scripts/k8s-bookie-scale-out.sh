@@ -8,7 +8,7 @@
 # - Optional OM_BOOKIE_FORCE_ROLL=1 keeps the legacy patch+roll path for old images.
 #
 # Env:
-#   OM_NS / OL_NS         namespaces (default open-message / open-ledger)
+#   OM_NS / OL_NS         namespaces (default open-message / open-message)
 #   OM_AUTH_TOKEN         produce/admin token (default dev-token)
 #   OM_TOPICS             warm topic count (default 24)
 #   OM_MSG_PER_TOPIC      msgs per warm topic (default 200)
@@ -24,7 +24,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 NS="${OM_NS:-open-message}"
-OL_NS="${OL_NS:-open-ledger}"
+OL_NS="${OL_NS:-open-message}"
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
 export OM_AUTH_TOKEN="$AUTH"
 TOPICS="${OM_TOPICS:-24}"
