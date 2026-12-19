@@ -71,5 +71,6 @@ Apps **must** connect to Proxy and use the **logical name**; `CreateProducer` / 
 
 ## 6. With Proxy / failover
 
-On Owner change you may see `NotOwner` / timeout. SDK should Lookup, migrate connection, then send.  
+On Owner change you may see `NotOwner` / timeout. Apps still dial Proxy only; the SDK reconnects to the original Proxy URL, restores still-live producers on that Client, then retries Send.  
+Call `Producer.Close` when finished to send `CloseProducer`.  
 Planned ops Drain windows are very short; on crash failover rely on retries — do not treat “restart the app” as the default fix.

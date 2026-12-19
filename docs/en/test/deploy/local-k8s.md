@@ -11,6 +11,8 @@ One-shot deploy and acceptance:
 ./scripts/k8s-customer-accept.sh
 # Client API gate: stress → under-traffic fault → under-traffic scale (design/31 §6A)
 ./scripts/k8s-client-api-gate.sh
+# Proxy×2 roll + Broker roll: official SDK keeps produce/consume and auto-retries
+./scripts/k8s-roll-recover.sh
 ```
 
 **Metadata defaults to Oxia** (reuses the existing `oxia` Service in the `open-ledger` namespace):
@@ -66,7 +68,7 @@ flowchart TB
 
 | Component | Workload suggestion | Storage |
 |---|---|---|
-| Proxy | Deployment, 2 replicas OK | Stateless |
+| Proxy | Deployment, **2 replicas** (`maxUnavailable: 0` during roll) | Stateless |
 | Broker | StatefulSet, ≥2 | Optional emptyDir (no message disk) |
 | Console | Deployment×1 (topology + Admin BFF; see [design/25](../../zh/develop/design/25-admin-api.md) §6) | Stateless; SPA baked into image |
 | Bookie / openledgerd | StatefulSet, ≥2 (M1 may be 1) | **PVC → hostPath** (Journal + ledger; see open-ledger) |

@@ -79,6 +79,10 @@ Apps **must** go via Proxy: `Subscribe` the logical name; multi-partition subscr
 
 One Client session may call `Subscribe` more than once (different topics or subscriptions). Each subscribe gets its own `consumerId`; the SDK delivers each push to the matching Consumer using `Message.consumerId`. Each Producer remains bound to one logical topic.
 
+Call `Consumer.Close` when finished: the SDK sends `CloseConsumer` so an Exclusive subscription can be attached again. Closing the Client TCP also releases consumers on that connection.
+
+After a disconnect the SDK reconnects to the original Proxy, re-Subscribes with the original `consumerId`, and re-issues previously accumulated Flow.
+
 ## 9. Next steps
 
 Errors and failover → [errors-and-retries.md](./errors-and-retries.md)  

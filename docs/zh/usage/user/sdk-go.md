@@ -28,6 +28,7 @@ c, err := om.Connect(ctx, om.Config{
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   MaxPending: 1000,
   MaxRetries: 8,
+  RetryTimeout: 45 * time.Second, // 可重试错误的重试窗口，覆盖滚动重启
 })
 ```
 
@@ -49,10 +50,16 @@ ledgerID, entryID, err := p.Send(ctx, []byte("payload"))
 co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
 _ = co.Flow(ctx, 10)
 msg, err := co.Receive(ctx)
-_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+_ = co.AckCumulative(ctx, msg)
+_ = co.Close()
+_ = p.Close()
 ```
 
 同一 `Client` 可以多次 `CreateProducer` / `Subscribe`。每个 Consumer 只收到自己 `consumerId` 的 Message。
+
+`Producer.Close` / `Consumer.Close` 会发 `CloseProducer` / `CloseConsumer`，并释放 Exclusive 占用；Client 连接仍留给其他 Producer / Consumer。
+
+TCP 断开或 `NotOwner` 时，SDK 重连到原来的 Proxy URL，用原来的 id 恢复该 Client 上仍存活的 Producer / Consumer，并重发已累计的 Flow permits。
 
 ## 官方客户端
 

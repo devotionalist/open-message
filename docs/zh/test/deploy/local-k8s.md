@@ -11,6 +11,8 @@
 ./scripts/k8s-customer-accept.sh
 # 客户端接口门禁：压力 → 带流量故障 → 带流量扩容（design/31 §6A）
 ./scripts/k8s-client-api-gate.sh
+# Proxy×2 滚动 + Broker 滚动：官方 SDK 持续生产消费并自动重试恢复
+./scripts/k8s-roll-recover.sh
 ```
 
 **Metadata 默认 Oxia**（复用 `open-ledger` 命名空间已有 `oxia` Service）：
@@ -66,7 +68,7 @@ flowchart TB
 
 | 组件 | 工作负载建议 | 存储 |
 |---|---|---|
-| Proxy | Deployment，可 2 副本 | 无状态 |
+| Proxy | Deployment，**2 副本**（滚动时 `maxUnavailable: 0`） | 无状态 |
 | Broker | StatefulSet，≥2 | 可选空Dir（无消息盘） |
 | Console | Deployment×1（拓扑 + Admin BFF，见 [design/25](../../develop/design/25-admin-api.md) §6） | 无状态；静态页打进镜像 |
 | Bookie / openledgerd | StatefulSet，≥2（M1 可 1） | **PVC → hostPath**（Journal + ledger；见 open-ledger） |

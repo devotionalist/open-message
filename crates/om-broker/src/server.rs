@@ -2257,6 +2257,8 @@ impl Broker {
             types::FLOW => self.on_flow(sess, &fr).await,
             types::NACK => self.on_nack(sess, &fr).await,
             types::ACK => self.on_ack(sess, &fr).await,
+            types::CLOSE_PRODUCER => self.on_close_producer(sess, &fr).await,
+            types::CLOSE_CONSUMER => self.on_close_consumer(sess, &fr).await,
             _ => self.on_unsupported(sess, &fr).await,
         }
     }
@@ -2731,6 +2733,62 @@ impl Broker {
         }
         sess.write_header(&wire_reply(
             types::ACK_RESPONSE,
+            fr.header.request_id,
+            None,
+            Some(json!({ (fields::CONSUMER_ID): cid })),
+        ))
+        .await
+    }
+
+    /// Drop a producer id from this connection.
+    ///
+    /// Steps:
+    /// 1. Read `producerId` from the body.
+    /// 2. Remove it from the session map (missing id is a no-op; close is idempotent).
+    /// 3. Reply `CloseProducerSuccess` echoing the id.
+    async fn on_close_producer(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
+        let pid = body_u64(&frame_body(fr), fields::PRODUCER_ID);
+        sess.producers.remove(&pid);
+        sess.write_header(&wire_reply(
+            types::CLOSE_PRODUCER_SUCCESS,
+            fr.header.request_id,
+            None,
+            Some(json!({ (fields::PRODUCER_ID): pid })),
+        ))
+        .await
+    }
+
+    /// Detach one consumer from this connection and its subscription dispatcher.
+    ///
+    /// Steps:
+    /// 1. Read `consumerId` and take the session entry (missing id is a no-op).
+    /// 2. Unsubscribe the consumer Arc from the topic dispatcher so Exclusive can attach again.
+    /// 3. Reply `CloseConsumerSuccess` echoing the id.
+    ///
+    /// The per-consumer Message writer exits when the last `ConsumerState` Arc drops and its
+    /// delivery channel closes.
+    async fn on_close_consumer(
+        self: &Arc<Self>,
+        sess: &mut ConnSession,
+        fr: &Frame,
+    ) -> anyhow::Result<()> {
+        let cid = body_u64(&frame_body(fr), fields::CONSUMER_ID);
+        if let Some((topic, sub, cs)) = sess.consumers.remove(&cid) {
+            if let Ok(tn) = TopicName::parse(&topic) {
+                let key = tn.as_str();
+                if let Some(rt) = self.topics.lock().get(&key).cloned() {
+                    if let Some(sr) = rt.get_sub(&sub) {
+                        sr.disp.unsubscribe(&cs);
+                    }
+                }
+            }
+        }
+        sess.write_header(&wire_reply(
+            types::CLOSE_CONSUMER_SUCCESS,
             fr.header.request_id,
             None,
             Some(json!({ (fields::CONSUMER_ID): cid })),

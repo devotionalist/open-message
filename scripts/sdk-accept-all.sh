@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Run official Go/Rust SDK produce→consume→ack against broker-0.
+# Run official Go/Rust SDK produce→consume→ack and same-Client multi-topic against Proxy.
 #
-# Hosts cannot follow Proxy→Owner redirects to in-cluster DNS (broker-*.svc),
-# so this script port-forwards broker-0 and dials it directly. Cluster-side
-# Proxy acceptance remains: ./scripts/k8s-customer-accept.sh
+# Apps must dial Proxy only. This script port-forwards svc/proxy for host-side SDKs.
+# Cluster-side Proxy acceptance remains: ./scripts/k8s-customer-accept.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,8 +25,8 @@ fi
 pkill -f "port-forward.*${LOCAL_PORT}:6650" 2>/dev/null || true
 sleep 1
 
-echo "==> port-forward broker-0 -> 127.0.0.1:${LOCAL_PORT}"
-kubectl -n "$NS" port-forward pod/broker-0 "${LOCAL_PORT}:6650" >/tmp/om-sdk-pf.log 2>&1 &
+echo "==> port-forward svc/proxy -> 127.0.0.1:${LOCAL_PORT}"
+kubectl -n "$NS" port-forward svc/proxy "${LOCAL_PORT}:6650" >/tmp/om-sdk-pf.log 2>&1 &
 PF_PID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do
   if nc -z 127.0.0.1 "$LOCAL_PORT" 2>/dev/null; then
@@ -62,6 +61,16 @@ run_one go bash -c "
 run_one rust bash -c "
   cd '$WS/open-message-client-rust'
   cargo run --example produce_consume --quiet
+"
+
+run_one go-multi bash -c "
+  cd '$WS/open-message-client-go'
+  GOTOOLCHAIN=auto go run ./examples/multi-topic
+"
+
+run_one rust-multi bash -c "
+  cd '$WS/open-message-client-rust'
+  cargo run --example multi_topic --quiet
 "
 
 echo "sdk-accept-all: PASS"

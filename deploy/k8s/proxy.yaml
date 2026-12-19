@@ -4,7 +4,12 @@ metadata:
   name: proxy
   namespace: open-message
 spec:
-  replicas: 1
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: proxy
@@ -40,6 +45,11 @@ spec:
           ports:
             - containerPort: 6650
               name: om
+          readinessProbe:
+            tcpSocket:
+              port: 6650
+            initialDelaySeconds: 1
+            periodSeconds: 2
 ---
 # Sole user data-plane entry (design/14). Apps dial Proxy only; Brokers stay ClusterIP/headless.
 apiVersion: v1

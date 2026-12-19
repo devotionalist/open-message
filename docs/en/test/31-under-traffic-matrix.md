@@ -155,6 +155,7 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 | Recycle Proxy / Meta | Via fault short checks | Pass |
 | Broker scale-in / Drain→Unload | Scale-in smoke Pass (`O-SI`) | Pass |
 | Rolling restart all Brokers | Delete each pod; smoke between (`O-ROLL`) | Pass |
+| Proxy×2 rolling restart, Broker rolling restart | Official SDK in-cluster continuous produce+consume; auto-retry during the roll; counts keep rising after | Pass |
 
 ---
 
@@ -194,6 +195,7 @@ OM_SKIP_BUILD=1 ./scripts/k8s-fault-drill.sh
 OM_MATRIX_SECTION=fault ./scripts/k8s-scenario-matrix.sh
 ./scripts/k8s-broker-scale-lb.sh
 ./scripts/k8s-bookie-scale-out.sh
+./scripts/k8s-roll-recover.sh
 ```
 
 Reports under `tmp/ops-records/`.

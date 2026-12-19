@@ -74,6 +74,8 @@ Applications should depend only on:
 | Partitioned topics | Default N=1; Admin may increase N; apps use logical names only (routing in Proxy); no global order across partitions |
 | Consume backpressure | `Flow(permits)`; no permits → no push |
 | Same Client | May open multiple Producers / Subscribes; `Message` is delivered by `consumerId` to the matching Consumer |
+| Close | `CloseProducer` / `CloseConsumer` release that id; Exclusive can attach again; the Client TCP may stay open for other sessions |
+| Reconnect | Return to the original Proxy URL; restore still-live producers / consumers (original ids) and re-issue accumulated Flow |
 | Subscription modes | Exclusive / Failover / Shared / Key_Shared |
 | Error classification | Retryable vs not; see user-doc error table (from [21 §5](./21-wire-protocol.md)) |
 | Auth | token or mTLS; failure codes clear |
@@ -88,8 +90,8 @@ Once implemented, SDKs must satisfy (write into user docs “default behavior”
 
 ```text
 1. Connect: default Proxy URL; Connect carries protocol_version
-2. Retryable errors: bounded backoff + jitter (NotOwner / Timeout / Unavailable / disconnect)
-3. NotOwner / Fenced: do not hammer Send on the same connection; Lookup then migrate
+2. Retryable errors: backoff + jitter within RetryTimeout (default 45s) (NotOwner / Timeout / Unavailable / disconnect); after disconnect, background session restore continues until the Client closes
+3. NotOwner / Fenced: do not hammer Send on the same connection; reconnect to the original Proxy and restore live producers / consumers
 4. No Receipt: do not callback business “success”
 5. Idempotency: explicit enable; requires stable producer_name + monotonic sequence_id
 6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual

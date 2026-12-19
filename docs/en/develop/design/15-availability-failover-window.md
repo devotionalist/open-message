@@ -101,7 +101,7 @@ The application layer should distinguish:
 | Retryable: `Timeout` / `NotOwner` / `Unavailable` / connection drop | Failover window | Backoff retry; on success, business continues |
 | Non-retryable: auth failure, Topic not found, quota policy reject | Config/permission issue | Fail upward |
 
-**SDK default**: limited retries with jitter on retryable errors, so **brief Broker faults look like latency spikes, not business process crashes**.  
+**SDK default**: backoff retry with jitter on retryable errors within RetryTimeout (default 45s), so **brief Broker / Proxy faults look like latency spikes, not business process crashes**. After disconnect, background session restore continues until the Client closes.  
 If “client error” means SDK log retries, that is acceptable; if it means the business API fails synchronously with no retry, that is **Client usage / SDK not meeting the bar**, and must be strengthened in [08](./08-client-backpressure.md).
 
 ## 6. Availability goals (design metrics, not promised SLA numbers)

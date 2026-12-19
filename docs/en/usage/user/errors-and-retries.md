@@ -7,9 +7,9 @@ Error-code authority: [21-wire-protocol.md](../../zh/develop/design/21-wire-prot
 
 ## 1. Principles
 
-1. **Retryable**: bounded times + exponential backoff + jitter; exhaust then surface to business.  
+1. **Retryable**: backoff retry within `RetryTimeout` (default 45s), covering Proxy / Broker rolling windows; exhaust then surface to business.  
 2. **Non-retryable**: fix config/auth/params; blind retry only floods logs.  
-3. **`NotOwner` / `Fenced`**: do not hammer the old connection; Lookup first (or let SDK/Proxy do it), then continue.  
+3. **`NotOwner` / `Fenced`**: do not hammer the old connection. Apps dial Proxy only; the SDK reconnects to the original Proxy, restores live producers/consumers, then continues.  
 4. **Send without Receipt**: treat as “uncertain”; with idempotency on, safely resend the same `sequence_id`.
 
 Official SDKs should provide **default retry** for the retryable codes above; disabling default retry must be documented.
@@ -18,10 +18,10 @@ Official SDKs should provide **default retry** for the retryable codes above; di
 
 | Error | Retryable? | Suggested action |
 |---|---|---|
-| `NotOwner` | Yes | Lookup → switch backend → retry |
+| `NotOwner` | Yes | Reconnect to the original Proxy, restore the session, retry |
 | `Fenced` | Yes (write path) | Same as NotOwner |
 | `Timeout` / `Unavailable` | Yes | Backoff retry; treat Send as uncertain |
-| Disconnect | Yes | Reconnect + Lookup; unacked Send per semantics |
+| Disconnect | Yes | Reconnect to the original Proxy and restore producers/consumers; unacked Send per semantics |
 | `QuotaExceeded` | Policy-dependent | Slow down / backoff; sustained full → scale or reduce traffic |
 | `AuthFailed` | No | Rotate credentials; do not high-frequency retry |
 | `TopicNotFound` | No | Create topic or rename |

@@ -67,7 +67,7 @@ Impl convention: **Header Protobuf is self-describing**; `header_len` covers all
 | Flow | C→B | consumer_id, permits | — |
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | message body |
 | Ack / AckResponse | C↔B | cumulative or individual positions | — |
-| CloseProducer / CloseConsumer | Bidirectional | id | — |
+| CloseProducer / CloseConsumer | C→B | producerId / consumerId | Reply CloseProducerSuccess / CloseConsumerSuccess; missing id still succeeds (idempotent) |
 | GetLastMessageId | C↔B | topic / producer scope | — |
 
 Admin / Standby **do not** use this frame: see [25](./25-admin-api.md), [26](./26-standby-wire.md).

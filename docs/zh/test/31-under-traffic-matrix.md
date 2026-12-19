@@ -165,6 +165,7 @@
 | 回收 Proxy / 重启元数据 | 见上一节短流量检查 | 已通过 |
 | Broker 缩容 / Drain→Unload | 缩容后客户端可恢复（`O-SI`） | 已通过 |
 | 滚动重启全部 Broker | 逐个删 Pod，中间冒烟通过（`O-ROLL`） | 已通过 |
+| Proxy×2 滚动重启、Broker 滚动重启 | 官方 SDK 集群内持续生产+消费；滚动期间自动重试，滚动后计数继续上涨 | 已通过 |
 
 ---
 
@@ -213,6 +214,9 @@ OM_MATRIX_SECTION=fault ./scripts/k8s-scenario-matrix.sh
 # 运维：Broker / Bookie 扩容
 ./scripts/k8s-broker-scale-lb.sh
 ./scripts/k8s-bookie-scale-out.sh
+
+# 运维：Proxy×2 + Broker 滚动，官方 SDK 自动重试
+./scripts/k8s-roll-recover.sh
 ```
 
 报告落在 `tmp/ops-records/`。

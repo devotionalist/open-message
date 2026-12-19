@@ -68,7 +68,7 @@ CommandHeader {
 | Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index? | 消息体 |
 | Ack / AckResponse | C↔B | cumulative 或 individual 位点 | — |
 | Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 超限 → `{topic}-dlq` |
-| CloseProducer / CloseConsumer | 双向 | id | — |
+| CloseProducer / CloseConsumer | C→B | producerId / consumerId | 回 CloseProducerSuccess / CloseConsumerSuccess；缺 id 仍成功（幂等） |
 | GetLastMessageId | C↔B | topic / producer 范围 | — |
 
 Admin / Standby **不**走本帧：见 [25](./25-admin-api.md)、[26](./26-standby-wire.md)。

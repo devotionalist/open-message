@@ -536,6 +536,14 @@ impl Proxy {
                         self.route_ack(&fr, &boot_addr, &owners, &boot_w, &maps)
                             .await?;
                     }
+                    types::CLOSE_PRODUCER => {
+                        self.handle_close_producer(&fr, &client_w, &owners, &maps)
+                            .await?;
+                    }
+                    types::CLOSE_CONSUMER => {
+                        self.handle_close_consumer(&fr, &client_w, &owners, &maps)
+                            .await?;
+                    }
                     _ => write_locked(&boot_w, &fr.raw).await?,
                 }
             }
@@ -744,6 +752,122 @@ impl Proxy {
                 types::SUBSCRIBE_SUCCESS,
                 fr.header.request_id,
                 Some(ok_body),
+            ),
+            &[],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Close a logical or physical producer on every Owner upstream, then drop the session binding.
+    ///
+    /// Steps:
+    /// 1. If `producerId` maps to a logical producer, send CloseProducer with each upstream id.
+    /// 2. Else if it maps to a physical binding, forward CloseProducer to that Owner.
+    /// 3. Remove the id from session maps and reply CloseProducerSuccess to the client.
+    ///
+    /// Missing ids are still acknowledged so close stays idempotent.
+    async fn handle_close_producer(
+        &self,
+        fr: &RawFrame,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let pid = body_u64(&fr.header.body, fields::PRODUCER_ID).unwrap_or(0);
+        let (logical, physical_url) = {
+            let mut m = maps.lock().await;
+            let logical = m.logical_producers.remove(&pid);
+            let physical_url = m.producers.remove(&pid);
+            (logical, physical_url)
+        };
+        if let Some(lp) = logical {
+            let parts: Vec<(String, u64)> = lp
+                .partitions
+                .lock()
+                .iter()
+                .map(|p| (p.owner_url.clone(), p.upstream_id))
+                .collect();
+            for (url, upstream_id) in parts {
+                let body = json!({ (fields::PRODUCER_ID): upstream_id });
+                let req_id = self.alloc_req_id();
+                let _ = self
+                    .owner_round_trip(
+                        owners,
+                        &url,
+                        &hdr(types::CLOSE_PRODUCER, req_id, Some(body)),
+                        &[],
+                    )
+                    .await;
+            }
+        } else if let Some(url) = physical_url {
+            let _ = forward_to(owners, &url, &fr.raw).await;
+        }
+        let mut w = client_w.lock().await;
+        write_frame(
+            &mut *w,
+            &hdr(
+                types::CLOSE_PRODUCER_SUCCESS,
+                fr.header.request_id,
+                Some(json!({ (fields::PRODUCER_ID): pid })),
+            ),
+            &[],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Close a logical or physical consumer on every Owner upstream, then drop the session binding.
+    ///
+    /// Steps:
+    /// 1. If `consumerId` maps to a logical consumer, send CloseConsumer with each upstream id.
+    /// 2. Else if it maps to a physical binding, forward CloseConsumer to that Owner.
+    /// 3. Remove the id from session maps and reply CloseConsumerSuccess to the client.
+    ///
+    /// Missing ids are still acknowledged so close stays idempotent.
+    async fn handle_close_consumer(
+        &self,
+        fr: &RawFrame,
+        client_w: &SharedWrite,
+        owners: &OwnerConns,
+        maps: &Arc<Mutex<SessionMaps>>,
+    ) -> anyhow::Result<()> {
+        let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
+        let (logical, physical_url) = {
+            let mut m = maps.lock().await;
+            let logical = m.logical_consumers.remove(&cid);
+            let physical_url = m.consumers.remove(&cid);
+            (logical, physical_url)
+        };
+        if let Some(lc) = logical {
+            let parts: Vec<(String, u64)> = lc
+                .partitions
+                .lock()
+                .iter()
+                .map(|p| (p.owner_url.clone(), p.upstream_id))
+                .collect();
+            for (url, upstream_id) in parts {
+                let body = json!({ (fields::CONSUMER_ID): upstream_id });
+                let req_id = self.alloc_req_id();
+                let _ = self
+                    .owner_round_trip(
+                        owners,
+                        &url,
+                        &hdr(types::CLOSE_CONSUMER, req_id, Some(body)),
+                        &[],
+                    )
+                    .await;
+            }
+        } else if let Some(url) = physical_url {
+            let _ = forward_to(owners, &url, &fr.raw).await;
+        }
+        let mut w = client_w.lock().await;
+        write_frame(
+            &mut *w,
+            &hdr(
+                types::CLOSE_CONSUMER_SUCCESS,
+                fr.header.request_id,
+                Some(json!({ (fields::CONSUMER_ID): cid })),
             ),
             &[],
         )

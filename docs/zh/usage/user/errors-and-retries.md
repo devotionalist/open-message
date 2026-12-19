@@ -7,9 +7,9 @@
 
 ## 1. 原则
 
-1. **可重试**：有限次 + 指数退避 + jitter；耗尽后上抛给业务。  
+1. **可重试**：在 `RetryTimeout`（默认 45s）内退避重试，覆盖 Proxy / Broker 滚动窗口；耗尽后上抛给业务。  
 2. **不可重试**：修配置/权限/参数；盲重试只会刷屏。  
-3. **`NotOwner` / `Fenced`**：不要在旧连接上死磕；先 Lookup（或让 SDK/Proxy 做），再继续。  
+3. **`NotOwner` / `Fenced`**：不要在旧连接上死磕。应用只连 Proxy；SDK 重连原 Proxy，恢复仍存活的 Producer / Consumer，再继续。  
 4. **未 Receipt 的 Send**：按「不确定」；开幂等后安全重发同 `sequence_id`。
 
 官方 SDK 应对上表可重试码提供**默认重试**；关闭默认重试须在文档标明。
@@ -18,10 +18,10 @@
 
 | 错误 | 可重试？ | 建议动作 |
 |---|---|---|
-| `NotOwner` | 是 | Lookup → 换后端 → 重试 |
+| `NotOwner` | 是 | 重连原 Proxy，恢复会话后重试 |
 | `Fenced` | 是（写路径） | 同 NotOwner |
 | `Timeout` / `Unavailable` | 是 | 退避重试；Send 视为不确定 |
-| 连接断开 | 是 | 重连 + Lookup；未确认 Send 按语义重发 |
+| 连接断开 | 是 | 重连原 Proxy，恢复 Producer / Consumer；未确认 Send 按语义重发 |
 | `QuotaExceeded` | 视策略 | 降速 / 退避；持续满则扩容或降流量 |
 | `AuthFailed` | 否 | 换凭证；勿高频重试 |
 | `TopicNotFound` | 否 | 建 topic 或改名 |

@@ -71,5 +71,6 @@ sequence_id        = 从 0 或续传点起单调递增（每条 Send 一个）
 
 ## 6. 与 Proxy / 切主
 
-Owner 变更时可能收到 `NotOwner` / 超时。SDK 应 Lookup 后迁连再发。  
+Owner 变更时可能收到 `NotOwner` / 超时。应用仍只连 Proxy；SDK 重连原 Proxy URL，恢复该 Client 上仍存活的 Producer，再重试 Send。  
+用完后调用 `Producer.Close` 发 `CloseProducer`。  
 计划内运维 Drain 时窗口很短；崩溃切主时请依赖重试，不要人工「重启业务当修复」。

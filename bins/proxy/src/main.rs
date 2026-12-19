@@ -15,7 +15,7 @@ use om_wire::env;
 use om_wire::runtime;
 use std::time::Duration;
 
-/// Purpose: Run the OM proxy process until SIGINT/SIGTERM-style ctrl-c.
+/// Purpose: Run the OM proxy process until SIGINT or SIGTERM.
 ///
 /// Steps:
 /// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
@@ -23,7 +23,7 @@ use std::time::Duration;
 /// 3. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`); read optional `ADVERTISE_ADDR`.
 /// 4. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.
 /// 5. Construct [`Proxy`] with 15s shutdown grace and start accept + roster watch/refresh.
-/// 6. Await ctrl-c, then [`Proxy::stop`].
+/// 6. Await SIGINT/SIGTERM, then [`Proxy::stop`].
 fn main() -> anyhow::Result<()> {
     let rt = runtime::build_capped();
     rt.block_on(async_main())
@@ -74,7 +74,33 @@ async fn async_main() -> anyhow::Result<()> {
         ..Config::default()
     });
     p.clone().start().await?;
-    tokio::signal::ctrl_c().await.ok();
+    shutdown_signal().await;
     p.stop().await;
     Ok(())
+}
+
+/// Block until Ctrl-C (or SIGTERM on Unix).
+///
+/// Steps:
+/// 1. Arm async waiters for Ctrl-C and (on Unix) SIGTERM.
+/// 2. `select!` until either signal fires.
+/// 3. Return so the caller can stop the proxy.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sig = signal(SignalKind::terminate()).ok();
+        if let Some(s) = sig.as_mut() {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

@@ -47,6 +47,10 @@ pub mod types {
     pub const ACK_RESPONSE: &str = "AckResponse";
     pub const NACK: &str = "Nack";
     pub const MESSAGE: &str = "Message";
+    pub const CLOSE_PRODUCER: &str = "CloseProducer";
+    pub const CLOSE_CONSUMER: &str = "CloseConsumer";
+    pub const CLOSE_PRODUCER_SUCCESS: &str = "CloseProducerSuccess";
+    pub const CLOSE_CONSUMER_SUCCESS: &str = "CloseConsumerSuccess";
 }
 
 /// On-wire `Header.broker_err` / body `code` string values.

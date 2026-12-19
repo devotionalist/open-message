@@ -28,6 +28,7 @@ c, err := om.Connect(ctx, om.Config{
   AuthToken:  os.Getenv("OM_AUTH_TOKEN"),
   MaxPending: 1000,
   MaxRetries: 8,
+  RetryTimeout: 45 * time.Second, // retry window for retryable errors, covering rolling restarts
 })
 ```
 
@@ -49,10 +50,16 @@ While the same Owner is alive, with idempotency on, the same `sequence_id` does 
 co, err := c.Subscribe(ctx, "tenant/ns/topic", "sub", "Exclusive")
 _ = co.Flow(ctx, 10)
 msg, err := co.Receive(ctx)
-_ = co.AckCumulative(ctx, msg.LedgerID, int64(msg.EntryID))
+_ = co.AckCumulative(ctx, msg)
+_ = co.Close()
+_ = p.Close()
 ```
 
 The same `Client` may call `CreateProducer` / `Subscribe` more than once. Each Consumer receives only Messages for its own `consumerId`.
+
+`Producer.Close` / `Consumer.Close` send `CloseProducer` / `CloseConsumer` and release an Exclusive attach. The Client connection stays open for other producers and consumers.
+
+On TCP drop or `NotOwner`, the SDK reconnects to the original Proxy URL, restores still-live producers and consumers with their original ids, and re-issues accumulated Flow permits.
 
 ## Official clients
 

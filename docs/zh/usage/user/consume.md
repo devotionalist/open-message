@@ -79,6 +79,10 @@ Subscribe(topic, subscription, mode, initialPosition)
 
 一条 Client 会话可以多次 `Subscribe`（不同 topic 或不同 subscription）。每次订阅拿到独立的 `consumerId`；SDK 按 `Message.consumerId` 把推送交给对应 Consumer。每个 Producer 仍只绑定一个逻辑 topic。
 
+用完后调用 `Consumer.Close`：SDK 发 `CloseConsumer`，Exclusive 订阅即可被同一或另一 Client 再订。只关 Client TCP 也会释放该连接上的消费者。
+
+断连后 SDK 重连原 Proxy，用原 `consumerId` 重新 Subscribe，并重发此前累计的 Flow。
+
 ## 9. 下一步
 
 错误与切主 → [errors-and-retries.md](./errors-and-retries.md)  

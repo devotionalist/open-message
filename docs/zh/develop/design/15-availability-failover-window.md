@@ -101,7 +101,7 @@ sequenceDiagram
 | 可重试：`Timeout` / `NotOwner` / `Unavailable` / 连接断开 | 切主窗口 | 退避重试；成功则业务继续 |
 | 不可重试：鉴权失败、Topic 不存在、配额策略拒绝 | 配置/权限问题 | 失败上抛 |
 
-**SDK 默认**：对可重试错误做有限次重试（带 jitter），使**短暂 Broker 故障表现为延迟尖刺，而不是业务进程崩溃**。  
+**SDK 默认**：对可重试错误在 RetryTimeout（默认 45s）内退避重试（带 jitter），使**短暂 Broker / Proxy 故障表现为延迟尖刺，而不是业务进程崩溃**。断连后后台恢复会话，直到 Client 关闭。  
 「客户端报错」若指 SDK 日志里的重试，可接受；若指业务 API 同步失败且无重试，则是 **Client 用法/SDK 未达标**，要在 [08](./08-client-backpressure.md) 补强。
 
 ## 6. 可用性目标（设计指标，非承诺 SLA 数字）

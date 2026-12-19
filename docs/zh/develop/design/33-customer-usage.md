@@ -74,6 +74,8 @@
 | 分区 topic | 默认 N=1；Admin 可增 N；应用只认逻辑名（路由在 Proxy）；跨分区无全局序 |
 | 消费背压 | `Flow(permits)`；无许可不推送 |
 | 同一 Client | 可多次 Producer / Subscribe；`Message` 按 `consumerId` 交给对应 Consumer |
+| Close | `CloseProducer` / `CloseConsumer` 释放该 id；Exclusive 可再订；Client TCP 可继续给其他会话用 |
+| 重连 | 回到原 Proxy URL；恢复仍存活的 Producer / Consumer（原 id）并重发累计 Flow |
 | 订阅模式 | Exclusive / Failover / Shared / Key_Shared |
 | 错误分类 | 可重试 vs 不可重试；见用户文档错误表（源自 [21 §5](./21-wire-protocol.md)） |
 | 鉴权 | token 或 mTLS；失败码明确 |
@@ -88,8 +90,8 @@
 
 ```text
 1. 连接：默认 Proxy URL；Connect 带 protocol_version
-2. 可重试错误：有限次退避 + jitter（NotOwner / Timeout / Unavailable / 断连）
-3. NotOwner / Fenced：禁止同连接死磕 Send；先 Lookup 再迁
+2. 可重试错误：在 RetryTimeout（默认 45s）内退避 + jitter（NotOwner / Timeout / Unavailable / 断连）；断连后后台恢复会话直到 Client 关闭
+3. NotOwner / Fenced：禁止同连接死磕 Send；重连原 Proxy 并恢复仍存活的 Producer / Consumer
 4. 未 Receipt：不向业务回调「成功」
 5. 幂等：显式 enable；要求稳定 producer_name + 单调 sequence_id
 6. 消费：Subscribe 后发 Flow；处理完再 Ack；Shared 用 individual

@@ -89,6 +89,7 @@ To Client: **only Proxy + logical topic**; partitions, Owners, and failover are 
 | Add partitions | ops `PUT .../partitions?n=N`; Proxy opens new upstreams; **app unaware** |
 | Shrink | forbidden in v1 |
 | Consume | Subscribe logical name; Proxy subscribes N ways, merges push, splits Flow, acks by source (same phase as produce or immediately after) |
+| Close | Client `CloseProducer` / `CloseConsumer`: Proxy forwards Close to each upstream id from the session maps, then replies Success; missing id still Success |
 | User dialing Broker | **Forbidden** (data plane) |
 
 ## 4. Sole user entry
