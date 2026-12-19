@@ -7,10 +7,14 @@
 
 mod client;
 mod contract;
+mod metrics;
 mod url;
 
 pub use client::{AdminClient, AdminResponse, Error};
 pub use contract::{admin, env, paths, policy, stats, topic_stats};
+pub use metrics::DEFAULT_PROXY_METRICS_ADDR;
+pub use metrics::{broker as prom_broker, proxy as prom_proxy};
+pub use metrics::{labels, reason, TEXT_CONTENT_TYPE};
 pub use url::{
     bookie_create, broker_admin, bundle_assign_standby, bundle_load, bundle_promote, bundle_unload,
     join, ledger_delete, namespace, namespace_policies, tenant, topic, topic_force,

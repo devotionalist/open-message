@@ -25,7 +25,7 @@ Upstream: [05-routing-bundle.md](./05-routing-bundle.md), [09-broker-lifecycle.m
 
 **Does not** use Client binary hot-path frames ([21](./21-wire-protocol.md)); Admin auth is independent (mTLS / token). Meta (Oxia) protocols are unchanged.
 
-**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; SDK `Connect` does not take an Admin URL; Admin is not a message entry.
+**Published contract**: path / JSON / query / auth headers live in `crates/om-admin`. Broker implements that contract; Proxy and `omctl` **only** depend on it. They **must not** depend on `om-broker` internals. Apps / SDKs still dial Proxy only; SDK `Connect` does not take an Admin URL; Admin is not a message entry. `GET /metrics` is Prometheus text (no Admin Bearer; cluster scrape only); `GET /admin/v1/stats` stays JSON.
 
 Changing a path or field name is an ops-contract break and must update `om-admin`, Broker, Proxy, `omctl`, and this chapter together.
 
@@ -79,7 +79,7 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 |---|---|
 | Unload (ns/bundle) | **Implemented** |
 | Standby assign / promote | **Implemented** |
-| health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** |
+| health / stats / metrics / load alerts / drain / scale-in-check | **Implemented** (`/metrics` is Prometheus text; `/admin/v1/stats` stays JSON) |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |

@@ -149,6 +149,25 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | Proxy | Lookup 刷新、上游失败、连接数 |
 | Load | bundles/broker、超密度告警 |
 
+### 7.2.1 Prometheus 抓取（已定）
+
+| 进程 | 路径 | 格式 |
+|---|---|---|
+| Broker | `ADMIN_ADDR` 上 `GET /metrics`（无 Bearer；仅集群内 scrape） | Prometheus 文本 |
+| Proxy | `OM_METRICS_ADDR`（默认 `:9090`）上 `GET /metrics` | Prometheus 文本 |
+| Bookie / AR / OL admin | 沿用 open-ledger `:3182` / `:3183` / OL `:8080` | 已是 Prometheus |
+| Oxia | Meta 自带口 | 法定人数 / Cas；OM 不伪造 |
+
+`GET /admin/v1/stats` **保持 JSON**，给 `omctl` 值班快照。`/metrics` **不是** JSON。
+
+标签默认只用 `code`、`reason`。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。Topic stats / internalStats / orphans 列表仍走 Admin 按需查询。
+
+对账 gauge（`om_index_ledger_missing_ol`、`om_orphan_pending`）等对账任务落地后再由该任务暴露；Broker **不得**用 0 冒充。underreplicated 刮 OL，不在 Broker 重做一套。
+
+实现名以 `crates/om-admin` 的 Prometheus 常量为准（如 `om_produce_requests_total`、`om_failover_duration_seconds`、`om_proxy_connections`）。
+
+K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`；Prometheus Operator 用 `deploy/k8s/monitoring` 的 ServiceMonitor 刮 OM 与既有 OL 口。
+
 ### 7.3 告警
 
 每条告警必须：**级别、阈值、持续时长、链接 runbook、升级人**。  

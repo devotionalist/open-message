@@ -1,29 +1,49 @@
-# 可观测性目录（骨架）
+# 可观测性目录
 
 > Language: **中文** | [English](../../../en/usage/ops/observability.md)
 
 规格：[32-operations.md](../../develop/design/32-operations.md) §7。  
-实现打点对齐开发 [30](../../develop/design/30-engineering-quality.md)。
+实现打点对齐开发 [30](../../develop/design/30-engineering-quality.md)。  
+系列名以 `crates/om-admin` Prometheus 常量为准。
 
-## 1. 指标（最低集）
+## 1. 抓取
 
-| 名（建议） | 类型 | 告警？ | Runbook |
+| 目标 | 地址 | 说明 |
+|---|---|---|
+| Broker | `:8080/metrics` | Prometheus 文本；无 Bearer |
+| Proxy | `:9090/metrics`（`OM_METRICS_ADDR`） | Prometheus 文本 |
+| Bookie / AR / OL admin | open-ledger 既有口 | 含 `openledger_cluster_underreplicated_tasks` |
+| Oxia | Meta 自带 | 法定人数 / Cas |
+
+`omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 打印 `/metrics` 文本。
+
+K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:8080` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`、OL admin `:8080`。
+
+## 2. 指标（最低集）
+
+| 名 | 类型 | 告警？ | Runbook |
 |---|---|---|---|
 | `om_produce_requests_total` | counter | 错误率 | — |
 | `om_produce_errors_total{code=}` | counter | 是 | 按 code |
 | `om_produce_latency_seconds` | histogram | p99 | 容量/慢盘 |
+| `om_consume_messages_total` | counter | — | — |
 | `om_failover_duration_seconds` | histogram | 是 | owner-crash / standby-promote |
 | `om_not_owner_total` | counter | 突发 | broker-drain-unload |
 | `om_lease_renew_fail_total` | counter | 是 | owner-crash |
-| `om_meta_cas_total` / `om_meta_cas_fail_total` | counter | 是 | om-meta-outage |
-| `om_index_ledger_missing_ol` | gauge | 是 | dual-meta / 对账 |
-| `om_orphan_pending` | gauge | 是 | orphan-gc |
-| `ol_underreplicated_ledgers` | gauge | 是 | bookie-down |
-| `om_bundles_per_broker` | gauge | 超密度 | scale-out |
+| `om_fenced_total` | counter | 突发 | bookie-down |
+| `om_ol_append_latency_seconds` | histogram | p99 | 容量/慢盘 |
+| `om_cursor_flush_pending` | gauge | 滞后 | — |
+| `om_cursor_cas_conflict_total` | counter | 是 | om-meta-outage |
+| `om_owned_bundles` | gauge | 超密度 | scale-out |
+| `om_bookie_writable` / `om_bookie_create_floor` | gauge | Create 拒写 | bookie-down |
+| `om_create_refused_total` | counter | 是 | bookie-down |
+| `om_proxy_connections` | gauge | 容量 | scale-out |
+| `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | 是 | owner-crash |
+| `openledger_cluster_underreplicated_tasks` | gauge | 是 | bookie-down |
 
-（名称以实现为准；**语义**不得删减。）
+对账任务落地前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。
 
-## 2. 告警表示例
+## 3. 告警表示例
 
 | 告警 | 条件（示例） | 级别 | Runbook |
 |---|---|---|---|
@@ -32,7 +52,7 @@
 | Underreplicated | >0 持续 N 分钟 | P1 | bookie-down |
 | BundleDensityHigh | bundles/broker > max | P0 | scale-out |
 
-## 3. 日志 / 追踪
+## 4. 日志 / 追踪
 
 - 日志字段：`request_id`、`topic`、`bundle`、`epoch`、`error_code`。  
 - 禁止默认打印消息 payload。  

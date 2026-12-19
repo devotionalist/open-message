@@ -13,6 +13,10 @@ spec:
     metadata:
       labels:
         app: broker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: broker
@@ -93,6 +97,8 @@ kind: Service
 metadata:
   name: broker
   namespace: open-message
+  labels:
+    app: broker
   annotations:
     open-message.io/data-plane: internal-only
 spec:

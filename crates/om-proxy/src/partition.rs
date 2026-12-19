@@ -92,28 +92,28 @@ impl RrState {
     }
 }
 
-/// Fetch partition count from Broker Admin; missing/fail → `1`.
+/// Fetch partition count from Broker Admin.
 ///
 /// Steps:
 /// 1. Probe `GET /admin/v1/topics/{topic}/partitions` on each roster address.
 /// 2. Parse JSON `{ "partitions": N }`; clamp to ≥1.
-/// 3. If all probes fail, return 1 (default single physical shard).
+/// 3. If all probes fail, return `None` so the caller can count and default to 1.
 pub async fn fetch_partition_count(
     http: &reqwest::Client,
     probes: &[String],
     admin_port: u16,
     auth_token: &str,
     logical_topic: &str,
-) -> i32 {
+) -> Option<i32> {
     for probe in probes {
         match fetch_partitions_once(http, probe, admin_port, auth_token, logical_topic).await {
-            Ok(n) => return n.max(1),
+            Ok(n) => return Some(n.max(1)),
             Err(err) => {
                 tracing::debug!(%probe, %logical_topic, %err, "partition meta probe failed");
             }
         }
     }
-    1
+    None
 }
 
 async fn fetch_partitions_once(

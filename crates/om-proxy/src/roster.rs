@@ -72,7 +72,9 @@ impl BrokerRoster {
     /// 3. Collect Serving `addr` (and follow `adminHttp` peers when present).
     /// 4. If NodeStore yielded addrs → publish those; else if DNS non-empty → publish DNS;
     ///    else keep prior (blip protection).
-    pub async fn refresh_once(&self, http: &reqwest::Client) {
+    ///
+    /// Returns `true` when NodeStore published at least one Serving address.
+    pub async fn refresh_once(&self, http: &reqwest::Client) -> bool {
         let mut dns = BTreeSet::new();
         for seed in &self.seeds {
             match lookup_host(seed.as_str()).await {
@@ -116,10 +118,13 @@ impl BrokerRoster {
 
         if !from_meta.is_empty() {
             self.publish(from_meta);
+            true
         } else if !dns.is_empty() {
             self.publish(dns);
+            false
         } else {
             tracing::warn!("broker roster refresh empty; keeping prior snapshot");
+            false
         }
     }
 }
@@ -216,6 +221,7 @@ pub fn spawn_refresh_loop(
     period: Duration,
     stopping: Arc<AtomicBool>,
     oxia: Option<OxiaWatchConfig>,
+    metrics: Arc<crate::metrics::ProxyMetrics>,
 ) {
     if period.is_zero() {
         tracing::info!("proxy broker roster refresh disabled (OM_BROKER_REFRESH_SECS=0)");
@@ -246,7 +252,9 @@ pub fn spawn_refresh_loop(
             if stopping.load(Ordering::Relaxed) {
                 break;
             }
-            roster.refresh_once(&http).await;
+            if !roster.refresh_once(&http).await {
+                metrics.roster_refresh_fail();
+            }
             let rx = Arc::clone(&ping_rx);
             let alive = tokio::task::spawn_blocking(move || {
                 let g = match rx.lock() {

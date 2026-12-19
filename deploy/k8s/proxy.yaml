@@ -17,6 +17,10 @@ spec:
     metadata:
       labels:
         app: proxy
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: proxy
@@ -42,9 +46,13 @@ spec:
               value: "8080"
             - name: AUTH_TOKEN
               value: "dev-token"
+            - name: OM_METRICS_ADDR
+              value: ":9090"
           ports:
             - containerPort: 6650
               name: om
+            - containerPort: 9090
+              name: metrics
           readinessProbe:
             tcpSocket:
               port: 6650
@@ -57,6 +65,8 @@ kind: Service
 metadata:
   name: proxy
   namespace: open-message
+  labels:
+    app: proxy
   annotations:
     open-message.io/data-plane: user-entry
 spec:
@@ -66,3 +76,6 @@ spec:
     - port: 6650
       targetPort: 6650
       name: om
+    - port: 9090
+      targetPort: 9090
+      name: metrics

@@ -40,7 +40,7 @@ Suggested paths: `docs/zh/usage/ops/runbooks/<name>.md`.
 | [runbooks/trim-offload.md](./runbooks/trim-offload.md) | Skeleton | Trim / Offload |
 | [runbooks/backup-restore.md](./runbooks/backup-restore.md) | Skeleton | Backup/restore |
 | [runbooks/rolling-upgrade.md](./runbooks/rolling-upgrade.md) | Skeleton | Rolling upgrade |
-| [observability.md](./observability.md) | Skeleton | Metrics and alert catalog |
+| [observability.md](./observability.md) | Scrape landed | Prometheus `/metrics` and alert catalog |
 
 Raw drill output default: `tmp/ops-records/` (gitignored, not in the docs tree). Harden conclusions into the matching runbook / [observability](./observability.md).
 

@@ -33,6 +33,8 @@ pub mod fail {
     pub const INJECT_OL: &str = "injected ol unavailable";
     /// Packed BatchSend idempotency mixed hit / framing error.
     pub const INVALID_FRAME: &str = "invalid frame";
+    /// OL append observed a fenced ledger (`om_ol::Error::Fenced` Display).
+    pub const FENCED: &str = "fenced";
     /// Admin PUT partitions with `n` smaller than stored count (v1: shrink forbidden).
     pub const PARTITION_SHRINK: &str = "partition shrink not allowed";
 }

@@ -92,6 +92,8 @@ pub struct CursorFlusher {
     pend_ind: Mutex<HashMap<String, HashSet<Position>>>,
     /// Enqueue events since last successful take (drives count-based flush).
     pending_events: AtomicU64,
+    /// Meta `cas_flush_acks` failures (conflict or transport).
+    cas_conflicts: Arc<AtomicU64>,
     /// Wakes the loop for count-based flush or stop.
     wake: tokio::sync::Notify,
     stopped: AtomicBool,
@@ -118,6 +120,7 @@ impl CursorFlusher {
             pend_cum: Mutex::new(HashMap::new()),
             pend_ind: Mutex::new(HashMap::new()),
             pending_events: AtomicU64::new(0),
+            cas_conflicts: Arc::new(AtomicU64::new(0)),
             wake: tokio::sync::Notify::new(),
             stopped: AtomicBool::new(false),
         });
@@ -176,6 +179,16 @@ impl CursorFlusher {
         if inserted {
             self.note_enqueue();
         }
+    }
+
+    /// Pending ack events not yet taken by a flush tick.
+    pub fn pending_events(&self) -> u64 {
+        self.pending_events.load(Ordering::Relaxed)
+    }
+
+    /// Cursor Meta flush failures since process start.
+    pub fn cas_conflicts(&self) -> u64 {
+        self.cas_conflicts.load(Ordering::Relaxed)
     }
 
     /// Purpose: Drain pending advances immediately (used before unload during drain).
@@ -259,12 +272,14 @@ impl CursorFlusher {
         }
 
         let meta = Arc::clone(&self.meta);
+        let cas_conflicts = Arc::clone(&self.cas_conflicts);
         let concurrency = self.cfg.concurrency;
         stream::iter(jobs)
             .for_each_concurrent(concurrency, |job| {
                 let meta = Arc::clone(&meta);
+                let cas_conflicts = Arc::clone(&cas_conflicts);
                 async move {
-                    let _ = meta
+                    if meta
                         .cas_flush_acks(
                             &job.tenant,
                             &job.ns,
@@ -273,7 +288,11 @@ impl CursorFlusher {
                             job.cumulative,
                             job.individuals,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
             .await;

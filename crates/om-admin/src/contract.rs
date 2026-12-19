@@ -1,6 +1,6 @@
 //! Frozen Admin HTTP tokens: paths, JSON fields, query keys, auth headers.
 
-/// `/admin/v1/stats` and `/metrics` JSON field names.
+/// `/admin/v1/stats` JSON field names (`/metrics` is Prometheus text, not this map).
 pub mod stats {
     pub const BROKER_ID: &str = "brokerId";
     pub const STATUS: &str = "status";

@@ -93,6 +93,8 @@ pub mod env {
     pub const BROKER_REFRESH_SECS: &str = "OM_BROKER_REFRESH_SECS";
     /// Broker Admin HTTP port when deriving from OM advertise `host:6650` (default 8080).
     pub const ADMIN_PORT: &str = "OM_ADMIN_PORT";
+    /// Proxy Prometheus HTTP listen (`host:port` or `:port`; empty disables).
+    pub const METRICS_ADDR: &str = "OM_METRICS_ADDR";
     /// Shared Bearer token for Broker Admin (same value as Broker `AUTH_TOKEN`).
     pub const AUTH_TOKEN_LEGACY: &str = "AUTH_TOKEN";
     /// OM Meta Oxia address for NodeStore watch (design/14 §6.1; optional).

@@ -19,4 +19,4 @@ kubectl -n open-message exec broker-0 -- wget -qO- \
   http://127.0.0.1:8080/admin/v1/topics/public/default/demo/orphans/reconcile
 ```
 
-验证：响应 `marked`；`/metrics` 中 `orphan_marked` 增加；挂链 ledger 不会出现在 orphans。
+验证：响应 `marked`；`/metrics` 中 `om_orphan_marked_total` 增加；挂链 ledger 不会出现在 orphans。

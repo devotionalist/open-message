@@ -12,6 +12,7 @@ pub mod inject;
 pub mod keys;
 mod loadmgr;
 mod managed;
+mod metrics;
 mod quota;
 mod server;
 mod topic;

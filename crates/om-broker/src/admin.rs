@@ -24,7 +24,7 @@ const _POLICY_JSON_KEYS: &[&str] = &[
 use crate::quota::Policy;
 use crate::server::Broker;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -744,15 +744,21 @@ async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRe
     )
 }
 
-/// Purpose: Expose broker stats under a Prometheus-friendly JSON envelope (no auth).
+/// Purpose: Expose Broker Prometheus text for cluster scrape (no Admin Bearer).
+///
+/// Steps:
+/// 1. Encode live gauges + counters via [`Broker::metrics_text`].
+/// 2. Return `text/plain; version=0.0.4`. Encode errors map to 500.
 async fn metrics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
-    let s = b.stats_json();
-    (
-        StatusCode::OK,
-        Json(json!({
-            (admin::BROKER): serde_json::from_str::<serde_json::Value>(&s).unwrap_or(json!({})),
-        })),
-    )
+    match b.metrics_text() {
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, om_admin::TEXT_CONTENT_TYPE)],
+            body,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]

@@ -14,5 +14,7 @@ anyhow = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
+axum = { workspace = true }
+prometheus = { workspace = true }
 oxia-client = { workspace = true }
 compio = { workspace = true }

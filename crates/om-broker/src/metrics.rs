@@ -1,0 +1,472 @@
+//! Broker Prometheus registry for `GET /metrics` (design/32 §7.2.1).
+//!
+//! Counters/histograms update on the hot path. Gauges are refreshed at scrape
+//! from live Broker / OL snapshots. `/admin/v1/stats` stays a separate JSON face.
+
+use om_admin::prom_broker as names;
+use om_admin::{labels, reason};
+use om_wire::err;
+use prometheus::{
+    Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder,
+};
+use std::time::Duration;
+
+/// Latency buckets covering sub-millisecond produce through multi-second failover.
+const LATENCY_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Live gauges sampled once per scrape.
+pub struct GaugeSnapshot {
+    pub ready: bool,
+    pub owned: i64,
+    pub topics: i64,
+    pub bookie_known: i64,
+    pub bookie_writable: i64,
+    pub bookie_highwater: i64,
+    pub bookie_create_floor: i64,
+    pub cursor_pending: i64,
+    pub cursor_cas_conflicts: u64,
+    pub density_alert: bool,
+    pub create_refused: u64,
+    pub fenced: u64,
+    pub ol_append_errors: u64,
+}
+
+/// Process-local Prometheus collectors for one Broker.
+pub struct BrokerMetrics {
+    registry: Registry,
+    up: IntGauge,
+    ready: IntGauge,
+    owned: IntGauge,
+    topics: IntGauge,
+    produce_requests: IntCounter,
+    produce_errors: IntCounterVec,
+    produce_latency: Histogram,
+    consume_messages: IntCounter,
+    not_owner: IntCounter,
+    fenced: IntCounter,
+    quota_exceeded: IntCounter,
+    failover_duration: Histogram,
+    failover: IntCounterVec,
+    lease_renew_fail: IntCounter,
+    idempotent_hit: IntCounter,
+    orphan_marked: IntCounter,
+    trim_deleted: IntCounter,
+    ledger_rolls: IntCounter,
+    bookie_known: IntGauge,
+    bookie_writable: IntGauge,
+    bookie_highwater: IntGauge,
+    bookie_create_floor: IntGauge,
+    create_refused: IntCounter,
+    ol_append_latency: Histogram,
+    ol_append_errors: IntCounter,
+    cursor_pending: IntGauge,
+    cursor_cas_conflict: IntCounter,
+    density_alert: IntGauge,
+    last_create_refused: std::sync::atomic::AtomicU64,
+    last_fenced: std::sync::atomic::AtomicU64,
+    last_ol_append_errors: std::sync::atomic::AtomicU64,
+    last_cursor_cas: std::sync::atomic::AtomicU64,
+}
+
+impl BrokerMetrics {
+    /// Purpose: Register the Broker scrape series on a dedicated registry.
+    ///
+    /// Steps:
+    /// 1. Create counters, gauges, and latency histograms with `om_*` names.
+    /// 2. Pre-touch known produce error `code` labels so a scrape lists them at 0.
+    /// 3. Register every collector; panic only if the process registers a duplicate name.
+    pub fn new() -> Self {
+        let registry = Registry::new();
+        let produce_errors = IntCounterVec::new(
+            Opts::new(names::PRODUCE_ERRORS, "Produce failures by wire error code"),
+            &[labels::CODE],
+        )
+        .expect("produce_errors");
+        for code in [
+            err::NOT_OWNER,
+            err::FENCED,
+            err::UNAVAILABLE,
+            err::QUOTA_EXCEEDED,
+            err::INVALID_FRAME,
+        ] {
+            produce_errors.with_label_values(&[code]);
+        }
+        let failover = IntCounterVec::new(
+            Opts::new(names::FAILOVER, "Topic/bundle loads that open a write path"),
+            &[labels::REASON],
+        )
+        .expect("failover");
+        failover.with_label_values(&[reason::LOAD]);
+
+        let m = Self {
+            registry: registry.clone(),
+            up: IntGauge::new(names::UP, "1 while the Broker process serves /metrics").expect("up"),
+            ready: IntGauge::new(names::READY, "1 when Broker status is Serving").expect("ready"),
+            owned: IntGauge::new(names::OWNED_BUNDLES, "Owned namespace bundles").expect("owned"),
+            topics: IntGauge::new(names::TOPICS, "Locally loaded topics").expect("topics"),
+            produce_requests: IntCounter::new(
+                names::PRODUCE_REQUESTS,
+                "Produce attempts that reached the owner path",
+            )
+            .expect("produce_requests"),
+            produce_errors,
+            produce_latency: Histogram::with_opts(
+                HistogramOpts::new(names::PRODUCE_LATENCY, "Produce latency seconds")
+                    .buckets(LATENCY_BUCKETS.to_vec()),
+            )
+            .expect("produce_latency"),
+            consume_messages: IntCounter::new(
+                names::CONSUME_MESSAGES,
+                "Message frames written to consumers",
+            )
+            .expect("consume"),
+            not_owner: IntCounter::new(names::NOT_OWNER, "Ensure-owner NotOwner outcomes")
+                .expect("not_owner"),
+            fenced: IntCounter::new(names::FENCED, "OL Fenced observations").expect("fenced"),
+            quota_exceeded: IntCounter::new(names::QUOTA_EXCEEDED, "Produce quota rejections")
+                .expect("quota"),
+            failover_duration: Histogram::with_opts(
+                HistogramOpts::new(names::FAILOVER_DURATION, "Managed-ledger load duration")
+                    .buckets(LATENCY_BUCKETS.to_vec()),
+            )
+            .expect("failover_duration"),
+            failover,
+            lease_renew_fail: IntCounter::new(
+                names::LEASE_RENEW_FAIL,
+                "Owned-bundle lease renew failures",
+            )
+            .expect("renew"),
+            idempotent_hit: IntCounter::new(names::IDEMPOTENT_HIT, "Idempotent produce hits")
+                .expect("idem"),
+            orphan_marked: IntCounter::new(names::ORPHAN_MARKED, "MarkOrphan successes")
+                .expect("orphan"),
+            trim_deleted: IntCounter::new(names::TRIM_DELETED, "Trim-deleted CLOSED ledgers")
+                .expect("trim"),
+            ledger_rolls: IntCounter::new(names::LEDGER_ROLLS, "Successful ledger rolls")
+                .expect("rolls"),
+            bookie_known: IntGauge::new(names::BOOKIE_KNOWN, "Dialed bookie connections")
+                .expect("known"),
+            bookie_writable: IntGauge::new(names::BOOKIE_WRITABLE, "Create-writable bookies")
+                .expect("writable"),
+            bookie_highwater: IntGauge::new(
+                names::BOOKIE_WRITABLE_HIGHWATER,
+                "Writable bookie high-water",
+            )
+            .expect("highwater"),
+            bookie_create_floor: IntGauge::new(
+                names::BOOKIE_CREATE_FLOOR,
+                "Minimum writable bookies required to Create",
+            )
+            .expect("floor"),
+            create_refused: IntCounter::new(
+                names::CREATE_REFUSED,
+                "Ledger Create refused by bookie admission",
+            )
+            .expect("create_refused"),
+            ol_append_latency: Histogram::with_opts(
+                HistogramOpts::new(names::OL_APPEND_LATENCY, "Managed-ledger append latency")
+                    .buckets(LATENCY_BUCKETS.to_vec()),
+            )
+            .expect("ol_append"),
+            ol_append_errors: IntCounter::new(
+                names::OL_APPEND_ERRORS,
+                "Managed-ledger append errors",
+            )
+            .expect("ol_append_err"),
+            cursor_pending: IntGauge::new(
+                names::CURSOR_PENDING,
+                "Cursor ack events waiting for Meta flush",
+            )
+            .expect("cursor_pending"),
+            cursor_cas_conflict: IntCounter::new(
+                names::CURSOR_CAS_CONFLICT,
+                "Cursor Meta flush CAS failures",
+            )
+            .expect("cursor_cas"),
+            density_alert: IntGauge::new(
+                names::LOAD_DENSITY_ALERT,
+                "1 when this Broker has recorded a density alert",
+            )
+            .expect("density"),
+            last_create_refused: std::sync::atomic::AtomicU64::new(0),
+            last_fenced: std::sync::atomic::AtomicU64::new(0),
+            last_ol_append_errors: std::sync::atomic::AtomicU64::new(0),
+            last_cursor_cas: std::sync::atomic::AtomicU64::new(0),
+        };
+        m.up.set(1);
+        register(&registry, &m);
+        m
+    }
+
+    /// Record a successful produce and its latency.
+    pub fn produce_ok(&self, elapsed: Duration) {
+        self.produce_requests.inc();
+        self.produce_latency.observe(elapsed.as_secs_f64());
+    }
+
+    /// Record a failed produce, its wire code, and latency.
+    ///
+    /// Also bumps `om_quota_exceeded_total` when `code` is QuotaExceeded.
+    pub fn produce_err(&self, code: &str, elapsed: Duration) {
+        self.produce_requests.inc();
+        self.produce_errors.with_label_values(&[code]).inc();
+        self.produce_latency.observe(elapsed.as_secs_f64());
+        if code == err::QUOTA_EXCEEDED {
+            self.quota_exceeded.inc();
+        }
+    }
+
+    /// Count one Message frame written to a consumer.
+    pub fn consume_message(&self) {
+        self.consume_messages.inc();
+    }
+
+    /// Count an ensure-owner NotOwner outcome.
+    pub fn not_owner(&self) {
+        self.not_owner.inc();
+    }
+
+    /// Count an idempotent produce hit.
+    pub fn idempotent_hit(&self) {
+        self.idempotent_hit.inc();
+    }
+
+    /// Record managed-ledger load duration as the failover/load window.
+    pub fn observe_load(&self, elapsed: Duration) {
+        self.failover_duration.observe(elapsed.as_secs_f64());
+        self.failover.with_label_values(&[reason::LOAD]).inc();
+    }
+
+    /// Count a lease renew failure.
+    pub fn lease_renew_fail(&self) {
+        self.lease_renew_fail.inc();
+    }
+
+    /// Record managed-ledger append latency.
+    ///
+    /// Append-error and Fenced totals are sourced from OL atomics at scrape.
+    pub fn observe_append(&self, elapsed: Duration, _failed: bool) {
+        self.ol_append_latency.observe(elapsed.as_secs_f64());
+    }
+
+    /// Purpose: Refresh gauges from a live snapshot and encode Prometheus text.
+    ///
+    /// Steps:
+    /// 1. Set up/ready/owned/topics/bookie/cursor/density gauges from `snap`.
+    /// 2. Advance Create-refused / Fenced / OL-append-error counters by the delta
+    ///    since the previous scrape so OL atomics stay the source of truth.
+    /// 3. Encode `registry.gather()` with the Prometheus text encoder.
+    pub fn encode(&self, snap: GaugeSnapshot) -> Result<String, prometheus::Error> {
+        self.up.set(1);
+        self.ready.set(if snap.ready { 1 } else { 0 });
+        self.owned.set(snap.owned);
+        self.topics.set(snap.topics);
+        self.bookie_known.set(snap.bookie_known);
+        self.bookie_writable.set(snap.bookie_writable);
+        self.bookie_highwater.set(snap.bookie_highwater);
+        self.bookie_create_floor.set(snap.bookie_create_floor);
+        self.cursor_pending.set(snap.cursor_pending);
+        self.density_alert
+            .set(if snap.density_alert { 1 } else { 0 });
+        bump_counter(
+            &self.create_refused,
+            &self.last_create_refused,
+            snap.create_refused,
+        );
+        bump_counter(&self.fenced, &self.last_fenced, snap.fenced);
+        bump_counter(
+            &self.ol_append_errors,
+            &self.last_ol_append_errors,
+            snap.ol_append_errors,
+        );
+        bump_counter(
+            &self.cursor_cas_conflict,
+            &self.last_cursor_cas,
+            snap.cursor_cas_conflicts,
+        );
+        let mut buf = Vec::new();
+        TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// Advance `counter` by `now - last` when the source total grew.
+fn bump_counter(counter: &IntCounter, last: &std::sync::atomic::AtomicU64, now: u64) {
+    let prev = last.swap(now, std::sync::atomic::Ordering::Relaxed);
+    if now > prev {
+        counter.inc_by(now - prev);
+    }
+}
+
+/// Register every collector; duplicate names abort process start.
+fn register(registry: &Registry, m: &BrokerMetrics) {
+    registry.register(Box::new(m.up.clone())).expect("register");
+    registry
+        .register(Box::new(m.ready.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.owned.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.topics.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.produce_requests.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.produce_errors.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.produce_latency.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.consume_messages.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.not_owner.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.fenced.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.quota_exceeded.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.failover_duration.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.failover.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.lease_renew_fail.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.idempotent_hit.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.orphan_marked.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.trim_deleted.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.ledger_rolls.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.bookie_known.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.bookie_writable.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.bookie_highwater.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.bookie_create_floor.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.create_refused.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.ol_append_latency.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.ol_append_errors.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.cursor_pending.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.cursor_cas_conflict.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.density_alert.clone()))
+        .expect("register");
+}
+
+/// Purpose: Keep JSON `stats` counters and Prometheus series in lockstep for
+/// orphan/trim/roll events that already increment Broker atomics.
+impl BrokerMetrics {
+    /// Mirror the Broker `orphan_marked` atomic onto Prometheus after a scrape snapshot.
+    pub fn sync_orphan_marked(&self, total: u64) {
+        let current = self.orphan_marked.get();
+        if total > current {
+            self.orphan_marked.inc_by(total - current);
+        }
+    }
+
+    /// Mirror trim-deleted / ledger-roll atomics onto Prometheus.
+    pub fn sync_trim_roll(&self, trim: u64, rolls: u64) {
+        let t = self.trim_deleted.get();
+        if trim > t {
+            self.trim_deleted.inc_by(trim - t);
+        }
+        let r = self.ledger_rolls.get();
+        if rolls > r {
+            self.ledger_rolls.inc_by(rolls - r);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_snap() -> GaugeSnapshot {
+        GaugeSnapshot {
+            ready: true,
+            owned: 0,
+            topics: 0,
+            bookie_known: 0,
+            bookie_writable: 0,
+            bookie_highwater: 0,
+            bookie_create_floor: 0,
+            cursor_pending: 0,
+            cursor_cas_conflicts: 0,
+            density_alert: false,
+            create_refused: 0,
+            fenced: 0,
+            ol_append_errors: 0,
+        }
+    }
+
+    #[test]
+    fn encode_lists_produce_failover_and_error_codes() {
+        let m = BrokerMetrics::new();
+        m.produce_ok(Duration::from_millis(3));
+        m.produce_err(err::QUOTA_EXCEEDED, Duration::from_millis(1));
+        m.observe_load(Duration::from_millis(12));
+        m.lease_renew_fail();
+        let text = m.encode(empty_snap()).expect("encode");
+        assert!(text.contains(names::PRODUCE_REQUESTS));
+        assert!(text.contains(names::PRODUCE_LATENCY));
+        assert!(text.contains(names::FAILOVER_DURATION));
+        assert!(text.contains(names::LEASE_RENEW_FAIL));
+        assert!(text.contains(&format!(
+            "{}{{{}=\"{}\"}}",
+            names::PRODUCE_ERRORS,
+            labels::CODE,
+            err::QUOTA_EXCEEDED
+        )));
+        assert!(!text.contains("om_index_ledger_missing_ol"));
+        assert!(!text.contains("om_orphan_pending"));
+    }
+
+    #[test]
+    fn scrape_bumps_ol_and_cursor_deltas() {
+        let m = BrokerMetrics::new();
+        let mut snap = empty_snap();
+        snap.create_refused = 2;
+        snap.fenced = 1;
+        snap.ol_append_errors = 4;
+        snap.cursor_cas_conflicts = 3;
+        let first = m.encode(snap).expect("encode");
+        assert!(first.contains(&format!("{} 2", names::CREATE_REFUSED)));
+        assert!(first.contains(&format!("{} 1", names::FENCED)));
+        assert!(first.contains(&format!("{} 4", names::OL_APPEND_ERRORS)));
+        assert!(first.contains(&format!("{} 3", names::CURSOR_CAS_CONFLICT)));
+    }
+}

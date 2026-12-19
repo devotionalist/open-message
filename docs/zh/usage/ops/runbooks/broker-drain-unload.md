@@ -40,7 +40,7 @@ kubectl -n $NS exec broker-1 -- wget -qO- \
 
 - 新 Owner `stats.owned` 上升；旧节点 `status=draining` 或 owned=0。  
 - 客户端短暂 `NotOwner` 后重 Lookup 可恢复（SDK 默认可重试）。  
-- `/metrics` 中 `failover` 可观测。
+- `/metrics` 中 `om_failover_duration_seconds` / `om_failover_total` 可观测。
 
 ## 4. 回滚
 

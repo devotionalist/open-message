@@ -8,6 +8,7 @@
 //!   OXIA_ADDR / OXIA_PREFIX  OM Meta Oxia for NodeStore + `part/` **watch** (optional; period/lazy Admin if unset)
 //!   OM_ADMIN_PORT            Broker Admin port derived from OM advertise (default 8080)
 //!   AUTH_TOKEN / OM_AUTH_TOKEN  Bearer for Admin NodeStore list
+//!   OM_METRICS_ADDR          Prometheus listen (default `:9090`; empty disables)
 //!   RUST_LOG                 tracing filter
 
 use om_proxy::{Config, Proxy};
@@ -61,6 +62,10 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let oxia_addr = std::env::var(env::OXIA_ADDR).unwrap_or_default();
     let oxia_prefix = std::env::var(env::OXIA_PREFIX).unwrap_or_else(|_| "/om/".into());
+    let metrics_addr = match std::env::var(env::METRICS_ADDR) {
+        Ok(v) => v,
+        Err(_) => om_proxy::DEFAULT_PROXY_METRICS_ADDR.to_string(),
+    };
     let p = Proxy::new(Config {
         listen_addr: listen,
         advertise_addr,
@@ -71,6 +76,7 @@ async fn async_main() -> anyhow::Result<()> {
         admin_port,
         oxia_addr,
         oxia_prefix,
+        metrics_addr,
         ..Config::default()
     });
     p.clone().start().await?;

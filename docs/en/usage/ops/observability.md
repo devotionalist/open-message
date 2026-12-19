@@ -1,29 +1,49 @@
-# Observability catalog (skeleton)
+# Observability catalog
 
 > Language: [中文](../../../zh/usage/ops/observability.md) | **English**
 
 Spec: [32-operations.md](../../zh/develop/design/32-operations.md) §7.  
-Instrumentation aligns with engineering [30](../../zh/develop/design/30-engineering-quality.md).
+Instrumentation aligns with engineering [30](../../zh/develop/design/30-engineering-quality.md).  
+Series names follow the Prometheus constants in `crates/om-admin`.
 
-## 1. Metrics (minimum set)
+## 1. Scrape
 
-| Name (suggested) | Type | Alert? | Runbook |
+| Target | Address | Notes |
+|---|---|---|
+| Broker | `:8080/metrics` | Prometheus text; no Bearer |
+| Proxy | `:9090/metrics` (`OM_METRICS_ADDR`) | Prometheus text |
+| Bookie / AR / OL admin | existing open-ledger ports | includes `openledger_cluster_underreplicated_tasks` |
+| Oxia | Meta's own port | quorum / Cas |
+
+`omctl stats` still reads `/admin/v1/stats` JSON. `omctl metrics` prints `/metrics` text.
+
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:8080` / `:9090` and the existing OL bookie `:3182`, AR `:3183`, and OL admin `:8080`.
+
+## 2. Metrics (minimum set)
+
+| Name | Type | Alert? | Runbook |
 |---|---|---|---|
 | `om_produce_requests_total` | counter | error rate | — |
 | `om_produce_errors_total{code=}` | counter | yes | by code |
 | `om_produce_latency_seconds` | histogram | p99 | capacity / slow disk |
+| `om_consume_messages_total` | counter | — | — |
 | `om_failover_duration_seconds` | histogram | yes | owner-crash / standby-promote |
 | `om_not_owner_total` | counter | spike | broker-drain-unload |
 | `om_lease_renew_fail_total` | counter | yes | owner-crash |
-| `om_meta_cas_total` / `om_meta_cas_fail_total` | counter | yes | om-meta-outage |
-| `om_index_ledger_missing_ol` | gauge | yes | dual-meta / reconcile |
-| `om_orphan_pending` | gauge | yes | orphan-gc |
-| `ol_underreplicated_ledgers` | gauge | yes | bookie-down |
-| `om_bundles_per_broker` | gauge | over-density | scale-out |
+| `om_fenced_total` | counter | spike | bookie-down |
+| `om_ol_append_latency_seconds` | histogram | p99 | capacity / slow disk |
+| `om_cursor_flush_pending` | gauge | lag | — |
+| `om_cursor_cas_conflict_total` | counter | yes | om-meta-outage |
+| `om_owned_bundles` | gauge | over-density | scale-out |
+| `om_bookie_writable` / `om_bookie_create_floor` | gauge | Create refuse | bookie-down |
+| `om_create_refused_total` | counter | yes | bookie-down |
+| `om_proxy_connections` | gauge | capacity | scale-out |
+| `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | yes | owner-crash |
+| `openledger_cluster_underreplicated_tasks` | gauge | yes | bookie-down |
 
-(Names follow the implementation; **semantics** must not be cut.)
+Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`.
 
-## 2. Alert table examples
+## 3. Alert table examples
 
 | Alert | Condition (example) | Severity | Runbook |
 |---|---|---|---|
@@ -32,7 +52,7 @@ Instrumentation aligns with engineering [30](../../zh/develop/design/30-engineer
 | Underreplicated | >0 for N minutes | P1 | bookie-down |
 | BundleDensityHigh | bundles/broker > max | P0 | scale-out |
 
-## 3. Logs / tracing
+## 4. Logs / tracing
 
 - Log fields: `request_id`, `topic`, `bundle`, `epoch`, `error_code`.  
 - Do not print message payloads by default.  

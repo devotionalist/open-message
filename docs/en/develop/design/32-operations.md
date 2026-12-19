@@ -149,6 +149,25 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Proxy | Lookup refresh, upstream failures, conn count |
 | Load | bundles/broker, over-density alerts |
 
+### 7.2.1 Prometheus scrape (decided)
+
+| Process | Path | Format |
+|---|---|---|
+| Broker | `GET /metrics` on `ADMIN_ADDR` (no Bearer; cluster scrape only) | Prometheus text |
+| Proxy | `GET /metrics` on `OM_METRICS_ADDR` (default `:9090`) | Prometheus text |
+| Bookie / AR / OL admin | open-ledger `:3182` / `:3183` / OL `:8080` | already Prometheus |
+| Oxia | Meta's own port | quorum / Cas; OM does not fake these |
+
+`GET /admin/v1/stats` **stays JSON** for `omctl` snapshots. `/metrics` is **not** JSON.
+
+Default labels are only `code` and `reason`. Do **not** use `topic` / `ledgerId` / `subscription` as default labels. Topic stats / internalStats / orphan lists stay on-demand Admin.
+
+Reconciliation gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) are published by the reconcile job after it lands; Broker **must not** emit `0` as a stand-in. underreplicated is scraped from OL; Broker does not duplicate it.
+
+Series names follow the Prometheus constants in `crates/om-admin` (for example `om_produce_requests_total`, `om_failover_duration_seconds`, `om_proxy_connections`).
+
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations; Prometheus Operator scrapes OM and the existing OL ports via ServiceMonitors in `deploy/k8s/monitoring`.
+
 ### 7.3 Alerts
 
 Every alert must have: **severity, threshold, duration, runbook link, escalation owner**.  

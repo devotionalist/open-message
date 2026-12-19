@@ -40,7 +40,7 @@ kubectl -n $NS exec broker-1 -- wget -qO- \
 
 - New Owner `stats.owned` rises; old node `status=draining` or owned=0.  
 - Clients briefly see `NotOwner` then recover after re-Lookup (SDK retries by default).  
-- `failover` observable in `/metrics`.
+- `om_failover_duration_seconds` / `om_failover_total` observable in `/metrics`.
 
 ## 4. Rollback
 

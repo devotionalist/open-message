@@ -7,13 +7,17 @@
 //! - routes Send by `partitionKey` / sticky RR; merges consume Message; splits Flow; routes Ack
 //! - invalidates Owner cache on `NotOwner`
 
+mod metrics;
 mod node_watch;
 mod part_watch;
 mod partition;
 mod roster;
 
+use metrics::ProxyMetrics;
+pub use om_admin::DEFAULT_PROXY_METRICS_ADDR;
 use om_wire::{
-    client_msg, encode, err, fields, read_raw_frame, types, write_frame, write_raw, Header, RawFrame,
+    client_msg, encode, err, fields, read_raw_frame, types, write_frame, write_raw, Header,
+    RawFrame,
 };
 use partition::{
     fetch_partition_count, physical_topic_fqn, topic_is_physical, RrState, STICKY_RR_MS,
@@ -60,6 +64,8 @@ pub struct Config {
     pub oxia_addr: String,
     /// OM Meta Oxia key prefix (default `/om/`).
     pub oxia_prefix: String,
+    /// Prometheus HTTP listen (`host:port` or `:port`). Empty disables `/metrics`.
+    pub metrics_addr: String,
 }
 
 impl Default for Config {
@@ -75,6 +81,7 @@ impl Default for Config {
             admin_port: 8080,
             oxia_addr: String::new(),
             oxia_prefix: "/om/".into(),
+            metrics_addr: String::new(),
         }
     }
 }
@@ -251,6 +258,8 @@ pub struct Proxy {
     next_owner_id: AtomicU64,
     /// Short TTL cache of logical topic → partition count (Admin); shared with `part/` watch.
     partition_n: Arc<SyncMutex<HashMap<String, (i32, Instant)>>>,
+    metrics: Arc<ProxyMetrics>,
+    metrics_bound: SyncMutex<Option<String>>,
 }
 
 impl Proxy {
@@ -277,7 +286,23 @@ impl Proxy {
             // High range avoids colliding with client producer/consumer ids.
             next_owner_id: AtomicU64::new(1 << 20),
             partition_n: Arc::new(SyncMutex::new(HashMap::new())),
+            metrics: Arc::new(ProxyMetrics::new()),
+            metrics_bound: SyncMutex::new(None),
         })
+    }
+
+    /// Bound Prometheus listen address after [`Self::start`], if metrics are enabled.
+    pub fn metrics_listen_addr(&self) -> Option<String> {
+        self.metrics_bound.lock().clone()
+    }
+
+    /// Purpose: Encode Prometheus text for `GET /metrics`.
+    ///
+    /// Steps: snapshot live client sessions → [`ProxyMetrics::encode`].
+    pub fn metrics_text(&self) -> anyhow::Result<String> {
+        self.metrics
+            .encode(self.active.load(Ordering::Relaxed) as i64)
+            .map_err(|e| anyhow::anyhow!(e))
     }
 
     /// Bound listen address after a successful [`Self::start`], if any.
@@ -338,6 +363,7 @@ impl Proxy {
             self.cfg.broker_refresh,
             Arc::clone(&self.stopping),
             oxia,
+            Arc::clone(&self.metrics),
         );
         // part/ Oxia watch: invalidate N cache immediately when ops scales partitions.
         if !self.cfg.oxia_addr.is_empty() {
@@ -347,6 +373,23 @@ impl Proxy {
                 Arc::clone(&self.partition_n),
                 Arc::clone(&self.stopping),
             );
+        }
+
+        if !self.cfg.metrics_addr.is_empty() {
+            let metrics_listen = normalize_listen_addr(&self.cfg.metrics_addr);
+            let metrics_listener = TcpListener::bind(&metrics_listen).await?;
+            let metrics_addr = metrics_listener.local_addr()?.to_string();
+            *self.metrics_bound.lock() = Some(metrics_addr.clone());
+            tracing::info!(addr=%metrics_addr, "proxy metrics listening");
+            let p = Arc::clone(&self);
+            tokio::spawn(async move {
+                let app = axum::Router::new()
+                    .route(om_admin::paths::METRICS, axum::routing::get(proxy_metrics))
+                    .with_state(p);
+                if let Err(e) = axum::serve(metrics_listener, app).await {
+                    tracing::error!(error=%e, "proxy metrics server ended");
+                }
+            });
         }
 
         let (tx, mut rx) = oneshot::channel();
@@ -415,6 +458,7 @@ impl Proxy {
         let brokers = self.roster.snapshot();
         let n = brokers.len();
         if n == 0 {
+            self.metrics.upstream_error();
             return Err(anyhow::anyhow!("no brokers in roster"));
         }
         let start = (std::time::SystemTime::now()
@@ -430,6 +474,7 @@ impl Proxy {
                 Err(e) => last = e,
             }
         }
+        self.metrics.upstream_error();
         Err(last)
     }
 
@@ -489,24 +534,12 @@ impl Proxy {
                 match fr.header.type_.as_str() {
                     types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
                     types::PRODUCER => {
-                        self.handle_producer(
-                            &fr,
-                            &connect_body,
-                            &client_w,
-                            &owners,
-                            &maps,
-                        )
-                        .await?;
+                        self.handle_producer(&fr, &connect_body, &client_w, &owners, &maps)
+                            .await?;
                     }
                     types::SUBSCRIBE => {
-                        self.handle_subscribe(
-                            &fr,
-                            &connect_body,
-                            &client_w,
-                            &owners,
-                            &maps,
-                        )
-                        .await?;
+                        self.handle_subscribe(&fr, &connect_body, &client_w, &owners, &maps)
+                            .await?;
                     }
                     types::SEND | types::BATCH_SEND => {
                         self.route_send(
@@ -589,14 +622,7 @@ impl Proxy {
 
         if topic_is_physical(&topic) {
             return self
-                .forward_bound(
-                    fr,
-                    connect_body,
-                    client_w,
-                    owners,
-                    maps,
-                    Binding::Producer,
-                )
+                .forward_bound(fr, connect_body, client_w, owners, maps, Binding::Producer)
                 .await;
         }
 
@@ -616,12 +642,7 @@ impl Proxy {
             }
             let req_id = self.alloc_req_id();
             let resp = self
-                .owner_round_trip(
-                    owners,
-                    &url,
-                    &hdr(types::PRODUCER, req_id, Some(body)),
-                    &[],
-                )
+                .owner_round_trip(owners, &url, &hdr(types::PRODUCER, req_id, Some(body)), &[])
                 .await?;
             if !control_ok(&resp, types::PRODUCER_SUCCESS) {
                 // Surface first failure to client.
@@ -655,11 +676,7 @@ impl Proxy {
         let mut w = client_w.lock().await;
         write_frame(
             &mut *w,
-            &hdr(
-                types::PRODUCER_SUCCESS,
-                fr.header.request_id,
-                Some(ok_body),
-            ),
+            &hdr(types::PRODUCER_SUCCESS, fr.header.request_id, Some(ok_body)),
             &[],
         )
         .await?;
@@ -680,14 +697,7 @@ impl Proxy {
 
         if topic_is_physical(&topic) {
             return self
-                .forward_bound(
-                    fr,
-                    connect_body,
-                    client_w,
-                    owners,
-                    maps,
-                    Binding::Consumer,
-                )
+                .forward_bound(fr, connect_body, client_w, owners, maps, Binding::Consumer)
                 .await;
         }
 
@@ -801,7 +811,7 @@ impl Proxy {
                     .await;
             }
         } else if let Some(url) = physical_url {
-            let _ = forward_to(owners, &url, &fr.raw).await;
+            let _ = forward_to(owners, &url, &fr.raw, &self.metrics).await;
         }
         let mut w = client_w.lock().await;
         write_frame(
@@ -859,7 +869,7 @@ impl Proxy {
                     .await;
             }
         } else if let Some(url) = physical_url {
-            let _ = forward_to(owners, &url, &fr.raw).await;
+            let _ = forward_to(owners, &url, &fr.raw, &self.metrics).await;
         }
         let mut w = client_w.lock().await;
         write_frame(
@@ -892,8 +902,11 @@ impl Proxy {
             drop(m);
             // Hot-expand is ops-rare; skip Admin on the steady Send/BatchSend path.
             // Force when cache was invalidated (`part/` watch) or shows N > open upstreams.
-            if self.should_expand_now(&lp.logical_topic, lp.partitions.lock().len(), &lp.last_expand_probe)
-            {
+            if self.should_expand_now(
+                &lp.logical_topic,
+                lp.partitions.lock().len(),
+                &lp.last_expand_probe,
+            ) {
                 let _ = self
                     .expand_logical_producer(&lp, connect_body, client_w, owners, maps)
                     .await;
@@ -910,11 +923,11 @@ impl Proxy {
                 (p.owner_url.clone(), p.upstream_id)
             };
             let raw = rewrite_u64_field(fr, fields::PRODUCER_ID, upstream_id)?;
-            return forward_to(owners, &url, &raw).await;
+            return forward_to(owners, &url, &raw, &self.metrics).await;
         }
         let url = m.route_url(m.producers.get(&pid), boot_addr);
         drop(m);
-        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw, &self.metrics).await
     }
 
     /// Fan-out Flow permits to every logical consumer upstream (hot-expand N first).
@@ -961,13 +974,13 @@ impl Proxy {
                     obj.insert(fields::CONSUMER_ID.to_string(), json!(*upstream_id));
                 }
                 let raw = encode(&hdr(types::FLOW, fr.header.request_id, Some(body)), &[])?;
-                forward_to(owners, url, &raw).await?;
+                forward_to(owners, url, &raw, &self.metrics).await?;
             }
             return Ok(());
         }
         let url = m.route_url(m.consumers.get(&cid), boot_addr);
         drop(m);
-        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw, &self.metrics).await
     }
 
     /// Route Ack by ledger_id → Owner learned from Message frames; else broadcast.
@@ -994,7 +1007,7 @@ impl Proxy {
                 let mapped = lc.ledger_owner.lock().get(&lid).cloned();
                 if let Some((url, upstream_id)) = mapped {
                     let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
-                    return forward_to(owners, &url, &raw).await;
+                    return forward_to(owners, &url, &raw, &self.metrics).await;
                 }
             }
             let parts: Vec<(String, u64)> = lc
@@ -1005,13 +1018,13 @@ impl Proxy {
                 .collect();
             for (url, upstream_id) in parts {
                 let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
-                let _ = forward_to(owners, &url, &raw).await;
+                let _ = forward_to(owners, &url, &raw, &self.metrics).await;
             }
             return Ok(());
         }
         let url = m.route_url(m.consumers.get(&cid), boot_addr);
         drop(m);
-        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw).await
+        write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw, &self.metrics).await
     }
 
     /// Admin GET partitions for logical topic (cached briefly; default 1 on failure).
@@ -1022,14 +1035,21 @@ impl Proxy {
             }
         }
         let probes = self.roster.snapshot();
-        let n = fetch_partition_count(
+        let n = match fetch_partition_count(
             &self.http,
             &probes,
             self.cfg.admin_port,
             &self.cfg.auth_token,
             logical,
         )
-        .await;
+        .await
+        {
+            Some(n) => n,
+            None => {
+                self.metrics.partition_probe_fail();
+                1
+            }
+        };
         self.partition_n
             .lock()
             .insert(logical.to_string(), (n, Instant::now()));
@@ -1100,12 +1120,7 @@ impl Proxy {
             }
             let req_id = self.alloc_req_id();
             let resp = self
-                .owner_round_trip(
-                    owners,
-                    &url,
-                    &hdr(types::PRODUCER, req_id, Some(body)),
-                    &[],
-                )
+                .owner_round_trip(owners, &url, &hdr(types::PRODUCER, req_id, Some(body)), &[])
                 .await?;
             if !control_ok(&resp, types::PRODUCER_SUCCESS) {
                 tracing::warn!(
@@ -1234,7 +1249,7 @@ impl Proxy {
                 }
             }
         }
-        forward_to(owners, &url, &fr.raw).await
+        forward_to(owners, &url, &fr.raw, &self.metrics).await
     }
 
     async fn ensure_owner(
@@ -1271,8 +1286,12 @@ impl Proxy {
 
         match self.lookup.begin_inflight(topic) {
             Ok(_) => {
+                self.metrics.lookup_refresh();
                 let result = self.fetch_owner(topic, connect_body).await;
                 self.lookup.finish_inflight(topic);
+                if result.is_err() {
+                    self.metrics.lookup_fail();
+                }
                 result
             }
             Err(waiter) => {
@@ -1282,6 +1301,7 @@ impl Proxy {
                         return Ok(url);
                     }
                     if Instant::now() >= deadline {
+                        self.metrics.lookup_fail();
                         anyhow::bail!("lookup wait timeout for {topic}");
                     }
                     tokio::select! {
@@ -1345,7 +1365,10 @@ impl Proxy {
         if owners.lock().await.contains_key(url) {
             return Ok(());
         }
-        let stream = self.dial(url).await?;
+        let stream = self.dial(url).await.map_err(|e| {
+            self.metrics.upstream_error();
+            e
+        })?;
         let (r, w) = stream.into_split();
         let write = Arc::new(Mutex::new(w));
         let pending: Arc<SyncMutex<HashMap<u64, oneshot::Sender<RawFrame>>>> =
@@ -1477,13 +1500,10 @@ impl Proxy {
             owners_c.lock().await.remove(&url_owned);
         });
 
-        owners.lock().await.insert(
-            url.to_string(),
-            OwnerConn {
-                write,
-                pending,
-            },
-        );
+        owners
+            .lock()
+            .await
+            .insert(url.to_string(), OwnerConn { write, pending });
         Ok(())
     }
 
@@ -1497,9 +1517,10 @@ impl Proxy {
     ) -> anyhow::Result<RawFrame> {
         let (write, pending) = {
             let g = owners.lock().await;
-            let oc = g
-                .get(url)
-                .ok_or_else(|| anyhow::anyhow!("missing owner conn {url}"))?;
+            let oc = g.get(url).ok_or_else(|| {
+                self.metrics.upstream_error();
+                anyhow::anyhow!("missing owner conn {url}")
+            })?;
             (Arc::clone(&oc.write), Arc::clone(&oc.pending))
         };
         let (tx, rx) = oneshot::channel();
@@ -1510,9 +1531,13 @@ impl Proxy {
         }
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(fr)) => Ok(fr),
-            Ok(Err(_)) => Err(anyhow::anyhow!("owner round-trip canceled")),
+            Ok(Err(_)) => {
+                self.metrics.upstream_error();
+                Err(anyhow::anyhow!("owner round-trip canceled"))
+            }
             Err(_) => {
                 pending.lock().remove(&header.request_id);
+                self.metrics.upstream_error();
                 Err(anyhow::anyhow!("owner round-trip timeout"))
             }
         }
@@ -1536,21 +1561,68 @@ async fn write_to_owner_or_boot(
     url: &str,
     _boot_addr: &str,
     raw: &[u8],
+    metrics: &ProxyMetrics,
 ) -> anyhow::Result<()> {
-    if let Some(oc) = owners.lock().await.get(url) {
-        return write_locked(&oc.write, raw).await;
+    let started = Instant::now();
+    let out = if let Some(oc) = owners.lock().await.get(url) {
+        write_locked(&oc.write, raw).await
+    } else {
+        write_locked(boot_w, raw).await
+    };
+    metrics.observe_forward(started.elapsed());
+    if out.is_err() {
+        metrics.upstream_error();
     }
-    write_locked(boot_w, raw).await
+    out
 }
 
-async fn forward_to(owners: &OwnerConns, url: &str, raw: &[u8]) -> anyhow::Result<()> {
+async fn forward_to(
+    owners: &OwnerConns,
+    url: &str,
+    raw: &[u8],
+    metrics: &ProxyMetrics,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
     let w = owners
         .lock()
         .await
         .get(url)
         .map(|oc| Arc::clone(&oc.write))
         .ok_or_else(|| anyhow::anyhow!("missing owner conn {url}"))?;
-    write_locked(&w, raw).await
+    let out = write_locked(&w, raw).await;
+    metrics.observe_forward(started.elapsed());
+    if out.is_err() {
+        metrics.upstream_error();
+    }
+    out
+}
+
+/// Expand `:port` to `0.0.0.0:port`.
+fn normalize_listen_addr(addr: &str) -> String {
+    if addr.starts_with(':') {
+        format!("0.0.0.0{addr}")
+    } else {
+        addr.to_string()
+    }
+}
+
+/// Purpose: Serve Proxy Prometheus text on the metrics HTTP listener.
+async fn proxy_metrics(
+    axum::extract::State(p): axum::extract::State<Arc<Proxy>>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::IntoResponse;
+    match p.metrics_text() {
+        Ok(body) => (
+            axum::http::StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                om_admin::TEXT_CONTENT_TYPE,
+            )],
+            body,
+        )
+            .into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {

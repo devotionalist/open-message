@@ -40,7 +40,7 @@ kubectl -n open-message port-forward svc/broker 8080:8080
 | [runbooks/trim-offload.md](./runbooks/trim-offload.md) | 骨架 | Trim / Offload |
 | [runbooks/backup-restore.md](./runbooks/backup-restore.md) | 骨架 | 备份恢复 |
 | [runbooks/rolling-upgrade.md](./runbooks/rolling-upgrade.md) | 骨架 | 滚动升级 |
-| [observability.md](./observability.md) | 骨架 | 指标与告警目录 |
+| [observability.md](./observability.md) | 已落地 scrape | Prometheus `/metrics` 与告警目录 |
 
 演练原始输出默认：`tmp/ops-records/`（gitignore，不进文档树）。结论若需固化，写入对应 runbook / [observability](./observability.md)。
 

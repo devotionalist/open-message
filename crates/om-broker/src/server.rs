@@ -11,6 +11,7 @@ use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
 use crate::keys::{env as broker_env, fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
+use crate::metrics::{BrokerMetrics, GaugeSnapshot};
 use crate::quota::{allow_scale_in, Limiter, Policy};
 use crate::topic::TopicName;
 use crate::{derive_admin_http, BrokerDeps, Config};
@@ -335,6 +336,7 @@ pub struct Broker {
     pub(crate) orphan_marked: Arc<AtomicU64>,
     pub(crate) trim_deleted: AtomicU64,
     pub(crate) ledger_rolls: AtomicU64,
+    metrics: BrokerMetrics,
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
     inject: Arc<crate::inject::FaultInject>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -379,6 +381,7 @@ impl Broker {
             orphan_marked: Arc::new(AtomicU64::new(0)),
             trim_deleted: AtomicU64::new(0),
             ledger_rolls: AtomicU64::new(0),
+            metrics: BrokerMetrics::new(),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
             quota: Arc::new(Limiter::new()),
@@ -667,6 +670,7 @@ impl Broker {
                     .await
                 {
                     tracing::warn!(error=%e, bundle=%bid, "renew failed");
+                    self.metrics.lease_renew_fail();
                     let _ = self.unload_bundle(&tenant, &ns, &bid).await;
                 }
             }
@@ -781,6 +785,7 @@ impl Broker {
                     && rec.broker_id != self.cfg.broker_id =>
             {
                 self.not_owner.fetch_add(1, Ordering::Relaxed);
+                self.metrics.not_owner();
                 // Surface live owner so Admin clients can hop (same shape as placement redirect).
                 anyhow::bail!(
                     "{}:{}:{}",
@@ -800,6 +805,7 @@ impl Broker {
                 if let Some(pref) = self.preferred_acquire_broker().await? {
                     if pref.broker_id != self.cfg.broker_id {
                         self.not_owner.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.not_owner();
                         anyhow::bail!(
                             "{}:{}:{}",
                             fail::NOT_PREFERRED,
@@ -836,6 +842,7 @@ impl Broker {
             }
             Err(om_metadata::Error::CasRejected) => {
                 self.not_owner.fetch_add(1, Ordering::Relaxed);
+                self.metrics.not_owner();
                 anyhow::bail!("{}", fail::NOT_OWNER)
             }
             Err(e) => Err(e.into()),
@@ -862,6 +869,7 @@ impl Broker {
                 return Ok(rt);
             }
         }
+        let load_started = std::time::Instant::now();
         let ns_policy = self.policy(&tn.tenant, &tn.namespace);
         let quorum = ns_policy.quorum_or(self.cfg.quorum);
         let ml = Arc::new(ManagedLedger::new(
@@ -887,6 +895,7 @@ impl Broker {
         self.topics.lock().insert(key, Arc::clone(&rt));
         let n = self.topics.lock().len() as i32;
         self.load.observe(&self.cfg.broker_id, n);
+        self.metrics.observe_load(load_started.elapsed());
         Ok(rt)
     }
 
@@ -2010,19 +2019,21 @@ impl Broker {
         payload: &[u8],
     ) -> anyhow::Result<(u64, u64)> {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        let started = std::time::Instant::now();
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
         if self.status.lock().as_str() != status::SERVING {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::DRAINING, started);
             anyhow::bail!("{}", fail::DRAINING);
         }
         if self.inject.take_om_meta_down() {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::INJECT_OM_META, started);
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
         if idempotent && !producer_name.is_empty() {
             if let Some(mid) = self.lookup_idem(&tn, producer_name, sequence_id).await {
                 self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
+                self.metrics.idempotent_hit();
                 return Ok(mid);
             }
         }
@@ -2031,27 +2042,30 @@ impl Broker {
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), payload.len())
         {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::QUOTA, started);
             anyhow::bail!("{}", fail::QUOTA);
         }
 
         // Get or load the topic runtime.
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err_anyhow(&e, started);
             e
         })?;
 
         // Ensure the managed ledger is ready.
         if !rt.ml.ready() {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::NOT_READY, started);
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
         // Append the message.
+        let append_started = std::time::Instant::now();
         let (lid, eid) = rt.ml.append(payload).await.map_err(|e| {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.metrics.observe_append(append_started.elapsed(), true);
+            self.note_produce_err_anyhow(&e, started);
             e
         })?;
+        self.metrics.observe_append(append_started.elapsed(), false);
 
         // Account backlog for the published bytes.
         self.quota.add_backlog(&tn.ns_id(), payload.len() as i64);
@@ -2062,6 +2076,7 @@ impl Broker {
         }
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
+        self.metrics.produce_ok(started.elapsed());
         Ok((lid, eid))
     }
 
@@ -2089,14 +2104,15 @@ impl Broker {
             anyhow::bail!("{}", fail::INVALID_FRAME);
         }
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        let started = std::time::Instant::now();
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
         if self.status.lock().as_str() != status::SERVING {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::DRAINING, started);
             anyhow::bail!("{}", fail::DRAINING);
         }
         if self.inject.take_om_meta_down() {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::INJECT_OM_META, started);
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
 
@@ -2109,10 +2125,11 @@ impl Broker {
             if hits.iter().all(|h| h == &first) {
                 if let Some(mid) = first {
                     self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.idempotent_hit();
                     return Ok(mid);
                 }
             } else {
-                self.produce_err.fetch_add(1, Ordering::Relaxed);
+                self.note_produce_err(fail::INVALID_FRAME, started);
                 anyhow::bail!("{}", fail::INVALID_FRAME);
             }
         }
@@ -2125,23 +2142,26 @@ impl Broker {
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), packed.len())
         {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::QUOTA, started);
             anyhow::bail!("{}", fail::QUOTA);
         }
 
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err_anyhow(&e, started);
             e
         })?;
         if !rt.ml.ready() {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.note_produce_err(fail::NOT_READY, started);
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
+        let append_started = std::time::Instant::now();
         let (lid, eid) = rt.ml.append(&packed).await.map_err(|e| {
-            self.produce_err.fetch_add(1, Ordering::Relaxed);
+            self.metrics.observe_append(append_started.elapsed(), true);
+            self.note_produce_err_anyhow(&e, started);
             e
         })?;
+        self.metrics.observe_append(append_started.elapsed(), false);
         self.quota.add_backlog(&tn.ns_id(), packed.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
@@ -2152,6 +2172,7 @@ impl Broker {
         }
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
+        self.metrics.produce_ok(started.elapsed());
         Ok((lid, eid))
     }
 
@@ -2245,7 +2266,67 @@ impl Broker {
         }
     }
 
-    /// Purpose: Build compact JSON counters for admin `/stats` and `/metrics`.
+    /// Purpose: Record a produce failure on JSON counters and Prometheus `code` series.
+    ///
+    /// Steps:
+    /// 1. Bump the JSON `produce_err` atomic used by `/admin/v1/stats`.
+    /// 2. Map `tag` through [`send_fail_code`] and record latency on Prometheus.
+    fn note_produce_err(&self, tag: &str, started: std::time::Instant) {
+        self.produce_err.fetch_add(1, Ordering::Relaxed);
+        let e = anyhow::anyhow!("{tag}");
+        self.metrics
+            .produce_err(send_fail_code(&e), started.elapsed());
+    }
+
+    /// Purpose: Record a produce failure from an `anyhow` error.
+    ///
+    /// Steps: same as [`Self::note_produce_err`], mapping the error Display to a wire code.
+    fn note_produce_err_anyhow(&self, e: &anyhow::Error, started: std::time::Instant) {
+        self.produce_err.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .produce_err(send_fail_code(e), started.elapsed());
+    }
+
+    /// Purpose: Encode Prometheus text for `GET /metrics`.
+    ///
+    /// Steps:
+    /// 1. Snapshot ready/owned/topics/bookie pool/cursor pending/density from live state.
+    /// 2. Copy OL Create-refused / Fenced / append-error totals and cursor CAS failures.
+    /// 3. Mirror orphan/trim/roll atomics, then [`BrokerMetrics::encode`].
+    ///
+    /// Does **not** emit reconcile gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`).
+    pub fn metrics_text(&self) -> anyhow::Result<String> {
+        let status = self.status.lock().clone();
+        let pool = self.ol.bookie_pool_stats();
+        self.metrics
+            .sync_orphan_marked(self.orphan_marked.load(Ordering::Relaxed));
+        self.metrics.sync_trim_roll(
+            self.trim_deleted.load(Ordering::Relaxed),
+            self.ledger_rolls.load(Ordering::Relaxed),
+        );
+        self.metrics
+            .encode(GaugeSnapshot {
+                ready: status == status::SERVING,
+                owned: self.owned.lock().len() as i64,
+                topics: self.topics.lock().len() as i64,
+                bookie_known: pool.known as i64,
+                bookie_writable: pool.writable as i64,
+                bookie_highwater: pool.writable_highwater as i64,
+                bookie_create_floor: self
+                    .ol
+                    .create_capacity_floor(self.cfg.quorum.e as usize, self.cfg.quorum.qa as usize)
+                    as i64,
+                cursor_pending: self.flush.pending_events() as i64,
+                cursor_cas_conflicts: self.flush.cas_conflicts(),
+                density_alert: !self.load.alerts().is_empty(),
+                create_refused: self.ol.create_refused_total(),
+                fenced: self.ol.fenced_total(),
+                ol_append_errors: self.ol.append_errors_total(),
+            })
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Purpose: Build compact JSON counters for admin `/stats`.
     ///
     /// Steps:
     /// 1. Snapshot owned-bundle count and status string under their locks.
@@ -2640,6 +2721,7 @@ impl Broker {
                 // Record the consumer id.
                 sess.note_consumer_id(cid);
                 let write = Arc::clone(&sess.write);
+                let metrics_broker = Arc::clone(self);
                 // Start writing messages to the consumer.
                 tokio::spawn(async move {
                     while let Some(d) = rx.recv().await {
@@ -2654,7 +2736,9 @@ impl Broker {
                         }
                         let header = wire_reply(types::MESSAGE, 0, None, Some(body));
                         let mut w = write.lock().await;
-                        let _ = write_frame(&mut *w, &header, &d.payload).await;
+                        if write_frame(&mut *w, &header, &d.payload).await.is_ok() {
+                            metrics_broker.metrics.consume_message();
+                        }
                     }
                 });
                 None
@@ -3016,6 +3100,8 @@ fn send_fail_code(e: &anyhow::Error) -> &'static str {
     let s = e.to_string();
     if s.contains(fail::NOT_OWNER) {
         err::NOT_OWNER
+    } else if s.contains(fail::FENCED) {
+        err::FENCED
     } else if s.contains(fail::DRAINING) {
         err::UNAVAILABLE
     } else if s.contains(fail::QUOTA) {

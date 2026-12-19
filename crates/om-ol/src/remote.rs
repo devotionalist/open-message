@@ -50,6 +50,12 @@ struct Inner {
     min_bookies: AtomicUsize,
     /// Percent of writable high-water required before Create (default 80).
     create_ratio_pct: AtomicU32,
+    /// Ledger Create refused by bookie admission (design/07 §4.1).
+    create_refused: AtomicU64,
+    /// Append results mapped to [`Error::Fenced`].
+    fenced: AtomicU64,
+    /// Append attempts that returned an error.
+    append_errors: AtomicU64,
 }
 
 /// Production OL adapter: dial openledgerd bookies, CAS LedgerMeta via Oxia.
@@ -178,6 +184,9 @@ impl RemoteOl {
                 master_key: crate::ol_identity::MASTER_KEY.to_vec(),
                 min_bookies: AtomicUsize::new(1),
                 create_ratio_pct: AtomicU32::new(DEFAULT_CREATE_RATIO_PCT),
+                create_refused: AtomicU64::new(0),
+                fenced: AtomicU64::new(0),
+                append_errors: AtomicU64::new(0),
             }),
         }))
     }
@@ -218,6 +227,21 @@ impl RemoteOl {
     /// Purpose: Snapshot the Create writable floor for stats using this process quorum.
     ///
     /// Steps: [`create_writable_floor`] with `ensemble`/`qa`, cluster `min_bookies`, and high-water ratio.
+    /// Create refusals since process start (admission floor not met).
+    pub fn create_refused_total(&self) -> u64 {
+        self.inner.create_refused.load(Ordering::Relaxed)
+    }
+
+    /// OL Fenced append observations since process start.
+    pub fn fenced_total(&self) -> u64 {
+        self.inner.fenced.load(Ordering::Relaxed)
+    }
+
+    /// Failed OL append attempts since process start.
+    pub fn append_errors_total(&self) -> u64 {
+        self.inner.append_errors.load(Ordering::Relaxed)
+    }
+
     pub fn create_capacity_floor(&self, ensemble: usize, qa: usize) -> usize {
         let stats = self.inner.pool.stats();
         crate::create_writable_floor(
@@ -307,6 +331,7 @@ impl RemoteOl {
                     highwater,
                     ratio_pct,
                 ) {
+                    inner.create_refused.fetch_add(1, Ordering::Relaxed);
                     return Err(Error::Unavailable(format!(
                         "need {need} writable bookies to create, have {n} (highwater {highwater})"
                     )));
@@ -386,6 +411,10 @@ impl RemoteOl {
             .await
             .map_err(map_err)
         {
+            inner.append_errors.fetch_add(1, Ordering::Relaxed);
+            if matches!(e, Error::Fenced) {
+                inner.fenced.fetch_add(1, Ordering::Relaxed);
+            }
             let mut writers = inner.writers.lock();
             if let Some(slot) = writers.get_mut(&ledger_id) {
                 slot.pending.remove(&entry_id);

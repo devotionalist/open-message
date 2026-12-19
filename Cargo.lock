@@ -1375,12 +1375,14 @@ name = "om-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "compio",
  "om-admin",
  "om-metadata",
  "om-wire",
  "oxia-client",
  "parking_lot",
+ "prometheus",
  "reqwest",
  "serde_json",
  "tokio",

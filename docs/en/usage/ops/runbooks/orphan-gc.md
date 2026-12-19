@@ -19,4 +19,4 @@ kubectl -n open-message exec broker-0 -- wget -qO- \
   http://127.0.0.1:8080/admin/v1/topics/public/default/demo/orphans/reconcile
 ```
 
-Verification: response `marked`; `orphan_marked` increases in `/metrics`; linked ledgers do not appear in orphans.
+Verification: response `marked`; `om_orphan_marked_total` increases in `/metrics`; linked ledgers do not appear in orphans.

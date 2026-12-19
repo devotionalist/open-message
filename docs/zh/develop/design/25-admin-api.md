@@ -25,7 +25,7 @@
 
 **不**走 Client 二进制热路径帧（[21](./21-wire-protocol.md)）；Admin 鉴权独立（mTLS / token）。Meta（Oxia）协议 **不动**。
 
-**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，`Connect` 不配置 Admin URL，禁止把 Admin 当消息入口。
+**已发布合同**：路径 / JSON / query / 鉴权头以 `crates/om-admin` 为唯一权威。Broker 实现该合同；Proxy、`omctl` **只**依赖这份合同，**禁止**依赖 `om-broker` 内部。应用 / SDK 仍只拨 Proxy，`Connect` 不配置 Admin URL，禁止把 Admin 当消息入口。`GET /metrics` 为 Prometheus 文本（无 Admin Bearer，仅集群 scrape）；`GET /admin/v1/stats` 仍为 JSON。
 
 改路径或字段名即破坏运维合同，须同步 `om-admin`、Broker、Proxy、`omctl` 与本文。
 
@@ -79,7 +79,7 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 |---|---|
 | Unload（ns/bundle） | **已实现** |
 | Standby assign / promote | **已实现** |
-| health / stats / metrics / load alerts / drain / scale-in-check | **已实现** |
+| health / stats / metrics / load alerts / drain / scale-in-check | **已实现**（`/metrics` 为 Prometheus 文本；`/admin/v1/stats` 仍为 JSON） |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **已实现**（Create 高水位；PUT 不得低于当前 `bookieWritable`；计划内 Bookie 缩容后下调，[07 §4.1](./07-multitenancy.md)） |
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
 | `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership；`MinBookies` 写入后本机 Create 读 quota 缓存；其他 Broker 随 trim 回填，无需 Unload） |
