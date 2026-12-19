@@ -181,30 +181,36 @@ flowchart LR
 - API：`Get` / `Cas(expectVersion)` / `Delete`。  
 - 禁止跨 key 事务；跨 key 用有序步骤 + 幂等补偿。
 
-### 3.1 滚本算法（已定：有序三步，禁止跨系统单 CAS）
+### 3.1 滚本算法（已定：预创建后继 → 挂链切写 → 旧本排空后自动 Close，禁止跨系统单 CAS）
 
 **为何不用「一次 CasCloseAndAppend」**
 
 | 方案 | 结论 |
 |---|---|
 | 单 CAS 同时改「关旧本 + 挂新本」 | 只在 **LedgerMeta 与 Index 同一套 KV** 时可能；现已拆成 open-ledger Meta + 本仓 Index，**无法跨系统原子** |
-| **有序三步 + 补偿**（对齐 Pulsar ManagedLedger） | **已定**：正确性靠「Index 为逻辑真相、未挂链 ledger 可 GC」 |
+| **预创建 → 挂链切写 → 旧本排空后 Close + 补偿** | **已定**：正确性靠「Index 为逻辑真相、未挂链 ledger 可 GC」；Create 与 Close 都不堵新写入 |
+
+**预先创建（已定）**：Owner 在当前 OPEN 本仍可写时，后台 `OL.Create` 下一本后继。后继 **不**写入 Index，也 **不**接受 Append。禁止把 Create 放到写路径上才做。
 
 **正常路径（优雅滚本）**
 
 ```text
-前置：本 Broker 仍是 Owner；当前 openLedgerId = L_old；停向 L_old 赋新 entryId（或排空 in-flight）
+前置：本 Broker 仍是 Owner；当前 openLedgerId = L_old
+预操作（L_old 仍可写）：L_new = OL.Create(E,Qw,Qa,…)   // 仅 OL；Index 仍 open=L_old
 
-1. OL.Close(L_old, lastEntryId)     // 或已 Fence 后的 Recover→CLOSED；权威在 open-ledger
-2. L_new = OL.Create(E,Qw,Qa,…)     // 新 LedgerMeta 仅在 open-ledger；返回 ledgerId
-3. Cas LedgerIndex(topic, ver):
+切换（达到滚本条件即执行，不等旧本 Close）：
+1. Cas LedgerIndex(topic, ver):
      ledgerIds.append(L_new)
      openLedgerId = L_new
-     // 可选：openStateHint 更新
-   成功后恢复向 L_new Append
+   成功后 **立即**向 L_new 赋新 entryId / Append
+2. L_old 不再接受新写；已在途 Append 继续完成
+3. L_old in-flight 排空后 OL.Close(L_old)   // 后台自动；权威在 open-ledger
+4. 后台预创建再下一本
 ```
 
-**切主滚本**：先 `OL.Fence+Recover(L_old)`（钉尾），再走 2–3；不要假设旧 Writer 还会 Close。
+挂链必须先于向 L_new 的成功 Receipt，否则消费侧按 Index 找不到新本。旧本 Close **不得**挡在新本写入之前。
+
+**切主滚本**：先 `OL.Fence+Recover(L_old)`（钉尾），再 Create 新本并 Cas 挂链。旧 Owner 内存里未挂链的预创建本 **不得挂回**（见 [22](./22-orphan-gc.md)）；不要假设旧 Writer 还会 Close。
 
 **并发**：同 topic 滚本只允许 Owner 执行；Cas 冲突则重读 Index——若 `openLedgerId` 已是别人挂上的新本，则本轮滚本结束，改用该本写。
 
@@ -212,17 +218,22 @@ flowchart LR
 
 | 失败点 | 状态 | 自愈 |
 |---|---|---|
-| 1 失败 | L_old 仍 OPEN/IN_RECOVERY | 重试 Close/Recover；**不** Create，**不**改 Index |
-| 2 失败 | L_old 已 CLOSED，无 L_new | 重试 Create；Index 仍指向 L_old（只读）直到 3 成功前不可写——Owner 应尽快完成 2–3 或对客户端返回 Unavailable |
-| 2 成功、3 失败 | L_new 存在但未挂链 | **重试 Cas**（若已含 L_new 则成功）；永久失败 → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md)；写路径不可用直至 Index 有新 open |
-| 3 成功 | 完成 | — |
+| 预创建失败 | L_old 仍 OPEN 可写 | 重试预创建；**不**挂链、**不**切写 |
+| 挂链返回失败 | 结果可能已提交（超时/丢响应） | **必须重读 Index**：若 `openLedgerId` 已是 L_new → 视为成功并切写；若仍是 L_old → 继续写 L_old 并重试 Cas；重读也失败 → 本轮不切写，下次滚本幂等挂链 |
+| 挂链确认未成功 | L_new 存在但未挂链；L_old 仍接新写 | **重试 Cas**；永久失败 → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md)；继续写 L_old |
+| 挂链成功 | 新写已切到 L_new | 后台排空并 Close L_old；预创建下一本 |
+| L_old Close 失败 | L_old 仍 OPEN/IN_RECOVERY，Index 已 open=L_new | 重试 Close/Recover；**不**回切 open 到 L_old |
+| Unload 时仍有未挂链预创建本 | 该本不在 Index | **MarkOrphan** |
+| Unload 时仍有 draining 旧本 | 旧本可能仍 OPEN | 排空后 Close |
 
 **不变量**
 
 1. `LedgerIndex.openLedgerId` 至多一个；为 null 仅允许短暂恢复窗。  
-2. Index 中每个 id **必须**能在 open-ledger 查到对应 LedgerMeta（最终）；允许短暂「OL 有、Index 无」（orphan）。  
+2. Index 中每个 id **必须**能在 open-ledger 查到对应 LedgerMeta（最终）；允许短暂「OL 有、Index 无」（预创建未挂链 / orphan）。  
 3. **禁止** Index 指向尚未 Create 成功的 id。  
-4. 已 Receipt 的 entry 只依赖 L_old 在 open-ledger 的 CLOSED 尾，与是否已挂 L_new 无关。
+4. 已 Receipt 的 entry 只依赖其所在 ledger 在 open-ledger 的持久尾；L_old 在途写完成前可以仍为 OPEN。  
+5. 预创建后继在挂链前不得当作 `openLedgerId` 写入。  
+6. 同一时刻至多一本接受**新** entryId；draining 旧本只完成已赋号的在途写。
 
 ## 4. Ownership 租约
 
@@ -297,7 +308,7 @@ sequenceDiagram
 
 **Produce 才会写 Metadata 的时机（远低于消息 QPS）**：
 
-- 滚本：open-ledger Close/Create + 本仓 Cas LedgerIndex  
+- 滚本：当前本仍可写时预先 Create 后继；切换时 Cas 挂链并立刻写新本；旧本排空后自动 Close  
 - 写失败换 fragment：由 **open-ledger Client** 更新其 LedgerMeta（Broker 不写）  
 
 - Owner 变更 / Recover：Fence 相关 Meta 状态  

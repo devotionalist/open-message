@@ -58,7 +58,7 @@ Fixed order: **Index unlink first, then OL Delete**. The reverse leaves Index po
 
 Trim deletes CLOSED ledgers only. Consumed data still on OPEN must Close first. On the same tick the owner:
 
-- rolls when OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES` (`0` disables size roll);
+- rolls when OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES` (`0` disables size roll): attach the **pre-created** successor and switch writes immediately; the old ledger drains in-flight then auto-Closes (Create must not run after Close);
 - or `ROLL_EVERY>0`, the last-roll clock elapsed, and OPEN is non-empty;
 - or the topic has at least one durable cursor and every durable cursor has passed the non-empty OPEN ledger.
 

@@ -40,9 +40,9 @@ For Write Quorum of size Qw, at least `F = (Qw - Qa) + 1` members fenced ⇒ old
 ```text
 // Broker / ManagedLedger — failover or same-Owner hits Fenced (see 03)
 last = OL.Client.Recover(ledgerId)   // internal impl per OL §6.4
-L_new = OL.Client.Create(...)
+L_new = the pre-created successor; Create again on failover or if pre-create is missing
 Cas LedgerIndex: append L_new, open=L_new
-// only then Ready / continue Produce externally
+// only then Ready / continue Produce externally; background-pre-create the next ledger
 ```
 
 This chapter **no longer** maintains step-by-step pseudocode that may drift from OL. Implementation and unit tests follow open-ledger Client / §6.4.

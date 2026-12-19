@@ -31,13 +31,31 @@ impl Store {
         cas_json(self.raw.as_ref(), &index_key(tenant, ns, topic), expect, v).await
     }
 
+    /// True when Index already lists `id` as the sole open ledger.
+    ///
+    /// Steps: `get_index`; NotFound → false; other errors propagate.
+    async fn index_open_is(&self, tenant: &str, ns: &str, topic: &str, id: u64) -> Result<bool> {
+        match self.get_index(tenant, ns, topic).await {
+            Ok(rec) => Ok(rec.value.open_ledger_id == Some(id)
+                && rec.value.ledger_ids.iter().any(|x| *x == id)),
+            Err(Error::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Append `new_id` to the chain and mark it as the sole open ledger (idempotent re-entry).
     ///
     /// Steps:
-    /// 1. Load index or create empty; retry CAS up to 16 times.
+    /// 1. Load index or create empty; retry up to 16 times.
     /// 2. If `new_id` already listed and already open → Ok.
     /// 3. If listed but not open → set `open_ledger_id` / hint OPEN.
     /// 4. Else push `new_id`, set open fields, CAS.
+    /// 5. On VersionConflict, retry. On any other CAS/get error, re-read Index:
+    ///    if `new_id` is already open the CAS committed despite the error → Ok;
+    ///    otherwise retry (timeout / transient) until attempts are exhausted.
+    ///
+    /// Failure: last error after retries, unless a final re-read shows `new_id` open.
+    /// Invariant: Ok means Index `open_ledger_id` is `new_id`.
     pub async fn append_open_ledger(
         &self,
         tenant: &str,
@@ -46,6 +64,7 @@ impl Store {
         new_id: u64,
     ) -> Result<()> {
         let key = index_key(tenant, ns, topic);
+        let mut last_err = Error::VersionConflict;
         for _ in 0..16 {
             let (expect, v) = match get_json::<LedgerIndexValue>(self.raw.as_ref(), &key).await {
                 Ok(rec) => {
@@ -70,15 +89,31 @@ impl Store {
                         ..Default::default()
                     },
                 ),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
             };
             match cas_json(self.raw.as_ref(), &key, expect, &v).await {
                 Ok(_) => return Ok(()),
                 Err(Error::VersionConflict) => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    last_err = e;
+                    match self.index_open_is(tenant, ns, topic, new_id).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) | Err(_) => continue,
+                    }
+                }
             }
         }
-        Err(Error::VersionConflict)
+        if self
+            .index_open_is(tenant, ns, topic, new_id)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        Err(last_err)
     }
 
     /// Clear `open_ledger_id` when rolling/closing `closed_id`.
@@ -300,5 +335,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("prefix mismatch"));
+    }
+
+    #[tokio::test]
+    async fn append_open_ledger_is_ok_when_already_open() {
+        let s = Store::with_memory();
+        s.append_open_ledger("public", "default", "t", 9)
+            .await
+            .unwrap();
+        s.append_open_ledger("public", "default", "t", 9)
+            .await
+            .unwrap();
+        let rec = s.get_index("public", "default", "t").await.unwrap();
+        assert_eq!(rec.value.open_ledger_id, Some(9));
+        assert_eq!(rec.value.ledger_ids, vec![9]);
     }
 }

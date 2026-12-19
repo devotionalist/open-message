@@ -22,7 +22,7 @@
 | F1 | Owner 崩溃冷切 | §3.1–3.2 | 06、09、15 |
 | F2 | 优雅 Unload / Drain | §3.3 | 09、15、32 |
 | R1 | Fence + Recover | §4 | 11、20 |
-| L1 | 正常滚本三步 | §5 | 02 §3.1 |
+| L1 | 正常滚本（预创建后继 → 挂链切写 → 旧本排空 Close） | §5 | 02 §3.1 |
 | S1–S3 | 扩容 Broker / Bookie / Meta | §6–§8 | 05、02、architecture §6 |
 | BK-pool | **Bookie 候选池热更新**（seed + registry SoT） | §7 + [20 §3.1](./20-broker-openledger-contract.md) | 20、01 |
 | AR | AutoRecovery 补副本 | §9 | 03 |
@@ -413,7 +413,7 @@ sequenceDiagram
 
 ## 5. 服务端：滚本（正常写满 / 定时）
 
-**已定**：有序三步；LedgerMeta 只在 open-ledger。见 [02 §3.1](./02-metadata.md)。
+**已定**：后继预先 Create；达到滚本条件即 Cas 挂链并切写新本；旧本只完成在途写，排空后自动 Close。LedgerMeta 只在 open-ledger。见 [02 §3.1](./02-metadata.md)。
 
 ```mermaid
 sequenceDiagram
@@ -422,12 +422,15 @@ sequenceDiagram
   participant Meta as OM_LedgerIndex
   participant OL as open_ledger_Client
 
+  Note over ML,OL: L 仍可写
+  ML->>OL: Create(L2)
+  Note over OL: L2 OPEN；Index 仍 open=L
+  ML->>Meta: Cas LedgerIndex append L2 open=L2
+  Note over ML: 立即向 L2 Append；L 不再接新写
+  Note over ML,OL: L 在途写完成
   ML->>OL: Close(L, lac)
   Note over OL: OL LedgerMeta CLOSED
-  ML->>OL: Create(L2)
-  Note over OL: OL LedgerMeta OPEN
-  ML->>Meta: Cas LedgerIndex append L2 open=L2
-  Note over ML: continue Append on L2
+  Note over ML: 后台 Create(L3)
 ```
 
 失败补偿见 [02-metadata.md](./02-metadata.md) / [12-cross-failure-scenarios.md](./12-cross-failure-scenarios.md)。
@@ -779,10 +782,9 @@ sequenceDiagram
   participant Idx as OM_LedgerIndex
   participant GC as OrphanGC
 
-  ML->>OL: Close(L)
-  ML->>OL: Create(L2)
-  OL-->>ML: L2 OPEN
+  Note over ML,OL: L 仍可写时已 Create(L2)
   ML->>Idx: Cas append L2
+  Note over ML: 切写 L2；L 排空后 Close
   Idx-->>ML: FAIL / lost
   Note over ML: retry Cas
   alt Cas eventually OK

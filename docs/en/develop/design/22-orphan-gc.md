@@ -24,7 +24,7 @@ Rationale template: [37](./37-design-rationale.md).
 | **Normal** | Index contains the id; authoritative state in OL LedgerMeta |
 | **Brief inconsistency** | Create succeeded, Index Cas not yet succeeded — **do not delete immediately**; retry Cas first |
 
-Root cause is almost always **cross-system non-atomicity**: in the three-step roll, OL Create succeeds, OM Index Cas fails / Broker crashes.
+Root cause is almost always **cross-system non-atomicity**: pre-create or roll Create succeeds, OM Index not yet attached / Cas fails / Broker crashes / Unload drops an unused successor.
 
 ## 2. Duties
 
@@ -64,8 +64,9 @@ B. Reconciliation path (catch MarkOrphan misses)
 | Step failure | Preferred action | GC |
 |---|---|---|
 | Close fails | Retry Close/Recover | Not involved |
-| Create fails | Retry Create | No new ledger |
+| Pre-create / Create fails | Retry Create; L_old stays writable | No new ledger |
 | Index Cas fails | **Retry Cas** (already contains L_new → success) | Permanent abandon → **MarkOrphan(L_new)** |
+| Unload drops unattached pre-created ledger | MarkOrphan | Delete after grace |
 | Index points at CLOSED open hint | Create **new** ledger and attach | Old ledger normal; **do not** re-attach other orphans |
 
 ## 6. LedgerMeta helper fields (open-ledger)

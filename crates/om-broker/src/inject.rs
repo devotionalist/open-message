@@ -24,6 +24,16 @@ pub struct FaultInject {
 }
 
 impl FaultInject {
+    /// Purpose: Build inject state with arms honored, without reading env.
+    ///
+    /// Steps: set `enabled`; counters start at 0. Tests use this to avoid process-wide env races.
+    pub fn enabled_for_test() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+            ..Default::default()
+        }
+    }
+
     /// Purpose: Build inject state from `OM_FAULT_INJECT` (default off).
     ///
     /// Steps: parse env; if `1`/`true`, set `enabled`; counters start at 0.

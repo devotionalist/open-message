@@ -29,9 +29,9 @@ OL 可对 **OPEN** 尾段在 grace 后 **fence** 再补副本（见 OL design §
 on Append/Close → ErrFenced 或 Meta.state ∈ {IN_RECOVERY, CLOSED}:
   1. 停止向该 openLedgerId 赋新 entryId
   2. Client.Recover(openLedgerId)     // 或已 CLOSED 则取 lastEntryId
-  3. L_new = Client.Create(...)
-  4. Cas LedgerIndex 挂 L_new         // 三步滚本；失败 → MarkOrphan
-  5. 仅在新本上继续 Produce
+  3. L_new = 已预先 Create 的后继；若无则此刻 Create（仍须在挂链前完成）
+  4. Cas LedgerIndex 挂 L_new，立即在新本 Produce  // 失败 → MarkOrphan
+  5. 旧本排空后 Close/Recover；后台预创建再下一本
 ```
 
 禁止：忽略 Fenced 继续盲重试同一 OPEN 本；禁止未 Recover 钉尾就开写新本。  

@@ -77,7 +77,7 @@ Coverage: core crates M1 ≥70% (metadata / broker managed / ol adapter)
 | F-C1 | Subscribe → Flow → Message → AckCumulative | Cursor advances; resume after restart |
 | F-U1 | Drain → Unload → other Acquire → Produce | Old node NotOwner; new node writable |
 | F-R1 | Kill Writer semantics → Recover → new ledger → continue write | Acknowledged Receipts readable; unique tail |
-| F-O1 | Ledger rollover three steps (Close/Create/Index Cas) | Index unique open; step failure compensatable |
+| F-O1 | Ledger roll (pre-create successor / attach and switch writes / Close old after drain) | Index unique open; successor stays off-chain until attach; new writes do not wait for old Close |
 | F-I1 | Same-Owner idempotent resend (M2) | Same seq → same MessageID |
 | F-D1 | Exclusive switch / Failover (by milestone) | Single active; one cursor |
 

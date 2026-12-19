@@ -791,7 +791,7 @@ impl Broker {
     /// Steps:
     /// 1. [`Self::ensure_owner`] to obtain/confirm the bundle lease epoch.
     /// 2. If `topics` already has a ready runtime for this key, return it.
-    /// 3. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor).
+    /// 3. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor, pre-create next).
     /// 4. Insert into `topics` with empty `subs` map; observe density; return the runtime.
     ///
     /// Subscriptions / dispatchers are created lazily via [`Self::get_or_create_subscription`].

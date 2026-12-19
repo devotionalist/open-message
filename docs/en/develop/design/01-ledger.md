@@ -59,7 +59,7 @@ LedgerIndex {
 
 ### 3.2 Normal Close + roll ledger
 
-**Decided**: OL Close/Create → this repo’s Cas LedgerIndex (ordered three steps, not a single cross-system CAS). See [02-metadata.md §3.1](./02-metadata.md).
+**Decided**: pre-create the successor while the current ledger stays writable; when the roll condition is met, Cas-attach and immediately write the new ledger; the old ledger accepts no new writes and auto-Closes after in-flight completes (not a single cross-system CAS). Create must not run on the write path; Close must not block writes to the new ledger. See [02-metadata.md §3.1](./02-metadata.md).
 
 ### 3.3 Read
 

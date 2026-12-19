@@ -47,7 +47,7 @@
 3. 是否对照 [34](./34-architecture-goals.md) 四目标（HA/并发/强一致/用户无感）且未用双主换无感、未用搬盘换扩容、未超里程碑宣称 exactly-once？  
 4. 关键路径是否在 [13](./13-flows-and-diagrams.md) 目录表挂号且有设计图/时序图（或明确指向细章图）？  
 5. 组件边界是否与 Pulsar/BK 同构叙事一致（Broker 软状态；OL 管 LedgerMeta/AR；OM 管 Ownership/Index/Cursor）？  
-6. 是否存在「跨 OM Meta + OL Meta 单次原子 CAS」类幻想？滚本是否仍是有序三步 + 补偿？  
+6. 是否存在「跨 OM Meta + OL Meta 单次原子 CAS」类幻想？滚本是否预创建后继、挂 Index 后立刻切写、旧本排空后 Close，并有补偿？  
 7. 里程碑承诺是否诚实（例如 M2 幂等 ≠ 跨崩溃精确一次）？
 
 ### 3.2 架构

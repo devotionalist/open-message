@@ -47,7 +47,7 @@ Authoritative template and master tables: [37-design-rationale.md](./37-design-r
 3. Are they checked against [34](./34-architecture-goals.md)’s four goals (HA/concurrency/strong consistency/user-transparent) without trading dual-primary for transparency, disk moves for scale-out, or claiming exactly-once beyond the milestone?  
 4. Are key paths registered in the [13](./13-flows-and-diagrams.md) catalog with design/sequence diagrams (or a clear pointer to a detail-chapter diagram)?  
 5. Are component boundaries consistent with the Pulsar/BK isomorphic narrative (Broker soft state; OL owns LedgerMeta/AR; OM owns Ownership/Index/Cursor)?  
-6. Is there any fantasy of “single atomic CAS across OM Meta + OL Meta”? Is ledger rollover still ordered three steps + compensation?  
+6. Is there any fantasy of “single atomic CAS across OM Meta + OL Meta”? Does ledger rollover pre-create the successor, attach Index and switch writes immediately, then Close the old ledger after drain, with compensation?  
 7. Are milestone promises honest (e.g. M2 idempotency ≠ cross-crash exact-once)?
 
 ### 3.2 Architecture

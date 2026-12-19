@@ -40,9 +40,9 @@ Writer 消失时，集群里可能存在：
 ```text
 // Broker / ManagedLedger — 切主或同主遇 Fenced（见 03）
 last = OL.Client.Recover(ledgerId)   // 内部实现以 OL §6.4 为准
-L_new = OL.Client.Create(...)
+L_new = 已预先 Create 的后继；切主或预创建缺失时再 Create
 Cas LedgerIndex: append L_new, open=L_new
-// 然后才对外 Ready / 继续 Produce
+// 然后才对外 Ready / 继续 Produce；后台预创建下一本
 ```
 
 本章 **不再**维护一份与 OL 可能漂移的逐步伪代码。实现与单测以 open-ledger Client / §6.4 为准。

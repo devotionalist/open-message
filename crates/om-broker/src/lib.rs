@@ -8,7 +8,7 @@ mod admin;
 mod async_pool;
 mod cursor_flush;
 mod dispatcher;
-mod inject;
+pub mod inject;
 pub mod keys;
 mod loadmgr;
 mod managed;
@@ -18,6 +18,7 @@ mod topic;
 mod trim;
 
 pub use inject::FaultInject;
+pub use managed::ManagedLedger;
 
 pub use server::Broker;
 

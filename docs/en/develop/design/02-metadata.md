@@ -174,30 +174,36 @@ flowchart LR
 - API: `Get` / `Cas(expectVersion)` / `Delete`.  
 - No cross-key transactions; cross-key uses ordered steps + idempotent compensation.
 
-### 3.1 Roll-ledger algorithm (decided: ordered three steps; forbid single cross-system CAS)
+### 3.1 Roll-ledger algorithm (decided: pre-create successor → attach and switch writes → drain then auto-Close old; forbid single cross-system CAS)
 
 **Why not “one CasCloseAndAppend”**
 
 | Option | Conclusion |
 |---|---|
 | Single CAS updates “close old + attach new” together | Only possible when **LedgerMeta and Index share one KV**; now split into open-ledger Meta + this repo’s Index → **cannot be atomic across systems** |
-| **Ordered three steps + compensation** (aligned with Pulsar ManagedLedger) | **Decided**: correctness via “Index is logical truth; unattached ledgers can be GC’d” |
+| **Pre-create → attach/switch writes → drain then Close old + compensation** | **Decided**: correctness via “Index is logical truth; unattached ledgers can be GC’d”; neither Create nor Close stalls new writes |
+
+**Pre-create (decided)**: while the current OPEN ledger is still writable, the Owner background-`OL.Create`s the successor. The successor is **not** written to Index and does **not** accept Append. Create must not run on the write path.
 
 **Happy path (graceful roll)**
 
 ```text
-Precondition: this Broker is still Owner; current openLedgerId = L_old; stop assigning new entryIds to L_old (or drain in-flight)
+Precondition: this Broker is still Owner; current openLedgerId = L_old
+Pre-step (L_old still writable): L_new = OL.Create(E,Qw,Qa,…)   // OL only; Index still open=L_old
 
-1. OL.Close(L_old, lastEntryId)     // or Recover→CLOSED after Fence; authoritative in open-ledger
-2. L_new = OL.Create(E,Qw,Qa,…)     // new LedgerMeta only in open-ledger; returns ledgerId
-3. Cas LedgerIndex(topic, ver):
+Switch (as soon as the roll condition is met; do not wait for old Close):
+1. Cas LedgerIndex(topic, ver):
      ledgerIds.append(L_new)
      openLedgerId = L_new
-     // optional: update openStateHint
-   on success, resume Append to L_new
+   on success, **immediately** assign new entryIds / Append on L_new
+2. L_old accepts no new writes; in-flight Appends finish
+3. after L_old in-flight drains, OL.Close(L_old)   // background auto-close; authoritative in open-ledger
+4. background-pre-create the next successor
 ```
 
-**Owner failover roll**: first `OL.Fence+Recover(L_old)` (pin tail), then steps 2–3; do not assume the old Writer will Close.
+Attach must precede a successful Receipt on L_new, otherwise consumers cannot find the new ledger via Index. Closing L_old **must not** sit in front of writes to the new ledger.
+
+**Owner failover roll**: first `OL.Fence+Recover(L_old)` (pin tail), then Create a new ledger and Cas-attach it. An unattached pre-created ledger left in the old Owner’s memory **must not be re-attached** (see [22](./22-orphan-gc.md)); do not assume the old Writer will Close.
 
 **Concurrency**: only Owner may roll for a topic; on Cas conflict re-read Index—if `openLedgerId` is already someone else’s new ledger, this roll ends; write on that ledger.
 
@@ -205,17 +211,22 @@ Precondition: this Broker is still Owner; current openLedgerId = L_old; stop ass
 
 | Failure point | State | Self-heal |
 |---|---|---|
-| 1 fails | L_old still OPEN/IN_RECOVERY | retry Close/Recover; **do not** Create, **do not** change Index |
-| 2 fails | L_old CLOSED, no L_new | retry Create; Index still points at L_old (read-only) until 3 succeeds—Owner should finish 2–3 quickly or return Unavailable to clients |
-| 2 succeeds, 3 fails | L_new exists but not on chain | **retry Cas** (succeeds if Index already contains L_new); permanent failure → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md); write path unavailable until Index has a new open |
-| 3 succeeds | done | — |
+| Pre-create fails | L_old still OPEN and writable | retry pre-create; **do not** attach or switch writes |
+| Attach returns failure | the Cas may already have committed (timeout / lost reply) | **must re-read Index**: if `openLedgerId` is already L_new → treat as success and switch writes; if still L_old → keep writing L_old and retry Cas; if the re-read also fails → do not switch this round; the next roll attaches idempotently |
+| Attach confirmed unsuccessful | L_new exists unattached; L_old still accepts new writes | **retry Cas**; permanent failure → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md); keep writing L_old |
+| Attach succeeds | new writes already on L_new | background-drain and Close L_old; pre-create the next ledger |
+| L_old Close fails | L_old still OPEN/IN_RECOVERY; Index already open=L_new | retry Close/Recover; **do not** switch open back to L_old |
+| Unload with unused pre-created ledger | that id is not on Index | **MarkOrphan** |
+| Unload with a draining old ledger | old ledger may still be OPEN | drain then Close |
 
 **Invariants**
 
 1. At most one `LedgerIndex.openLedgerId`; null only in a brief recovery window.  
-2. Every id in Index **must** eventually resolve to LedgerMeta in open-ledger; brief “OL has, Index lacks” (orphan) allowed.  
+2. Every id in Index **must** eventually resolve to LedgerMeta in open-ledger; brief “OL has, Index lacks” (unattached pre-create / orphan) allowed.  
 3. **Forbidden** for Index to point at an id that never successfully Create’d.  
-4. Receipt’d entries depend only on L_old’s CLOSED tail in open-ledger, independent of whether L_new is attached.
+4. Receipt’d entries depend only on the durable tail of their own ledger in open-ledger; L_old may stay OPEN until in-flight writes finish.  
+5. A pre-created successor must not be written as `openLedgerId` until attach.  
+6. At most one ledger accepts **new** entryIds; a draining predecessor only finishes already-assigned in-flight writes.
 
 ## 4. Ownership lease
 
@@ -290,7 +301,7 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 
 **When Produce writes Metadata (far below message QPS)**:
 
-- Roll ledger: open-ledger Close/Create + this repo’s Cas LedgerIndex  
+- Roll ledger: pre-create the successor while the current ledger stays writable; on switch Cas-attach and immediately write the new ledger; auto-Close the old ledger after drain  
 - Write failure fragment change: **open-ledger Client** updates its LedgerMeta (Broker does not write)  
 
 - Owner change / Recover: Fence-related Meta state  

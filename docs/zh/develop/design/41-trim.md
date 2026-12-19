@@ -58,7 +58,7 @@ Owner tick
 
 Trim 只删 CLOSED。OPEN 本上的已消费数据要先 Close。Owner 在同一 tick：
 
-- 当前 OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES`（`0` 关闭条数滚本）→ Close + 开新本；
+- 当前 OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES`（`0` 关闭条数滚本）→ 挂上**已预先创建**的后继并立刻切写；旧本排空在途后自动 Close（禁止关本后再现场 Create）；
 - 或 `ROLL_EVERY>0` 且距上次滚本已超过该秒数、且 OPEN 非空；
 - 或该 topic 至少有一个 durable cursor，且每一个都已越过当前非空 OPEN。OPEN 关本后下一轮才进入 CLOSED 前缀。
 

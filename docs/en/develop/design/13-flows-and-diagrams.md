@@ -22,7 +22,7 @@ Coverage: Client/Proxy produce/consume → Lookup/backpressure/idempotency → O
 | F1 | Owner crash cold cut | §3.1–3.2 | 06, 09, 15 |
 | F2 | Graceful Unload / Drain | §3.3 | 09, 15, 32 |
 | R1 | Fence + Recover | §4 | 11, 20 |
-| L1 | Normal three-step ledger roll | §5 | 02 §3.1 |
+| L1 | Normal ledger roll (pre-create successor → attach/switch writes → drain-Close old) | §5 | 02 §3.1 |
 | S1–S3 | Scale-out Broker / Bookie / Meta | §6–§8 | 05, 02, architecture §6 |
 | BK-pool | **Hot bookie candidate pool** (seed + registry SoT) | §7 + [20 §3.1](./20-broker-openledger-contract.md) | 20, 01 |
 | AR | AutoRecovery under-replication | §9 | 03 |
@@ -413,7 +413,7 @@ sequenceDiagram
 
 ## 5. Server: ledger roll (normal full / timer)
 
-**Decided**: ordered three steps; LedgerMeta only in open-ledger. See [02 §3.1](./02-metadata.md).
+**Decided**: pre-create the successor; when the roll condition is met, Cas-attach and switch new writes immediately; the old ledger only finishes in-flight writes, then auto-Closes. LedgerMeta only in open-ledger. See [02 §3.1](./02-metadata.md).
 
 ```mermaid
 sequenceDiagram
@@ -422,12 +422,15 @@ sequenceDiagram
   participant Meta as OM_LedgerIndex
   participant OL as open_ledger_Client
 
+  Note over ML,OL: L still writable
+  ML->>OL: Create(L2)
+  Note over OL: L2 OPEN; Index still open=L
+  ML->>Meta: Cas LedgerIndex append L2 open=L2
+  Note over ML: immediately Append on L2; L accepts no new writes
+  Note over ML,OL: L in-flight writes finish
   ML->>OL: Close(L, lac)
   Note over OL: OL LedgerMeta CLOSED
-  ML->>OL: Create(L2)
-  Note over OL: OL LedgerMeta OPEN
-  ML->>Meta: Cas LedgerIndex append L2 open=L2
-  Note over ML: continue Append on L2
+  Note over ML: background Create(L3)
 ```
 
 Failure compensation: [02-metadata.md](./02-metadata.md) / [12-cross-failure-scenarios.md](./12-cross-failure-scenarios.md).
@@ -779,10 +782,9 @@ sequenceDiagram
   participant Idx as OM_LedgerIndex
   participant GC as OrphanGC
 
-  ML->>OL: Close(L)
-  ML->>OL: Create(L2)
-  OL-->>ML: L2 OPEN
+  Note over ML,OL: L2 already Create'd while L writable
   ML->>Idx: Cas append L2
+  Note over ML: switch writes to L2; Close L after drain
   Idx-->>ML: FAIL / lost
   Note over ML: retry Cas
   alt Cas eventually OK

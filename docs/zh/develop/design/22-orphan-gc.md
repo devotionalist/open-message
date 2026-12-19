@@ -24,7 +24,7 @@
 | **正常** | Index 含该 id；权威 state 在 OL LedgerMeta |
 | **短暂不一致** | Create 成功、Index Cas 尚未成功 —— **不是立刻删**，先重试 Cas |
 
-根因几乎总是**跨系统非原子**：滚本三步里 OL Create 成功、OM Index Cas 失败 / Broker 崩溃。
+根因几乎总是**跨系统非原子**：预创建或滚本里 OL Create 成功、OM Index 尚未挂链 / Cas 失败 / Broker 崩溃 / Unload 丢弃未用后继。
 
 ## 2. 权责
 
@@ -64,8 +64,9 @@ B. 对账路径（收 MarkOrphan 遗漏）
 | 步骤失败 | 优先动作 | GC |
 |---|---|---|
 | Close 失败 | 重试 Close/Recover | 不涉及 |
-| Create 失败 | 重试 Create | 无新本 |
+| 预创建 / Create 失败 | 重试 Create；L_old 保持可写 | 无新本 |
 | Index Cas 失败 | **重试 Cas**（已含 L_new 则成功） | 永久放弃 → **MarkOrphan(L_new)** |
+| Unload 丢弃未挂链预创建本 | MarkOrphan | grace 后删除 |
 | Index 指向已 CLOSED 的 open 提示 | Create **新**本挂链 | 旧本正常；**不**挂回其它 orphan |
 
 ## 6. LedgerMeta 辅助字段（open-ledger）

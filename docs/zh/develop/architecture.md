@@ -590,7 +590,7 @@ flowchart TB
 2. Owner / ManagedLedger 在当前 OPEN ledger 分配 `entryId`  
 3. `LedgerStore.Append`：并行写 Qw，等 Qa，推进 LAC  
 4. 返回 `MessageID=(ledgerId, entryId)`  
-5. 滚动：open-ledger Close/Create 后 `CasLedgerIndex`；新账本可含新 bookie  
+5. 滚动：当前本可写时预先 Create 后继；达到条件即 `CasLedgerIndex` 挂上并立刻写新本；旧本排空后自动 Close；新账本可含新 bookie  
 
 ### 9.2 Consume / Ack
 
@@ -676,8 +676,9 @@ crates/om-proxy/              # Proxy
 
 **滚动（已定）**：
 
-1. open-ledger：Close/Recover 旧本 + Create 新本  
-2. **一次** `CasLedgerIndex` 挂新 id  
+0. 预先 Create 后继（Index 仍指向旧本）  
+1. **一次** `CasLedgerIndex` 挂上已创建后继，立即切写  
+2. 旧本排空在途后 Close/Recover  
 
 步骤 2 失败：新本 orphan → open-ledger GC。
 

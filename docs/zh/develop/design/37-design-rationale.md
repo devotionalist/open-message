@@ -139,7 +139,7 @@
 | F1 | 冷切主 | 至多一主；尾唯一 | 租约→Acquire→Fence→Recover→Ready | 旧主继续写成功 |
 | F2 | Drain/Unload | 计划内近无感 | 先停写再放权 | 默认 kill -9 |
 | R1 | Fence+Recover | 全局同一 lastEntryId | OL 算法权威 | Broker 猜 Bookie 本地尾 |
-| L1 | 滚本三步 | 跨系统非原子可补偿 | Close/Create→再挂 Index | 跨 OM+OL 单 CAS |
+| L1 | 滚本 | 跨系统非原子可补偿；Create/Close 不堵新写入 | 预创建后继 → 挂 Index 切写 → 旧本排空 Close | 先 Close 再切写；关本后才 Create；跨 OM+OL 单 CAS |
 | PX | Proxy 路径 | 用户无感入口 | 缓存 Lookup+转发 | 业务枚举 Broker |
 | ID | 幂等 | 重试不重复（分阶段） | seq 去重；M3 进 Meta | 默认宣称 exactly-once |
 | WS | Promote | 缩窗口仍单主 | 早探测+CAS+Fence | 等满 TTL 或跳 Fence |

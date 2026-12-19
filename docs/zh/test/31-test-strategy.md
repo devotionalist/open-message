@@ -77,7 +77,7 @@ cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tes
 | F-C1 | Subscribe → Flow → Message → AckCumulative | Cursor 前移；重启后续读 |
 | F-U1 | Drain → Unload → 他者 Acquire → Produce | 旧节点 NotOwner；新节点可写 |
 | F-R1 | 杀 Writer 语义 → Recover → 新 ledger → 续写 | 已 Receipt 可读；尾唯一 |
-| F-O1 | 滚本三步（Close/Create/Index Cas） | Index 唯一 open；步骤失败可补偿 |
+| F-O1 | 滚本（预创建后继 / 挂链切写 / 旧本排空后 Close） | Index 唯一 open；后继挂链前不在链上；新写不等旧本 Close |
 | F-I1 | 同 Owner 幂等重发（M2） | 同 seq 同 MessageID |
 | F-D1 | Exclusive 切换 / Failover（按里程碑） | 单活；cursor 一份 |
 

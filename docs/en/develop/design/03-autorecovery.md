@@ -29,9 +29,9 @@ OL may **fence** an **OPEN** tail fragment after grace, then repair replicas (se
 on Append/Close → ErrFenced or Meta.state ∈ {IN_RECOVERY, CLOSED}:
   1. stop allocating new entryIds on that openLedgerId
   2. Client.Recover(openLedgerId)     // or if already CLOSED, take lastEntryId
-  3. L_new = Client.Create(...)
-  4. Cas LedgerIndex append L_new     // three-step roll; failure → MarkOrphan
-  5. continue Produce only on the new ledger
+  3. L_new = the pre-created successor; if missing, Create now (must finish before attach)
+  4. Cas LedgerIndex append L_new and Produce immediately on the new ledger  // failure → MarkOrphan
+  5. Close/Recover the old ledger after drain; background-pre-create the next successor
 ```
 
 Forbidden: ignore Fenced and blindly retry the same OPEN ledger; forbidden to open a new writable ledger without Recover pinning the tail.  

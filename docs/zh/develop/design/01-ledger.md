@@ -59,7 +59,7 @@ LedgerIndex {
 
 ### 3.2 正常 Close + 滚本
 
-**已定**：OL Close/Create → 本仓 Cas LedgerIndex（有序三步，非跨系统单 CAS）。见 [02-metadata.md §3.1](./02-metadata.md)。
+**已定**：当前本仍可写时预先 Create 后继；达到滚本条件即 Cas 挂链并立刻向新本写；旧本不接新写，在途完成后自动 Close（非跨系统单 CAS）。禁止写路径上才 Create，禁止 Close 挡住新本写入。见 [02-metadata.md §3.1](./02-metadata.md)。
 
 ### 3.3 Read
 

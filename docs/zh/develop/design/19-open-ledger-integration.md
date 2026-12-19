@@ -72,11 +72,12 @@ Produce:
   Client.AddEntry(openLedgerId, …)     // open-ledger：写 Bookie + 必要时触及其 Meta
   成功 → Receipt；失败按错误重试 / 换本
 
-滚本 / 切主:  **有序三步**（已定，见 design/02 §3.1）
-  1. Client.Fence+Recover 或 Close(旧)   // open-ledger Meta
-  2. Client.Create(新)                  // open-ledger Meta
-  3. Cas LedgerIndex 挂新 id            // 仅此步写 open-message Meta
+滚本 / 切主:  见 design/02 §3.1
+  0. 优雅滚本：当前本仍可写时 Client.Create(后继)  // 不挂 Index、不写后继
+  1. Cas LedgerIndex 挂新 id，立即向新本写     // 仅此步写 open-message Meta
+  2. 旧本不接新写；在途完成后 Client.Close / 切主则 Fence+Recover
   禁止幻想「跨 OL Meta + OM Index 的单次原子 CasCloseAndAppend」
+  禁止写路径上才 Create；禁止 Close 挡住新本写入
 
 消费:
   读 LedgerIndex 定位 (ledgerId, entryId) → Client.Read

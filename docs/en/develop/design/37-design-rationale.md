@@ -138,7 +138,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | F1 | Cold ownership switch | At most one primary; unique tail | Lease→Acquire→Fence→Recover→Ready | Old primary keeps writing successfully |
 | F2 | Drain/Unload | Planned nearly transparent | Stop writes before release | Default kill -9 |
 | R1 | Fence+Recover | Globally same lastEntryId | OL algorithm authoritative | Broker guesses Bookie local tail |
-| L1 | Three-step ledger roll | Cross-system non-atomic, compensable | Close/Create→then hang Index | Single CAS across OM+OL |
+| L1 | Ledger roll | Cross-system non-atomic, compensable; Create/Close do not stall new writes | Pre-create successor → hang Index and switch writes → drain-Close old | Close before switch; Create after Close; Single CAS across OM+OL |
 | PX | Proxy path | User-transparent entry | Cached Lookup+forward | Apps enumerate Brokers |
 | ID | Idempotency | Retries do not duplicate (staged) | seq dedup; M3 into Meta | Default claim exactly-once |
 | WS | Promote | Shorten window, still single primary | Early detect+CAS+Fence | Wait full TTL or skip Fence |

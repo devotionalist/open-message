@@ -40,7 +40,7 @@ Broker2 TryAcquire(bundle) → ErrShardMoving
 Self-heal: backoff retry → Cas succeeds on new shard → continue Recover.  
 **Forbidden**: locally insist you are primary and start writing.
 
-## Scenario 3: Roll completed only OL Close+Create; Index Cas failed
+## Scenario 3: Successor already Create’d (pre-create or after Close); Index Cas failed
 
 ```text
 open-ledger: L=CLOSED, L'=OPEN

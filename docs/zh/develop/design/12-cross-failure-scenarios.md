@@ -40,7 +40,7 @@ Broker2 TryAcquire(bundle) → ErrShardMoving
 自愈：退避重试 → 新 shard Cas 成功 → 继续 Recover。  
 **禁止**：本地强行认为自己是主并开写。
 
-## 场景 3：滚本只完成 OL Close+Create，Index Cas 未成功
+## 场景 3：后继已 Create（预创建或关本后），Index Cas 未成功
 
 ```text
 open-ledger: L=CLOSED, L'=OPEN

@@ -1,18 +1,47 @@
 //! Managed ledger: topic-scoped open-ledger writer with index CAS and fence/roll.
 //!
 //! On load, recovers (or orphans + resets) the open ledger from metadata, then
-//! creates a new open fragment. Appends roll on fence/seal/unavailable; unload
-//! closes the open ledger and clears the index open pointer.
+//! creates a new open fragment. The successor OPEN ledger is pre-created while
+//! the current ledger stays writable. On roll, Index attach switches new writes
+//! to the prepared successor immediately; the previous ledger accepts no new
+//! assigns, drains in-flight writes, then auto-closes. Unload closes the open
+//! ledger plus any draining predecessors, orphans an unused successor, and
+//! clears the index open pointer.
 
 use crate::inject::FaultInject;
 use om_metadata::Store;
 use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+/// Max Close retries when OL still reports pending adds after drain.
+const CLOSE_PENDING_RETRIES: u32 = 32;
+/// Sleep between Close retries while pending adds finish.
+const CLOSE_PENDING_SLEEP_MS: u64 = 2;
+
+/// RAII slot that keeps per-ledger in-flight count incremented for one OL write.
+///
+/// Drop always calls [`ManagedLedger::end_append`], including inject and error paths.
+struct InflightGuard<'a> {
+    ledger: &'a ManagedLedger,
+    ledger_id: u64,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.ledger.end_append(self.ledger_id);
+    }
+}
 
 /// Per-topic OL writer bound to a metadata ledger index.
 ///
 /// Invariant: `ready && !fenced` iff there is a usable `open_id` for append.
+/// `prepared_id` is an OPEN successor that is **not** on the Index until roll.
+#[derive(Clone)]
 pub struct ManagedLedger {
     pub tenant: String,
     pub namespace: String,
@@ -23,12 +52,26 @@ pub struct ManagedLedger {
     inject: Arc<FaultInject>,
     /// Shared with Broker so MarkOrphan inject path bumps `orphan_marked`.
     orphan_marked: Arc<std::sync::atomic::AtomicU64>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    /// Serializes roll / unload against each other.
+    roll_lock: Arc<AsyncMutex<()>>,
+    /// Serializes successor Create so load/roll/background share one Create.
+    prepare_lock: Arc<AsyncMutex<()>>,
+    /// Wakes appends waiting while the topic is not yet writable.
+    write_ready: Arc<Notify>,
+    /// Wakes drain waiters after the last in-flight append on a ledger completes.
+    drain: Arc<Notify>,
+    /// In-flight OL writes keyed by ledger id (old ledger may still drain after switch).
+    inflight: Arc<Mutex<HashMap<u64, u32>>>,
 }
 
 struct Inner {
     ready: bool,
     open_id: Option<u64>,
+    /// Pre-created successor OPEN ledger; absent from Index until attached.
+    prepared_id: Option<u64>,
+    /// Ledgers that no longer receive new assigns; drain then auto-close.
+    closing: Vec<u64>,
     /// Set during unload / local fence so produce fails fast before OL close completes.
     fenced: bool,
     /// Topic ledger chain mirrored from the index; updated on load/open/roll.
@@ -62,12 +105,19 @@ impl ManagedLedger {
             policy,
             inject,
             orphan_marked,
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 ready: false,
                 open_id: None,
+                prepared_id: None,
+                closing: Vec::new(),
                 fenced: false,
                 ledger_ids: Vec::new(),
-            }),
+            })),
+            roll_lock: Arc::new(AsyncMutex::new(())),
+            prepare_lock: Arc::new(AsyncMutex::new(())),
+            write_ready: Arc::new(Notify::new()),
+            drain: Arc::new(Notify::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -78,9 +128,19 @@ impl ManagedLedger {
         self.inner.lock().open_id
     }
 
+    /// Pre-created successor ledger id, if Create has finished and it is not yet attached.
+    ///
+    /// Steps: lock inner → copy `prepared_id`.
+    ///
+    /// The id is absent from LedgerIndex until [`Self::roll`] attaches it.
+    pub fn prepared_id(&self) -> Option<u64> {
+        self.inner.lock().prepared_id
+    }
+
     /// True when appends are allowed (loaded and not locally fenced).
     ///
-    /// Steps: lock inner → `ready && !fenced`.
+    /// Steps: lock inner → `ready && !fenced`. Roll windows keep this true so
+    /// produce can wait and resume on the successor.
     pub fn ready(&self) -> bool {
         let g = self.inner.lock();
         g.ready && !g.fenced
@@ -90,13 +150,17 @@ impl ManagedLedger {
     ///
     /// Steps:
     /// 1. Set `fenced = true` and `ready = false` under the inner lock.
-    /// 2. Subsequent [`Self::append`] calls fail with `"topic not ready"` until a new load/open.
+    /// 2. Wake appends waiting on a roll so they observe the fence.
+    /// 3. Subsequent [`Self::append`] calls fail with `"topic not ready"` until a new load/open.
     ///
     /// Invariant: local fence precedes wait-inflight and OL close so dual-writer windows shrink.
     pub fn fence_local(&self) {
-        let mut g = self.inner.lock();
-        g.fenced = true;
-        g.ready = false;
+        {
+            let mut g = self.inner.lock();
+            g.fenced = true;
+            g.ready = false;
+        }
+        self.write_ready.notify_waiters();
     }
 
     /// Purpose: Fence/recover prior open ledger (or reset index on failure), then open a new one.
@@ -104,7 +168,7 @@ impl ManagedLedger {
     /// Steps:
     /// 1. Read the topic ledger index from metadata.
     /// 2. If an `open_ledger_id` exists, `fence_and_recover` it; on failure mark orphan and [`Self::reset_index_and_open`].
-    /// 3. On successful recover (or no open id / NotFound index), call [`Self::open_new`].
+    /// 3. On successful recover (or no open id / NotFound index), [`Self::open_and_prepare`].
     /// 4. Propagate other metadata errors.
     pub async fn load(&self) -> anyhow::Result<()> {
         match self
@@ -118,61 +182,186 @@ impl ManagedLedger {
                     g.ledger_ids = rec.value.ledger_ids.clone();
                 }
                 if let Some(open) = rec.value.open_ledger_id {
-                    match self.ol.fence_and_recover(open).await {
-                        Ok(_) => {}
-                        Err(e) => {
-                            let _ = self.ol.mark_orphan(open).await;
-                            return self
-                                .reset_index_and_open(rec.version)
-                                .await
-                                .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"));
-                        }
+                    if let Err(e) = self.ol.fence_and_recover(open).await {
+                        let _ = self.ol.mark_orphan(open).await;
+                        return self
+                            .reset_index_and_open(rec.version)
+                            .await
+                            .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"));
                     }
-                    return self.open_new().await;
                 }
-                self.open_new().await
+                self.open_and_prepare().await
             }
-            Err(om_metadata::Error::NotFound) => self.open_new().await,
+            Err(om_metadata::Error::NotFound) => self.open_and_prepare().await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Purpose: Open a new ledger for load/failover, then start successor pre-create.
+    ///
+    /// Steps:
+    /// 1. [`Self::open_new`] (Create + Index attach).
+    /// 2. [`Self::spawn_prepare`] so the successor exists before the first roll.
+    async fn open_and_prepare(&self) -> anyhow::Result<()> {
+        self.open_new().await?;
+        self.spawn_prepare();
+        Ok(())
     }
 
     /// Purpose: Create an OL ledger and CAS-append it as the topic's open ledger.
     ///
     /// Steps:
-    /// 1. OL `create` with the configured quorum policy.
+    /// 1. OL `create` with the configured quorum policy (honors inject arms).
     /// 2. Metadata `append_open_ledger` to link the new id into the index.
     /// 3. Store `open_id`, set `ready=true`, clear `fenced`.
+    ///
+    /// Used on load / failover. Graceful roll attaches a pre-created successor instead.
     async fn open_new(&self) -> anyhow::Result<()> {
+        let id = self.create_open_ledger().await?;
+        self.attach_open(id).await
+    }
+
+    /// Purpose: Create the load/failover open ledger, honoring the OL-down inject arm.
+    ///
+    /// Steps:
+    /// 1. Consume an `ol_down` inject arm and fail without Create when armed.
+    /// 2. [`Self::create_ledger`].
+    ///
+    /// Failure: inject, not enough bookies, or OL meta errors.
+    async fn create_open_ledger(&self) -> anyhow::Result<u64> {
         if self.inject.take_ol_down() {
             anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
         }
-        let id = self.ol.create(self.policy).await?;
+        self.create_ledger().await
+    }
+
+    /// Purpose: Create one OPEN ledger in open-ledger (writer slot installed locally).
+    ///
+    /// Steps: `RemoteOl::create` with this topic's quorum policy.
+    ///
+    /// Failure: not enough bookies or OL meta errors. Pre-create uses this path so it
+    /// does not consume produce-path inject arms.
+    async fn create_ledger(&self) -> anyhow::Result<u64> {
+        Ok(self.ol.create(self.policy).await?)
+    }
+
+    /// Purpose: Publish `id` as the local open writer after Index already names it open.
+    ///
+    /// Steps:
+    /// 1. Set `open_id`, `ready=true`, clear `fenced`.
+    /// 2. Drop `prepared_id` when it is `id`; push `id` onto the cached chain if missing.
+    /// 3. Wake appends waiting for a writable ledger.
+    fn publish_open(&self, id: u64) {
+        {
+            let mut g = self.inner.lock();
+            g.open_id = Some(id);
+            g.ready = true;
+            g.fenced = false;
+            if g.prepared_id == Some(id) {
+                g.prepared_id = None;
+            }
+            if g.ledger_ids.last().copied() != Some(id) {
+                g.ledger_ids.push(id);
+            }
+        }
+        self.write_ready.notify_waiters();
+    }
+
+    /// Purpose: Re-read Index after an attach error to resolve timeout ambiguity.
+    ///
+    /// Steps:
+    /// 1. Retry `get_index` a few times on transient errors.
+    /// 2. Return true only when `open_ledger_id == id` and the chain contains `id`.
+    /// 3. NotFound or a different open id → false.
+    ///
+    /// If every read fails, return false so the caller does not switch writes on a guess.
+    async fn index_already_open(&self, id: u64) -> bool {
+        for _ in 0..8 {
+            match self
+                .meta
+                .get_index(&self.tenant, &self.namespace, &self.topic)
+                .await
+            {
+                Ok(rec) => {
+                    return rec.value.open_ledger_id == Some(id)
+                        && rec.value.ledger_ids.iter().any(|x| *x == id);
+                }
+                Err(om_metadata::Error::NotFound) => return false,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+        false
+    }
+
+    /// Purpose: CAS-attach `id` as the sole open ledger and publish it locally.
+    ///
+    /// Steps:
+    /// 1. Honor Index-CAS / OM-meta inject: MarkOrphan(`id`) and fail (design 12 §3).
+    /// 2. Metadata `append_open_ledger`.
+    /// 3. On append error, re-read Index: if `id` is already open, treat as success
+    ///    (CAS may have committed despite timeout / lost reply).
+    /// 4. [`Self::publish_open`].
+    ///
+    /// Failure: Index still does not name `id` open → error; local writer stays on the previous ledger.
+    /// Inject abandon still MarkOrphans `id` and does not switch.
+    async fn attach_open(&self, id: u64) -> anyhow::Result<()> {
         // Design 12 §3: OL Create succeeded but Index CAS permanently fails → MarkOrphan(L').
         if self.inject.take_index_cas_fail() {
-            let _ = self.ol.mark_orphan(id).await;
-            self.orphan_marked
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!("{}", crate::keys::fail::INJECT_INDEX_CAS);
+            return self
+                .abandon_unlinked(id, crate::keys::fail::INJECT_INDEX_CAS)
+                .await;
         }
         if self.inject.take_om_meta_down() {
             // Leave L' unlinked; MarkOrphan so GC can reclaim (same as permanent CAS abandon).
-            let _ = self.ol.mark_orphan(id).await;
-            self.orphan_marked
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!("{}", crate::keys::fail::INJECT_OM_META);
+            return self
+                .abandon_unlinked(id, crate::keys::fail::INJECT_OM_META)
+                .await;
         }
-        self.meta
+        if let Err(e) = self
+            .meta
             .append_open_ledger(&self.tenant, &self.namespace, &self.topic, id)
-            .await?;
-        let mut g = self.inner.lock();
-        g.open_id = Some(id);
-        g.ready = true;
-        g.fenced = false;
-        if g.ledger_ids.last().copied() != Some(id) {
-            g.ledger_ids.push(id);
+            .await
+        {
+            if self.index_already_open(id).await {
+                self.publish_open(id);
+                return Ok(());
+            }
+            return Err(e.into());
         }
+        self.publish_open(id);
         Ok(())
+    }
+
+    /// Purpose: Mark an unattached ledger orphan and bump the shared counter.
+    ///
+    /// Steps: best-effort `mark_orphan`; increment `orphan_marked`.
+    async fn orphan_ledger(&self, id: u64) {
+        let _ = self.ol.mark_orphan(id).await;
+        self.orphan_marked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Purpose: MarkOrphan an unlinked ledger, drop it from `prepared_id` if present, and fail.
+    ///
+    /// Steps:
+    /// 1. [`Self::orphan_ledger`].
+    /// 2. [`Self::clear_prepared_if`].
+    /// 3. Return `fail` as the caller-visible error.
+    async fn abandon_unlinked(&self, id: u64, fail: &str) -> anyhow::Result<()> {
+        self.orphan_ledger(id).await;
+        self.clear_prepared_if(id);
+        anyhow::bail!("{fail}")
+    }
+
+    /// Purpose: Drop `prepared_id` when that ledger was abandoned.
+    ///
+    /// Steps: lock inner; if `prepared_id == id`, set it to `None`.
+    fn clear_prepared_if(&self, id: u64) {
+        let mut g = self.inner.lock();
+        if g.prepared_id == Some(id) {
+            g.prepared_id = None;
+        }
     }
 
     /// Purpose: Replace a broken index with a fresh ledger (orphan path after fence failure).
@@ -181,109 +370,438 @@ impl ManagedLedger {
     /// 1. Create a new OL ledger.
     /// 2. CAS the entire index to a single-id chain with that ledger open (`expect` version).
     /// 3. Mark inner ready with the new `open_id`.
+    /// 4. Start background successor pre-create.
     ///
     /// Failure: CAS reject means a concurrent writer updated the index; caller sees the error.
     async fn reset_index_and_open(&self, expect: u64) -> anyhow::Result<()> {
-        let id = self.ol.create(self.policy).await?;
+        let id = self.create_open_ledger().await?;
         let v = om_metadata::LedgerIndexValue {
             ledger_ids: vec![id],
             open_ledger_id: Some(id),
             open_state_hint: Some(om_metadata::open_hint::OPEN.into()),
             ..Default::default()
         };
-        self.meta
+        if let Err(e) = self
+            .meta
             .cas_index(&self.tenant, &self.namespace, &self.topic, expect, &v)
-            .await?;
-        let mut g = self.inner.lock();
-        g.open_id = Some(id);
-        g.ready = true;
-        g.fenced = false;
-        g.ledger_ids = vec![id];
+            .await
+        {
+            if !self.index_already_open(id).await {
+                return Err(e.into());
+            }
+        }
+        {
+            let mut g = self.inner.lock();
+            g.open_id = Some(id);
+            g.ready = true;
+            g.fenced = false;
+            g.ledger_ids = vec![id];
+        }
+        self.spawn_prepare();
         Ok(())
     }
 
-    /// Purpose: Append payload to the open ledger; on fence/seal/unavailable, roll and retry once.
+    /// Purpose: Kick off successor Create without blocking the caller.
     ///
     /// Steps:
-    /// 1. Under lock, require ready+unfenced and a known `open_id`.
-    /// 2. OL append; on success return `(open_id, entry_id)`.
-    /// 3. On Fenced/Sealed/Unavailable: advance ensemble, [`Self::roll`], append once more on the successor.
-    /// 4. Other OL errors propagate without retry.
-    pub async fn append(&self, payload: &[u8]) -> anyhow::Result<(u64, u64)> {
-        let open_id = {
-            let g = self.inner.lock();
-            if !g.ready || g.fenced {
-                anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
+    /// 1. Clone this handle so the task shares `prepare_lock` and `prepared_id`.
+    /// 2. `tokio::spawn` [`Self::ensure_prepared`]; log failures (roll will retry Create).
+    fn spawn_prepare(&self) {
+        let handle = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle.ensure_prepared().await {
+                tracing::debug!(error=%e, "ledger pre-create failed");
             }
-            g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?
-        };
+        });
+    }
 
+    /// Purpose: Ensure a successor OPEN ledger exists while the current ledger stays writable.
+    ///
+    /// Steps:
+    /// 1. Return immediately if `prepared_id` is already set or the ledger is fenced.
+    /// 2. Take `prepare_lock` and re-check.
+    /// 3. Create a new OL ledger (no produce-path inject).
+    /// 4. Store it as `prepared_id` if still writable and unset; otherwise MarkOrphan the new id.
+    ///
+    /// Failure: Create errors propagate; Index is unchanged. Roll may call this again.
+    /// Invariant: prepared ledger is never written as `openLedgerId` until roll attaches it.
+    pub async fn ensure_prepared(&self) -> anyhow::Result<()> {
+        {
+            let g = self.inner.lock();
+            if g.prepared_id.is_some() || g.fenced {
+                return Ok(());
+            }
+        }
+        let _guard = self.prepare_lock.lock().await;
+        {
+            let g = self.inner.lock();
+            if g.prepared_id.is_some() || g.fenced || !g.ready {
+                return Ok(());
+            }
+        }
+        let id = self.create_ledger().await?;
+        let keep = {
+            let mut g = self.inner.lock();
+            let writable = !g.fenced && g.ready;
+            if writable && g.prepared_id.is_none() {
+                g.prepared_id = Some(id);
+                true
+            } else {
+                writable && g.prepared_id == Some(id)
+            }
+        };
+        if !keep {
+            self.orphan_ledger(id).await;
+        }
+        Ok(())
+    }
+
+    /// Purpose: Snapshot whether appends may proceed on the current open ledger.
+    ///
+    /// Steps:
+    /// 1. Lock inner and reject fenced / not-ready with `topic not ready`.
+    /// 2. Return the current `open_id` (error if missing).
+    ///
+    /// Roll does not pause new assigns: after attach they go to the successor.
+    fn try_writable_id(&self) -> anyhow::Result<u64> {
+        let g = self.inner.lock();
+        if g.fenced || !g.ready {
+            anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
+        }
+        g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))
+    }
+
+    /// Purpose: Wait until this topic is writable (ready and unfenced).
+    ///
+    /// Steps:
+    /// 1. [`Self::try_writable_id`]; return immediately when an id is available.
+    /// 2. If not ready yet, register for `write_ready`, re-check, then await.
+    /// 3. Loop until writable or fenced.
+    async fn wait_writable(&self) -> anyhow::Result<u64> {
+        loop {
+            match self.try_writable_id() {
+                Ok(open_id) => return Ok(open_id),
+                Err(e) => {
+                    let g = self.inner.lock();
+                    if g.fenced || !g.ready {
+                        return Err(e);
+                    }
+                }
+            }
+            let notified = self.write_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_writable_id() {
+                Ok(open_id) => return Ok(open_id),
+                Err(e) => {
+                    let g = self.inner.lock();
+                    if g.fenced || !g.ready {
+                        return Err(e);
+                    }
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Purpose: Claim an in-flight append slot on `open_id` if that ledger is still the open writer.
+    ///
+    /// Steps:
+    /// 1. Under the inner lock, reject if fenced, not ready, or `open_id` changed.
+    /// 2. Increment per-ledger `inflight` while still holding the lock so drain cannot miss this write.
+    /// 3. Return true so the caller may OL-append; false means retry wait/claim.
+    fn begin_append(&self, open_id: u64) -> bool {
+        let g = self.inner.lock();
+        if g.fenced || !g.ready || g.open_id != Some(open_id) {
+            return false;
+        }
+        *self.inflight.lock().entry(open_id).or_insert(0) += 1;
+        true
+    }
+
+    /// Purpose: Wait for a writable ledger and claim an in-flight write slot.
+    ///
+    /// Steps:
+    /// 1. [`Self::wait_writable`] until a candidate `open_id` is available.
+    /// 2. [`Self::begin_append`]; if roll started between wait and claim, loop.
+    async fn claim_writable(&self) -> anyhow::Result<u64> {
+        loop {
+            let open_id = self.wait_writable().await?;
+            if self.begin_append(open_id) {
+                return Ok(open_id);
+            }
+        }
+    }
+
+    /// Purpose: Decrement in-flight append count for `ledger_id` and wake drain waiters when it hits zero.
+    ///
+    /// Steps: decrement map entry; remove at zero; `drain.notify_waiters`.
+    fn end_append(&self, ledger_id: u64) {
+        let mut m = self.inflight.lock();
+        if let Some(n) = m.get_mut(&ledger_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&ledger_id);
+            }
+        }
+        drop(m);
+        self.drain.notify_waiters();
+    }
+
+    /// Purpose: In-flight count for one ledger.
+    ///
+    /// Steps: lock map → copy count or 0.
+    fn ledger_inflight(&self, ledger_id: u64) -> u32 {
+        self.inflight.lock().get(&ledger_id).copied().unwrap_or(0)
+    }
+
+    /// Purpose: Total in-flight OL writes across open and draining ledgers.
+    ///
+    /// Steps: sum map values.
+    fn total_inflight(&self) -> u32 {
+        self.inflight.lock().values().copied().sum()
+    }
+
+    /// Purpose: Wait until `ledger_id` has no in-flight OL writes.
+    ///
+    /// Steps:
+    /// 1. If count is 0, return.
+    /// 2. Else register on `drain`, re-check, await, and loop.
+    async fn wait_ledger_drained(&self, ledger_id: u64) {
+        loop {
+            if self.ledger_inflight(ledger_id) == 0 {
+                return;
+            }
+            let notified = self.drain.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ledger_inflight(ledger_id) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Purpose: Wait until no append holds an in-flight OL write on any ledger.
+    ///
+    /// Steps:
+    /// 1. If total in-flight is 0, return.
+    /// 2. Else register on `drain`, re-check, await, and loop.
+    async fn wait_inflight_appends(&self) {
+        loop {
+            if self.total_inflight() == 0 {
+                return;
+            }
+            let notified = self.drain.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.total_inflight() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Purpose: OL-append `payload` after claiming a writable slot; always releases the in-flight count.
+    ///
+    /// Steps:
+    /// 1. [`Self::claim_writable`] for a usable `open_id`.
+    /// 2. Hold an [`InflightGuard`] across inject and OL append.
+    /// 3. Return `(open_id, OL result)` so the caller can decide whether to roll.
+    async fn append_once(
+        &self,
+        payload: &[u8],
+    ) -> anyhow::Result<(u64, Result<u64, om_ol::Error>)> {
+        let open_id = self.claim_writable().await?;
+        let _inflight = InflightGuard {
+            ledger: self,
+            ledger_id: open_id,
+        };
         if self.inject.take_ol_down() {
             anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
         }
-        // Append the payload on the open ledger.
-        match self.ol.append(open_id, payload.to_vec()).await {
+        let result = self.ol.append(open_id, payload.to_vec()).await;
+        Ok((open_id, result))
+    }
+
+    /// Purpose: Append payload to the open ledger; wait through roll; retry once after fence/seal.
+    ///
+    /// Steps:
+    /// 1. [`Self::append_once`] on the current open ledger.
+    /// 2. On success return `(open_id, entry_id)`.
+    /// 3. On Fenced/Sealed/Unavailable: advance ensemble, [`Self::roll`], [`Self::append_once`] once more.
+    /// 4. Other OL errors propagate without retry.
+    ///
+    /// Invariant: Create of the successor is not performed on this path when pre-create already ran.
+    pub async fn append(&self, payload: &[u8]) -> anyhow::Result<(u64, u64)> {
+        let (open_id, result) = self.append_once(payload).await?;
+        match result {
             Ok(eid) => Ok((open_id, eid)),
             Err(om_ol::Error::Fenced)
             | Err(om_ol::Error::Sealed)
             | Err(om_ol::Error::Unavailable(_)) => {
                 self.ol.advance_ensemble(self.policy.e as usize);
                 self.roll().await?;
-                let open_id = self.inner.lock().open_id.unwrap();
-                let eid = self.ol.append(open_id, payload.to_vec()).await?;
-                Ok((open_id, eid))
+                let (open_id, result) = self.append_once(payload).await?;
+                Ok((open_id, result?))
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Purpose: Close (or fence-recover) the current open ledger and open a successor.
+    /// Purpose: Switch new writes to the pre-created successor; drain and auto-close the old ledger.
     ///
     /// Steps:
-    /// 1. Read the current `open_id` (error if none).
-    /// 2. Attempt OL close; on failure fall back to `fence_and_recover`.
-    /// 3. [`Self::open_new`] to install a fresh open ledger in the index.
+    /// 1. Take `roll_lock` so only one switch runs.
+    /// 2. [`Self::ensure_prepared`] while L_old is still writable.
+    /// 3. Attach the prepared id to Index and publish it as `open_id` so new assigns go to L_new.
+    /// 4. Record L_old in `closing` (no new assigns), drain in-flight, then auto Close.
+    /// 5. Spawn pre-create of the next successor. Produce does not wait on step 4.
+    ///
+    /// Failure: prepared Create or Index attach fails → L_old stays the open writer.
+    /// Close of L_old is not on the produce path; in-flight writes on L_old finish first.
     pub async fn roll(&self) -> anyhow::Result<()> {
-        let old = {
-            let g = self.inner.lock();
-            g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?
-        };
-        if let Err(e) = self.ol.close(old).await {
-            let _ = self
-                .ol
-                .fence_and_recover(old)
-                .await
-                .map_err(|r| anyhow::anyhow!("close={e} recover={r}"))?;
+        let _guard = self.roll_lock.lock().await;
+        if self.inner.lock().fenced {
+            anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
         }
-        self.open_new().await
+        // Create while L_old is still writable (design 02 §3.1 pre-create).
+        self.ensure_prepared().await?;
+        let (old, next) = {
+            let g = self.inner.lock();
+            let old = g.open_id.ok_or_else(|| anyhow::anyhow!("no open ledger"))?;
+            let next = g
+                .prepared_id
+                .ok_or_else(|| anyhow::anyhow!("no prepared ledger"))?;
+            (old, next)
+        };
+        self.attach_open(next).await?;
+        {
+            let mut g = self.inner.lock();
+            if !g.closing.contains(&old) {
+                g.closing.push(old);
+            }
+        }
+        // New writes already target L_new; waiting here does not block produce.
+        if let Err(e) = self.drain_and_close(old).await {
+            tracing::debug!(ledger_id = old, error=%e, "auto-close after roll failed");
+            self.spawn_drain_close(old);
+        }
+        self.spawn_prepare();
+        Ok(())
     }
 
-    /// Purpose: Fence locally, close/recover the open ledger, and clear the index open pointer.
+    /// Purpose: Retry drain-and-close of `old` without blocking the roll caller.
     ///
     /// Steps:
-    /// 1. Under lock: set fenced/not-ready and take `open_id`.
-    /// 2. If an open id existed: OL close (or fence-recover on close failure).
-    /// 3. Best-effort metadata `clear_open_ledger` so a future owner does not inherit a stale open pointer.
+    /// 1. Clone this handle and `tokio::spawn` [`Self::drain_and_close`].
+    /// 2. Failures are logged; unload still Closes draining ledgers.
+    fn spawn_drain_close(&self, old: u64) {
+        let handle = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle.drain_and_close(old).await {
+                tracing::debug!(ledger_id = old, error=%e, "auto-close retry failed");
+            }
+        });
+    }
+
+    /// Purpose: Drain in-flight writes on a ledger that no longer takes new assigns, then Close.
+    ///
+    /// Steps:
+    /// 1. [`Self::wait_ledger_drained`].
+    /// 2. If the topic is fenced, return so unload can Close.
+    /// 3. [`Self::close_current`] with recover on persistent Close failure.
+    /// 4. Drop `old` from `closing`.
+    async fn drain_and_close(&self, old: u64) -> anyhow::Result<()> {
+        self.wait_ledger_drained(old).await;
+        if self.inner.lock().fenced {
+            return Ok(());
+        }
+        self.close_current(old, true).await?;
+        let mut g = self.inner.lock();
+        g.closing.retain(|id| *id != old);
+        Ok(())
+    }
+
+    /// Purpose: Close `old`, retrying while OL still has pending adds.
+    ///
+    /// Steps:
+    /// 1. Call `ol.close`.
+    /// 2. On `Unavailable` (pending adds): sleep and retry up to [`CLOSE_PENDING_RETRIES`].
+    /// 3. If `force_recover` or Close fails for a non-pending reason: `fence_and_recover`.
+    ///
+    /// Failure: exhausted pending retries without `force_recover` → error (caller keeps OPEN).
+    /// `force_recover=true` is unload: after retries, fence so the ledger cannot stay half-open.
+    async fn close_current(&self, old: u64, force_recover: bool) -> anyhow::Result<()> {
+        let mut last_unavail = None;
+        for _ in 0..CLOSE_PENDING_RETRIES {
+            match self.ol.close(old).await {
+                Ok(_) => return Ok(()),
+                Err(om_ol::Error::Unavailable(msg)) => {
+                    last_unavail = Some(msg);
+                    tokio::time::sleep(Duration::from_millis(CLOSE_PENDING_SLEEP_MS)).await;
+                }
+                Err(e) => {
+                    self.recover_after_close(old, &e.to_string()).await?;
+                    return Ok(());
+                }
+            }
+        }
+        if force_recover {
+            let msg = last_unavail.as_deref().unwrap_or("close pending");
+            self.recover_after_close(old, msg).await?;
+            return Ok(());
+        }
+        anyhow::bail!(
+            "close blocked: {}",
+            last_unavail.unwrap_or_else(|| "pending adds".into())
+        )
+    }
+
+    /// Purpose: Fence-recover `old` after Close could not finish.
+    ///
+    /// Steps: `fence_and_recover`; map a recover failure to `close={reason} recover={err}`.
+    async fn recover_after_close(&self, old: u64, reason: &str) -> anyhow::Result<()> {
+        self.ol
+            .fence_and_recover(old)
+            .await
+            .map_err(|r| anyhow::anyhow!("close={reason} recover={r}"))?;
+        Ok(())
+    }
+
+    /// Purpose: Fence locally, close/recover open and draining ledgers, orphan unused successor, clear index open pointer.
+    ///
+    /// Steps:
+    /// 1. Under lock: set fenced/not-ready and take `open_id`, `prepared_id`, and `closing`.
+    /// 2. Wait in-flight appends on every ledger; OL close each open/closing id (pending retries, then fence-recover).
+    /// 3. MarkOrphan the unused prepared ledger if any (not on Index).
+    /// 4. Best-effort metadata `clear_open_ledger` so a future owner does not inherit a stale open pointer.
     pub async fn close_for_unload(&self) -> anyhow::Result<()> {
-        let old = {
+        let _guard = self.roll_lock.lock().await;
+        let (old, prepared, closing) = {
             let mut g = self.inner.lock();
             g.fenced = true;
             g.ready = false;
             g.ledger_ids.clear();
-            g.open_id.take()
+            let closing = std::mem::take(&mut g.closing);
+            (g.open_id.take(), g.prepared_id.take(), closing)
         };
-        if let Some(old) = old {
-            if let Err(e) = self.ol.close(old).await {
-                let _ = self
-                    .ol
-                    .fence_and_recover(old)
-                    .await
-                    .map_err(|r| anyhow::anyhow!("close={e} recover={r}"))?;
+        self.write_ready.notify_waiters();
+        self.wait_inflight_appends().await;
+        for id in closing {
+            if Some(id) != old {
+                self.close_current(id, true).await?;
             }
+        }
+        if let Some(old) = old {
+            self.close_current(old, true).await?;
             let _ = self
                 .meta
                 .clear_open_ledger(&self.tenant, &self.namespace, &self.topic, old)
                 .await;
+        }
+        if let Some(prepared) = prepared {
+            self.orphan_ledger(prepared).await;
         }
         Ok(())
     }
@@ -310,6 +828,8 @@ impl ManagedLedger {
     ///
     /// Callers that need a successor after the cached tip should use
     /// [`Self::refresh_ledger_ids`] when the local chain looks exhausted.
+    ///
+    /// The prepared successor is **not** included until roll attaches it.
     pub async fn ledger_ids(&self) -> anyhow::Result<Vec<u64>> {
         let cached = self.inner.lock().ledger_ids.clone();
         if !cached.is_empty() {

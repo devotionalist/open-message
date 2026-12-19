@@ -590,7 +590,7 @@ The following are **phased delivery (not cut items)**: LoadManager **semi-auto (
 2. Owner / ManagedLedger assign `entryId` on current OPEN ledger  
 3. `LedgerStore.Append`: parallel write Qw, wait Qa, advance LAC  
 4. Return `MessageID=(ledgerId, entryId)`  
-5. Roll: after open-ledger Close/Create, `CasLedgerIndex`; new ledger may include new bookies  
+5. Roll: pre-create the successor while the current ledger stays writable; when due, `CasLedgerIndex` attaches it and writes switch immediately; the old ledger auto-Closes after drain; new ledger may include new bookies  
 
 ### 9.2 Consume / Ack
 
@@ -675,8 +675,9 @@ Hot path forbids Broker-local message WAL and Produce→S3.
 
 **Roll (decided)**:
 
-1. open-ledger: Close/Recover old + Create new  
-2. **One** `CasLedgerIndex` hangs new id  
+0. Pre-create successor (Index still points at the old ledger)  
+1. **One** `CasLedgerIndex` attaches the already-created successor; writes switch immediately  
+2. Close/Recover the old ledger after in-flight drains  
 
 Step 2 fails: new ledger orphan → open-ledger GC.
 

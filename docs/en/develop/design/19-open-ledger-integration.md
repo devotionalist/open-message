@@ -72,11 +72,12 @@ Produce:
   Client.AddEntry(openLedgerId, …)     // open-ledger: write Bookie + touch its Meta when needed
   success → Receipt; failure retry / roll by error
 
-Roll / ownership change:  **ordered three steps** (decided; see design/02 §3.1)
-  1. Client.Fence+Recover or Close(old)   // open-ledger Meta
-  2. Client.Create(new)                  // open-ledger Meta
-  3. Cas LedgerIndex attach new id       // only this step writes open-message Meta
+Roll / ownership change:  see design/02 §3.1
+  0. Graceful roll: Client.Create(successor) while the current ledger stays writable  // not on Index; no writes to successor
+  1. Cas LedgerIndex attach new id, immediately write the new ledger  // only this step writes open-message Meta
+  2. Old ledger accepts no new writes; Close after in-flight (failover: Fence+Recover)
   Ban fantasizing “single atomic CasCloseAndAppend across OL Meta + OM Index”
+  Ban Create on the write path; ban Close blocking writes to the new ledger
 
 Consume:
   Read LedgerIndex to locate (ledgerId, entryId) → Client.Read
