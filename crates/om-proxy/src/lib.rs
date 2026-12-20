@@ -313,6 +313,8 @@ impl Proxy {
                 consumers,
                 roster: self.roster.snapshot().len() as i64,
                 lookup_cache: self.lookup.len() as i64,
+                owner_connections: self.metrics.live_owners(),
+                rss_bytes: om_admin::rss_bytes(),
             })
             .map_err(|e| anyhow::anyhow!(e))
     }
@@ -507,10 +509,16 @@ impl Proxy {
         if connect.header.type_ != types::CONNECT {
             anyhow::bail!("{}", client_msg::FIRST_FRAME_MUST_BE_CONNECT);
         }
+        let connect_started = Instant::now();
         let connect_body = connect.header.body.clone();
         write_locked(&boot_w, &connect.raw).await?;
         let connected = read_raw_frame(&mut boot_r).await?;
         write_locked(&client_w, &connected.raw).await?;
+        self.metrics
+            .observe_request(types::CONNECT, connect_started.elapsed());
+        if let Some(code) = connected.header.broker_err.as_deref() {
+            self.metrics.reply_error(types::CONNECTED, code);
+        }
         if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
             anyhow::bail!("{}", client_msg::AUTH_FAILED);
         }
@@ -527,6 +535,9 @@ impl Proxy {
             tokio::spawn(async move {
                 let mut r = boot_r;
                 while let Ok(fr) = read_raw_frame(&mut r).await {
+                    if let Some(code) = fr.header.broker_err.as_deref() {
+                        proxy.metrics.reply_error(&fr.header.type_, code);
+                    }
                     let out = if fr.header.type_ == types::LOOKUP_RESPONSE {
                         ingest_lookup(&proxy.lookup, &fr);
                         rewrite_lookup_raw(&fr, &entry).unwrap_or_else(|_| fr.raw.clone())
@@ -1311,13 +1322,16 @@ impl Proxy {
         connect_body: &Option<Value>,
     ) -> anyhow::Result<String> {
         if let Some(url) = self.lookup.get(topic) {
+            self.metrics.lookup_hit();
             return Ok(url);
         }
 
         match self.lookup.begin_inflight(topic) {
             Ok(_) => {
                 self.metrics.lookup_refresh();
+                let started = Instant::now();
                 let result = self.fetch_owner(topic, connect_body).await;
+                self.metrics.observe_lookup(started.elapsed());
                 self.lookup.finish_inflight(topic);
                 if result.is_err() {
                     self.metrics.lookup_fail();
@@ -1436,6 +1450,9 @@ impl Proxy {
         tokio::spawn(async move {
             let mut r = r;
             while let Ok(fr) = read_raw_frame(&mut r).await {
+                if let Some(code) = fr.header.broker_err.as_deref() {
+                    proxy.metrics.reply_error(&fr.header.type_, code);
+                }
                 // Deliver to control waiter without mirroring to client.
                 if let Some(tx) = pending_c.lock().remove(&fr.header.request_id) {
                     let _ = tx.send(fr);
@@ -1530,12 +1547,14 @@ impl Proxy {
                 }
             }
             owners_c.lock().await.remove(&url_owned);
+            proxy.metrics.owner_close_n(1);
         });
 
         owners
             .lock()
             .await
             .insert(url.to_string(), OwnerConn { write, pending });
+        self.metrics.owner_open();
         Ok(())
     }
 

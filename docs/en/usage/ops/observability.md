@@ -40,13 +40,18 @@ K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Op
 | `om_proxy_connections` | gauge | capacity | scale-out |
 | `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | yes | owner-crash |
 | `om_proxy_requests_total{op=}` / `om_proxy_request_latency_seconds{op=}` | counter / histogram | p99 | — |
-| `om_proxy_producers` / `om_proxy_consumers` / `om_proxy_roster_brokers` | gauge | — | — |
+| `om_proxy_errors_total{op=,code=}` / `om_proxy_lookup_latency_seconds` / `om_proxy_lookup_cache_hit_total` | counter / histogram | p99 | owner-crash |
+| `om_proxy_producers` / `om_proxy_consumers` / `om_proxy_roster_brokers` / `om_proxy_owner_connections` | gauge | — | — |
 | `om_broker_connections` / `om_broker_producers` / `om_broker_consumers` | gauge | capacity | scale-out |
-| `om_wire_requests_total{op=}` | counter | — | — |
+| `om_broker_subscriptions` / `om_broker_unacked` / `om_broker_prefetch` | gauge | backlog | — |
+| `om_wire_requests_total{op=}` / `om_wire_latency_seconds{op=}` / `om_wire_errors_total{op=,code=}` | counter / histogram | p99 | — |
+| `om_consume_latency_seconds` / `om_consume_read_errors_total` | histogram / counter | p99 | bookie-down |
 | `om_ack_total` / `om_nack_total` / `om_redeliver_total` | counter | redelivery | — |
 | `om_produce_bytes_total` / `om_consume_bytes_total` | counter | — | — |
+| `om_broker_rss_bytes` / `om_proxy_rss_bytes` | gauge | capacity | scale-out |
 | `openledger_ar_underreplicated_seen` | gauge | yes (`max()`) | bookie-down |
 | `openledger_bookie_rpc_total{method,result}` / `openledger_bookie_rpc_duration_seconds` | counter / histogram | p99 | bookie-down |
+| `openledger_bookie_disk_free_bytes` / `openledger_bookie_disk_total_bytes` | gauge | disk full | bookie-down |
 | `openledger_ar_tasks_*` / `openledger_ar_copy_*` | counter | repair stuck | bookie-down |
 
 Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`.

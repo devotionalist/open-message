@@ -148,8 +148,8 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | Meta | Cas QPS、ErrShardMoving、探活失败 |
 | OL/Bookie | Append 延迟、Fenced、underreplicated |
 | 对账 | `index_ledger_missing_ol`、`orphan_pending`/`orphan_deleted` |
-| Proxy | Lookup 刷新、上游失败、连接数、按 `op` 的请求/延迟、producer/consumer、roster |
-| Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS、Ack/Nack/redeliver、produce/consume bytes |
+| Proxy | Lookup 刷新/命中/延迟、上游失败、连接数、Owner 连接、按 `op` 的请求/延迟、reply `code` 错误、producer/consumer、roster、RSS |
+| Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS/延迟/错误、Ack/Nack/redeliver、produce/consume bytes、consume ReadEntry p99、unacked/prefetch、RSS |
 | Load | bundles/broker、超密度告警 |
 
 ### 7.2.1 Prometheus 抓取（已定）

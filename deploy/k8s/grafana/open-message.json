@@ -285,7 +285,7 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Produce / append / proxy p99",
+      "title": "Produce / consume / append / proxy p99",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -310,6 +310,11 @@
           "expr": "histogram_quantile(0.99, sum by (le) (rate(om_proxy_forward_latency_seconds_bucket[5m])))",
           "legendFormat": "proxy forward",
           "refId": "C"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(om_consume_latency_seconds_bucket[5m])))",
+          "legendFormat": "consume read",
+          "refId": "D"
         }
       ],
       "fieldConfig": {
@@ -434,6 +439,88 @@
           "expr": "up{job=\"oxia\"}",
           "legendFormat": "oxia {{pod}}",
           "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Wire / proxy errors",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (code) (rate(om_wire_errors_total[1m]))",
+          "legendFormat": "broker {{code}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (code) (rate(om_proxy_errors_total[1m]))",
+          "legendFormat": "proxy {{code}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_proxy_lookup_fail_total[1m]))",
+          "legendFormat": "lookup fail",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_proxy_upstream_errors_total[1m]))",
+          "legendFormat": "upstream",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Unacked / inflight / RSS",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(om_broker_unacked)",
+          "legendFormat": "unacked",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(om_broker_inflight_produce)",
+          "legendFormat": "inflight produce",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(om_broker_rss_bytes)",
+          "legendFormat": "broker rss",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(om_proxy_rss_bytes)",
+          "legendFormat": "proxy rss",
+          "refId": "D"
         }
       ],
       "fieldConfig": {

@@ -204,6 +204,7 @@ impl ProduceJob {
             }
             Err(e) => {
                 let code = send_fail_code(&e);
+                self.broker.metrics.wire_error(types::SEND, code);
                 wire_reply(
                     types::SEND_ERROR,
                     self.req_id,
@@ -277,6 +278,7 @@ impl BatchProduceJob {
             }
             Err(e) => {
                 let code = send_fail_code(&e);
+                broker.metrics.wire_error(types::BATCH_SEND, code);
                 let seq0 = seqs.first().copied().unwrap_or(0);
                 (
                     wire_reply(
@@ -351,7 +353,7 @@ pub struct Broker {
     pub(crate) orphan_marked: Arc<AtomicU64>,
     pub(crate) trim_deleted: AtomicU64,
     pub(crate) ledger_rolls: AtomicU64,
-    metrics: BrokerMetrics,
+    metrics: Arc<BrokerMetrics>,
     /// Bound Prometheus listen address after start, if metrics are enabled.
     metrics_bound: Mutex<Option<String>>,
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
@@ -398,7 +400,7 @@ impl Broker {
             orphan_marked: Arc::new(AtomicU64::new(0)),
             trim_deleted: AtomicU64::new(0),
             ledger_rolls: AtomicU64::new(0),
-            metrics: BrokerMetrics::new(),
+            metrics: Arc::new(BrokerMetrics::new()),
             metrics_bound: Mutex::new(None),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
@@ -1006,7 +1008,7 @@ impl Broker {
             )
             .await?;
         // Create the dispatcher.
-        let disp = Dispatcher::new(Arc::clone(&rt.ml), mode);
+        let disp = Dispatcher::new(Arc::clone(&rt.ml), mode, Arc::clone(&self.metrics));
         // Seed the read head from the durable mark.
         disp.seed_read_head(mark);
         // Build the subscription runtime.
@@ -2418,6 +2420,7 @@ impl Broker {
         let status = self.status.lock().clone();
         let pool = self.ol.bookie_pool_stats();
         let (connections, producers, consumers) = self.metrics.live_sessions();
+        let (subscriptions, unacked, prefetch) = self.dispatch_backlog();
         self.metrics
             .sync_orphan_marked(self.orphan_marked.load(Ordering::Relaxed));
         self.metrics.sync_trim_roll(
@@ -2434,6 +2437,10 @@ impl Broker {
                 producers,
                 consumers,
                 inflight_produce: self.inflight.load(Ordering::Relaxed),
+                subscriptions,
+                unacked,
+                prefetch,
+                rss_bytes: om_admin::rss_bytes(),
                 bookie_known: pool.known as i64,
                 bookie_writable: pool.writable as i64,
                 bookie_highwater: pool.writable_highwater as i64,
@@ -2449,6 +2456,27 @@ impl Broker {
                 ol_append_errors: self.ol.append_errors_total(),
             })
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Purpose: Sum subscription, unacked, and prefetch counts across loaded topics.
+    ///
+    /// Steps:
+    /// 1. Walk every loaded topic's subscription map.
+    /// 2. Add each dispatcher's pending unacked entries and prefetch depth.
+    ///
+    /// Returns `(subscriptions, unacked, prefetch)` with no topic labels.
+    fn dispatch_backlog(&self) -> (i64, i64, i64) {
+        let mut subscriptions = 0i64;
+        let mut unacked = 0i64;
+        let mut prefetch = 0i64;
+        for rt in self.topics.lock().values() {
+            for sr in rt.subs.lock().values() {
+                subscriptions += 1;
+                unacked += sr.disp.pending_len() as i64;
+                prefetch += sr.disp.prefetch_len() as i64;
+            }
+        }
+        (subscriptions, unacked, prefetch)
     }
 
     /// Purpose: Build compact JSON counters for admin `/stats`.
@@ -2493,7 +2521,7 @@ impl Broker {
     async fn serve_conn(self: Arc<Self>, stream: TcpStream) -> anyhow::Result<()> {
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
-        let mut sess = ConnSession::new(w);
+        let mut sess = ConnSession::new(w, Arc::clone(&self.metrics));
         self.metrics.conn_open();
         let result = async {
             loop {
@@ -2519,8 +2547,11 @@ impl Broker {
         sess: &mut ConnSession,
         fr: Frame,
     ) -> anyhow::Result<()> {
-        self.metrics.wire_request(&fr.header.type_);
-        match fr.header.type_.as_str() {
+        let op = fr.header.type_.clone();
+        let started = std::time::Instant::now();
+        sess.current_op = op.clone();
+        self.metrics.wire_request(&op);
+        let result = match op.as_str() {
             types::CONNECT => self.on_connect(sess, &fr).await,
             types::PING => self.on_ping(sess, &fr).await,
             types::LOOKUP => self.on_lookup(sess, &fr).await,
@@ -2534,7 +2565,9 @@ impl Broker {
             types::CLOSE_PRODUCER => self.on_close_producer(sess, &fr).await,
             types::CLOSE_CONSUMER => self.on_close_consumer(sess, &fr).await,
             _ => self.on_unsupported(sess, &fr).await,
-        }
+        };
+        self.metrics.observe_wire(&op, started.elapsed());
+        result
     }
 
     /// Authenticate Connect and reply Connected or AuthFailed.
@@ -3185,11 +3218,14 @@ struct ConnSession {
     next_prod: u64,
     next_cons: u64,
     send_limit: Arc<tokio::sync::Semaphore>,
+    metrics: Arc<BrokerMetrics>,
+    /// Last request `Header.type` on this connection, used to label reply errors.
+    current_op: String,
 }
 
 impl ConnSession {
     /// Build a fresh session: empty id maps and `OM_SEND_PIPELINE` (default 64) semaphore.
-    fn new(w: tokio::net::tcp::OwnedWriteHalf) -> Self {
+    fn new(w: tokio::net::tcp::OwnedWriteHalf, metrics: Arc<BrokerMetrics>) -> Self {
         let pipeline = env_usize(wire_env::SEND_PIPELINE, DEFAULT_SEND_PIPELINE);
         Self {
             write: Arc::new(tokio::sync::Mutex::new(w)),
@@ -3198,11 +3234,18 @@ impl ConnSession {
             next_prod: 1,
             next_cons: 1,
             send_limit: Arc::new(tokio::sync::Semaphore::new(pipeline)),
+            metrics,
+            current_op: String::new(),
         }
     }
 
     /// Lock the write half and send a header-only frame.
+    ///
+    /// Replies that carry `broker_err` increment `om_wire_errors_total{op,code}`.
     async fn write_header(&self, h: &Header) -> anyhow::Result<()> {
+        if let Some(code) = h.broker_err.as_deref() {
+            self.metrics.wire_error(&self.current_op, code);
+        }
         let mut w = self.write.lock().await;
         write_frame(&mut *w, h, &[]).await?;
         Ok(())

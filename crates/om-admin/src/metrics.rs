@@ -69,12 +69,20 @@ pub mod broker {
     pub const INFLIGHT_PRODUCE: &str = "om_broker_inflight_produce";
     pub const DRAINING: &str = "om_broker_draining";
     pub const WIRE_REQUESTS: &str = "om_wire_requests_total";
+    pub const WIRE_ERRORS: &str = "om_wire_errors_total";
+    pub const WIRE_LATENCY: &str = "om_wire_latency_seconds";
     pub const PRODUCE_BYTES: &str = "om_produce_bytes_total";
     pub const CONSUME_BYTES: &str = "om_consume_bytes_total";
+    pub const CONSUME_LATENCY: &str = "om_consume_latency_seconds";
+    pub const CONSUME_READ_ERRORS: &str = "om_consume_read_errors_total";
     pub const ACKS: &str = "om_ack_total";
     pub const NACKS: &str = "om_nack_total";
     pub const REDELIVER: &str = "om_redeliver_total";
     pub const BATCH_SEND: &str = "om_batch_send_total";
+    pub const SUBSCRIPTIONS: &str = "om_broker_subscriptions";
+    pub const UNACKED: &str = "om_broker_unacked";
+    pub const PREFETCH: &str = "om_broker_prefetch";
+    pub const RSS: &str = "om_broker_rss_bytes";
 }
 
 /// Proxy `/metrics` series (design/32 §7.2).
@@ -93,6 +101,30 @@ pub mod proxy {
     pub const CONSUMERS: &str = "om_proxy_consumers";
     pub const ROSTER: &str = "om_proxy_roster_brokers";
     pub const LOOKUP_CACHE: &str = "om_proxy_lookup_cache_entries";
+    pub const LOOKUP_HIT: &str = "om_proxy_lookup_cache_hit_total";
+    pub const LOOKUP_LATENCY: &str = "om_proxy_lookup_latency_seconds";
+    pub const ERRORS: &str = "om_proxy_errors_total";
+    pub const OWNER_CONNECTIONS: &str = "om_proxy_owner_connections";
+    pub const RSS: &str = "om_proxy_rss_bytes";
+}
+
+/// Resident set size of this process in bytes, or `0` when `/proc` is unavailable.
+pub fn rss_bytes() -> i64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let kb: i64 = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        return kb.saturating_mul(1024);
+    }
+    0
 }
 
 #[cfg(test)]

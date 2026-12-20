@@ -139,6 +139,83 @@
         },
         "overrides": []
       }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "WAL sync / append p99",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(oxia_server_wal_sync_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "wal sync",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(oxia_server_wal_append_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "wal append",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(oxia_server_leader_write_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "leader write",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Puts / sessions / pebble disk",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "rate(oxia_server_db_puts_count_total[1m])",
+          "legendFormat": "puts",
+          "refId": "A"
+        },
+        {
+          "expr": "oxia_server_session_active_count",
+          "legendFormat": "sessions",
+          "refId": "B"
+        },
+        {
+          "expr": "oxia_server_kv_pebble_disk_space_bytes",
+          "legendFormat": "pebble disk",
+          "refId": "C"
+        },
+        {
+          "expr": "oxia_server_kv_pebble_block_cache_hits_count / (oxia_server_kv_pebble_block_cache_hits_count + oxia_server_kv_pebble_block_cache_misses_count)",
+          "legendFormat": "cache hit ratio",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

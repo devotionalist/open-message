@@ -148,8 +148,8 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Meta | Cas QPS, ErrShardMoving, probe failures |
 | OL/Bookie | Append latency, Fenced, underreplicated |
 | Reconciliation | `index_ledger_missing_ol`, `orphan_pending`/`orphan_deleted` |
-| Proxy | Lookup refresh, upstream failures, conn count, per-`op` request/latency, producers/consumers, roster |
-| Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS, Ack/Nack/redeliver, produce/consume bytes |
+| Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
+| Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS/latency/errors, Ack/Nack/redeliver, produce/consume bytes, consume ReadEntry p99, unacked/prefetch, RSS |
 | Load | bundles/broker, over-density alerts |
 
 ### 7.2.1 Prometheus scrape (decided)

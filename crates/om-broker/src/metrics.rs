@@ -7,8 +7,8 @@ use om_admin::prom_broker as names;
 use om_admin::{labels, reason};
 use om_wire::{err, types};
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
-    TextEncoder,
+    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
+    Registry, TextEncoder,
 };
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,9 +29,25 @@ const WIRE_OPS: &[&str] = &[
     types::SUBSCRIBE,
     types::FLOW,
     types::ACK,
+    types::ACK_CUMULATIVE,
     types::NACK,
     types::CLOSE_PRODUCER,
     types::CLOSE_CONSUMER,
+];
+
+/// Wire error codes pre-touched on produce and wire error series.
+const WIRE_ERROR_CODES: &[&str] = &[
+    err::NOT_OWNER,
+    err::FENCED,
+    err::UNAVAILABLE,
+    err::QUOTA_EXCEEDED,
+    err::INVALID_FRAME,
+    err::AUTH_FAILED,
+    err::CONSUMER_BUSY,
+    err::PRODUCER_BUSY,
+    err::TOPIC_NOT_FOUND,
+    err::UNSUPPORTED_VERSION,
+    err::INCOMPATIBLE_SUBSCRIPTION_MODE,
 ];
 
 /// Live gauges sampled once per scrape.
@@ -44,6 +60,10 @@ pub struct GaugeSnapshot {
     pub producers: i64,
     pub consumers: i64,
     pub inflight_produce: i64,
+    pub subscriptions: i64,
+    pub unacked: i64,
+    pub prefetch: i64,
+    pub rss_bytes: i64,
     pub bookie_known: i64,
     pub bookie_writable: i64,
     pub bookie_highwater: i64,
@@ -68,17 +88,25 @@ pub struct BrokerMetrics {
     producers: IntGauge,
     consumers: IntGauge,
     inflight_produce: IntGauge,
+    subscriptions: IntGauge,
+    unacked: IntGauge,
+    prefetch: IntGauge,
+    rss_bytes: IntGauge,
     produce_requests: IntCounter,
     produce_errors: IntCounterVec,
     produce_latency: Histogram,
     produce_bytes: IntCounter,
     consume_messages: IntCounter,
     consume_bytes: IntCounter,
+    consume_latency: Histogram,
+    consume_read_errors: IntCounter,
     acks: IntCounter,
     nacks: IntCounter,
     redeliver: IntCounter,
     batch_send: IntCounter,
     wire_requests: IntCounterVec,
+    wire_errors: IntCounterVec,
+    wire_latency: HistogramVec,
     not_owner: IntCounter,
     fenced: IntCounter,
     quota_exceeded: IntCounter,
@@ -122,13 +150,7 @@ impl BrokerMetrics {
             &[labels::CODE],
         )
         .expect("produce_errors");
-        for code in [
-            err::NOT_OWNER,
-            err::FENCED,
-            err::UNAVAILABLE,
-            err::QUOTA_EXCEEDED,
-            err::INVALID_FRAME,
-        ] {
+        for code in WIRE_ERROR_CODES {
             produce_errors.with_label_values(&[code]);
         }
         let failover = IntCounterVec::new(
@@ -147,6 +169,26 @@ impl BrokerMetrics {
         .expect("wire_requests");
         for op in WIRE_OPS {
             wire_requests.with_label_values(&[op]);
+        }
+        let wire_errors = IntCounterVec::new(
+            Opts::new(
+                names::WIRE_ERRORS,
+                "OM wire replies that carried a broker_err, by Header.type and code",
+            ),
+            &[labels::OP, labels::CODE],
+        )
+        .expect("wire_errors");
+        let wire_latency = HistogramVec::new(
+            HistogramOpts::new(names::WIRE_LATENCY, "OM wire handler latency seconds")
+                .buckets(LATENCY_BUCKETS.to_vec()),
+            &[labels::OP],
+        )
+        .expect("wire_latency");
+        for op in WIRE_OPS {
+            wire_latency.with_label_values(&[op]);
+            for code in WIRE_ERROR_CODES {
+                wire_errors.with_label_values(&[op, code]);
+            }
         }
 
         let m = Self {
@@ -168,6 +210,23 @@ impl BrokerMetrics {
                 "Produce calls currently in flight",
             )
             .expect("inflight"),
+            subscriptions: IntGauge::new(
+                names::SUBSCRIPTIONS,
+                "Loaded subscription dispatchers on this Broker",
+            )
+            .expect("subscriptions"),
+            unacked: IntGauge::new(
+                names::UNACKED,
+                "Shared/Key_Shared unacked pending entries across subscriptions",
+            )
+            .expect("unacked"),
+            prefetch: IntGauge::new(
+                names::PREFETCH,
+                "Prefetched ledger entries waiting for dispatch",
+            )
+            .expect("prefetch"),
+            rss_bytes: IntGauge::new(names::RSS, "Broker process resident set size in bytes")
+                .expect("rss"),
             produce_requests: IntCounter::new(
                 names::PRODUCE_REQUESTS,
                 "Produce attempts that reached the owner path",
@@ -191,6 +250,19 @@ impl BrokerMetrics {
                 "Message payload bytes written to consumers",
             )
             .expect("consume_bytes"),
+            consume_latency: Histogram::with_opts(
+                HistogramOpts::new(
+                    names::CONSUME_LATENCY,
+                    "Managed-ledger ReadEntry latency on the consume path",
+                )
+                .buckets(LATENCY_BUCKETS.to_vec()),
+            )
+            .expect("consume_latency"),
+            consume_read_errors: IntCounter::new(
+                names::CONSUME_READ_ERRORS,
+                "Consume-path ReadEntry failures and timeouts",
+            )
+            .expect("consume_read_errors"),
             acks: IntCounter::new(names::ACKS, "Ack frames handled").expect("acks"),
             nacks: IntCounter::new(names::NACKS, "Nack frames handled").expect("nacks"),
             redeliver: IntCounter::new(
@@ -204,6 +276,8 @@ impl BrokerMetrics {
             )
             .expect("batch"),
             wire_requests,
+            wire_errors,
+            wire_latency,
             not_owner: IntCounter::new(names::NOT_OWNER, "Ensure-owner NotOwner outcomes")
                 .expect("not_owner"),
             fenced: IntCounter::new(names::FENCED, "OL Fenced observations").expect("fenced"),
@@ -324,6 +398,18 @@ impl BrokerMetrics {
         self.wire_requests.with_label_values(&[op]).inc();
     }
 
+    /// Count one reply that carried `broker_err` for this request `op`.
+    pub fn wire_error(&self, op: &str, code: &str) {
+        self.wire_errors.with_label_values(&[op, code]).inc();
+    }
+
+    /// Observe handler latency for one wire `op`.
+    pub fn observe_wire(&self, op: &str, elapsed: Duration) {
+        self.wire_latency
+            .with_label_values(&[op])
+            .observe(elapsed.as_secs_f64());
+    }
+
     /// Record a successful produce and its latency / payload bytes.
     pub fn produce_ok(&self, elapsed: Duration) {
         self.produce_requests.inc();
@@ -361,6 +447,16 @@ impl BrokerMetrics {
         if redelivery > 0 {
             self.redeliver.inc();
         }
+    }
+
+    /// Observe one consume-path managed-ledger ReadEntry.
+    pub fn observe_consume_read(&self, elapsed: Duration) {
+        self.consume_latency.observe(elapsed.as_secs_f64());
+    }
+
+    /// Count one consume-path ReadEntry miss or timeout.
+    pub fn consume_read_error(&self) {
+        self.consume_read_errors.inc();
     }
 
     /// Count one Ack frame.
@@ -418,6 +514,10 @@ impl BrokerMetrics {
         self.producers.set(snap.producers);
         self.consumers.set(snap.consumers);
         self.inflight_produce.set(snap.inflight_produce);
+        self.subscriptions.set(snap.subscriptions);
+        self.unacked.set(snap.unacked);
+        self.prefetch.set(snap.prefetch);
+        self.rss_bytes.set(snap.rss_bytes);
         self.bookie_known.set(snap.bookie_known);
         self.bookie_writable.set(snap.bookie_writable);
         self.bookie_highwater.set(snap.bookie_highwater);
@@ -492,6 +592,18 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .register(Box::new(m.inflight_produce.clone()))
         .expect("register");
     registry
+        .register(Box::new(m.subscriptions.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.unacked.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.prefetch.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.rss_bytes.clone()))
+        .expect("register");
+    registry
         .register(Box::new(m.produce_requests.clone()))
         .expect("register");
     registry
@@ -510,6 +622,12 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .register(Box::new(m.consume_bytes.clone()))
         .expect("register");
     registry
+        .register(Box::new(m.consume_latency.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.consume_read_errors.clone()))
+        .expect("register");
+    registry
         .register(Box::new(m.acks.clone()))
         .expect("register");
     registry
@@ -523,6 +641,12 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .expect("register");
     registry
         .register(Box::new(m.wire_requests.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.wire_errors.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.wire_latency.clone()))
         .expect("register");
     registry
         .register(Box::new(m.not_owner.clone()))
@@ -624,6 +748,10 @@ mod tests {
             producers: 0,
             consumers: 0,
             inflight_produce: 0,
+            subscriptions: 0,
+            unacked: 0,
+            prefetch: 0,
+            rss_bytes: 0,
             bookie_known: 0,
             bookie_writable: 0,
             bookie_highwater: 0,
@@ -645,6 +773,9 @@ mod tests {
         m.observe_load(Duration::from_millis(12));
         m.lease_renew_fail();
         m.wire_request(types::SEND);
+        m.wire_error(types::SEND, err::NOT_OWNER);
+        m.observe_wire(types::SEND, Duration::from_millis(2));
+        m.observe_consume_read(Duration::from_millis(1));
         m.ack();
         let text = m.encode(empty_snap()).expect("encode");
         assert!(text.contains(names::PRODUCE_REQUESTS));
@@ -652,6 +783,9 @@ mod tests {
         assert!(text.contains(names::FAILOVER_DURATION));
         assert!(text.contains(names::LEASE_RENEW_FAIL));
         assert!(text.contains(names::WIRE_REQUESTS));
+        assert!(text.contains(names::WIRE_ERRORS));
+        assert!(text.contains(names::WIRE_LATENCY));
+        assert!(text.contains(names::CONSUME_LATENCY));
         assert!(text.contains(names::ACKS));
         assert!(text.contains(&format!(
             "{}{{{}=\"{}\"}}",

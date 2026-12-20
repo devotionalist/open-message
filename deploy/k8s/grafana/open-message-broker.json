@@ -346,6 +346,140 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Wire p99 by op",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, op) (rate(om_wire_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Wire errors by op / code",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (op, code) (rate(om_wire_errors_total[1m]))",
+          "legendFormat": "{{op}} {{code}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Consume read p99 / backlog",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 38
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(om_consume_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{pod}} read",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_consume_read_errors_total[1m]))",
+          "legendFormat": "read errors",
+          "refId": "B"
+        },
+        {
+          "expr": "om_broker_unacked",
+          "legendFormat": "{{pod}} unacked",
+          "refId": "C"
+        },
+        {
+          "expr": "om_broker_prefetch",
+          "legendFormat": "{{pod}} prefetch",
+          "refId": "D"
+        },
+        {
+          "expr": "om_broker_subscriptions",
+          "legendFormat": "{{pod}} subs",
+          "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "RSS / produce bytes",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 38
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "om_broker_rss_bytes",
+          "legendFormat": "{{pod}} rss",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_produce_bytes_total[1m]))",
+          "legendFormat": "produce B/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_consume_bytes_total[1m]))",
+          "legendFormat": "consume B/s",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

@@ -204,10 +204,10 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 ### 8.6 Split monitoring by wire `op`
 
 1. **Problem**: Produce QPS and Lookup failures alone cannot tell whether Send, Ack, Subscribe, or Flow is shaking, and Proxy vs Broker cannot be lined up.  
-2. **Choice**: Broker `om_wire_requests_total{op}`, Proxy `om_proxy_requests_total{op}` and per-`op` latency; `op` is only wire `Header.type`. Session gauges report connections / producers / consumers. Authority: [32 §7.2](./32-operations.md).  
+2. **Choice**: Broker `om_wire_requests_total{op}` / `om_wire_latency_seconds{op}` / `om_wire_errors_total{op,code}`; Proxy matching request/latency plus `om_proxy_errors_total{op,code}`. `op` is only wire `Header.type`. Session gauges report connections / producers / consumers / unacked. Authority: [32 §7.2](./32-operations.md).  
 3. **Rejected**: Default labels on `topic` / `subscription`; keep only produce totals.  
-4. **Cost**: More series, still low cardinality.  
-5. **Acceptance**: Broker `/metrics` lists `om_wire_requests_total{op="Send"}`; Proxy lists `om_proxy_requests_total`; Grafana has separate Broker / Proxy / open-ledger dashboards.
+4. **Cost**: More series from ops and error codes, still low cardinality.  
+5. **Acceptance**: Broker `/metrics` lists `om_wire_errors_total{op="Send"}` and `om_consume_latency_seconds`; Proxy lists `om_proxy_errors_total`; Bookie lists `openledger_bookie_disk_free_bytes`.
 
 ---
 

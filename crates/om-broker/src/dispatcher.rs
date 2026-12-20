@@ -8,6 +8,7 @@
 
 use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
+use crate::metrics::BrokerMetrics;
 use futures::future::join_all;
 use om_metadata::Position;
 use om_wire::{
@@ -249,6 +250,7 @@ pub struct Dispatcher {
     ack_timeout: Option<Duration>,
     /// Max ledger entries held in the prefetch queue (pipeline depth).
     prefetch_depth: usize,
+    metrics: Arc<BrokerMetrics>,
 }
 
 impl Dispatcher {
@@ -259,9 +261,10 @@ impl Dispatcher {
     /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending/redelivery.
     /// 3. Read head starts unset (`read_started=false`) until [`Self::seed_read_head`].
     /// 4. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
-    pub fn new(ml: Arc<ManagedLedger>, mode: &str) -> Arc<Self> {
+    pub fn new(ml: Arc<ManagedLedger>, mode: &str, metrics: Arc<BrokerMetrics>) -> Arc<Self> {
         let d = Arc::new(Self {
             ml,
+            metrics,
             state: Mutex::new(DispState {
                 mode: if mode.is_empty() {
                     modes::EXCLUSIVE.into()
@@ -300,6 +303,16 @@ impl Dispatcher {
     /// Subscription dispatch mode fixed at construction.
     pub fn mode(&self) -> String {
         self.state.lock().mode.clone()
+    }
+
+    /// Shared/Key_Shared unacked pending entries waiting for Ack.
+    pub fn pending_len(&self) -> usize {
+        self.state.lock().pending.len()
+    }
+
+    /// Prefetched ledger entries not yet handed to a consumer.
+    pub fn prefetch_len(&self) -> usize {
+        self.state.lock().prefetch.len()
     }
 
     /// Purpose: Seed the read head from CursorStore `markDelete` (Subscribe path).
@@ -778,13 +791,19 @@ impl Dispatcher {
             }
             let reads = batch.iter().map(|&(l, e)| {
                 let ml = Arc::clone(&self.ml);
+                let metrics = Arc::clone(&self.metrics);
                 async move {
+                    let started = Instant::now();
                     let res = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         ml.read_entry(l, e),
                     )
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("read timeout")));
+                    metrics.observe_consume_read(started.elapsed());
+                    if res.is_err() {
+                        metrics.consume_read_error();
+                    }
                     (l, e, res)
                 }
             });
@@ -982,7 +1001,11 @@ mod tests {
             Arc::new(crate::inject::FaultInject::from_env()),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
         ));
-        Some(Dispatcher::new(ml, mode))
+        Some(Dispatcher::new(
+            ml,
+            mode,
+            Arc::new(crate::metrics::BrokerMetrics::new()),
+        ))
     }
 
     fn dummy_consumer(id: u64, mode: &str) -> Arc<Mutex<ConsumerState>> {

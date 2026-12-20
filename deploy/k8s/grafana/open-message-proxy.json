@@ -52,6 +52,16 @@
           "expr": "om_proxy_lookup_cache_entries",
           "legendFormat": "{{pod}} lookup cache",
           "refId": "F"
+        },
+        {
+          "expr": "om_proxy_owner_connections",
+          "legendFormat": "{{pod}} owner",
+          "refId": "G"
+        },
+        {
+          "expr": "om_proxy_rss_bytes",
+          "legendFormat": "{{pod}} rss",
+          "refId": "H"
         }
       ],
       "fieldConfig": {
@@ -160,6 +170,68 @@
       ],
       "fieldConfig": {
         "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Lookup cache / latency",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(om_proxy_lookup_cache_hit_total[1m]))",
+          "legendFormat": "cache hit",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_proxy_lookup_refresh_total[1m]))",
+          "legendFormat": "cache miss",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(om_proxy_lookup_latency_seconds_bucket[5m])))",
+          "legendFormat": "lookup p99",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Reply errors by op / code",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (op, code) (rate(om_proxy_errors_total[1m]))",
+          "legendFormat": "{{op}} {{code}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
         "overrides": []
       }
     }

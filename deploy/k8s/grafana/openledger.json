@@ -365,6 +365,83 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Disk free / used / RSS",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "openledger_bookie_disk_free_bytes",
+          "legendFormat": "{{pod}} free",
+          "refId": "A"
+        },
+        {
+          "expr": "openledger_bookie_disk_total_bytes - openledger_bookie_disk_free_bytes",
+          "legendFormat": "{{pod}} used",
+          "refId": "B"
+        },
+        {
+          "expr": "openledger_bookie_rss_bytes",
+          "legendFormat": "{{pod}} bookie rss",
+          "refId": "C"
+        },
+        {
+          "expr": "openledger_ar_rss_bytes",
+          "legendFormat": "{{pod}} ar rss",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Writable vs readonly",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "openledger_ar_bookie_writable",
+          "legendFormat": "{{pod}} writable",
+          "refId": "A"
+        },
+        {
+          "expr": "openledger_ar_registry_registered",
+          "legendFormat": "{{pod}} registered",
+          "refId": "B"
+        },
+        {
+          "expr": "openledger_ar_underreplicated_seen",
+          "legendFormat": "{{pod}} underreplicated",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }
