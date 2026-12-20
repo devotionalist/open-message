@@ -621,6 +621,7 @@ impl Broker {
                 break;
             }
             self.sync_bookie_create_capacity().await;
+            self.tick_e1_waits().await;
             self.trim_once().await;
         }
     }
@@ -956,17 +957,20 @@ impl Broker {
         let load_started = std::time::Instant::now();
         let ns_policy = self.policy(&tn.tenant, &tn.namespace);
         let quorum = ns_policy.quorum_or(self.cfg.quorum);
-        let ml = Arc::new(ManagedLedger::new(
-            &tn.tenant,
-            &tn.namespace,
-            &tn.topic,
-            Arc::clone(&self.meta),
-            Arc::clone(&self.ol),
-            quorum,
-            Arc::clone(&self.quota),
-            Arc::clone(&self.inject),
-            Arc::clone(&self.orphan_marked),
-        ));
+        let ml = Arc::new(
+            ManagedLedger::new(
+                &tn.tenant,
+                &tn.namespace,
+                &tn.topic,
+                Arc::clone(&self.meta),
+                Arc::clone(&self.ol),
+                quorum,
+                Arc::clone(&self.quota),
+                Arc::clone(&self.inject),
+                Arc::clone(&self.orphan_marked),
+            )
+            .with_e1_loss_policy(self.cfg.e1_loss),
+        );
         ml.load().await?;
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
             name: tn.clone(),

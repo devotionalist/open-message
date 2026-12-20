@@ -8,9 +8,10 @@
 //! ledger plus any draining predecessors, orphans an unused successor, and
 //! clears the index open pointer.
 
+use crate::e1_policy::{self, E1LossPolicy};
 use crate::inject::FaultInject;
 use crate::quota::Limiter;
-use om_metadata::Store;
+use om_metadata::{E1WaitRecord, Store};
 use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -66,6 +67,19 @@ pub struct ManagedLedger {
     drain: Arc<Notify>,
     /// In-flight OL writes keyed by ledger id (old ledger may still drain after switch).
     inflight: Arc<Mutex<HashMap<u64, u32>>>,
+    /// E=1 continue-service policy; default on.
+    e1_loss: E1LossPolicy,
+}
+
+/// Consume action for an E=1 ledger under [`E1LossPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum E1ConsumeHint {
+    /// Normal read path.
+    Read,
+    /// Unique replica is down; retry later and do not skip.
+    Wait,
+    /// Timed out; skip remaining entries on this ledger.
+    Lost,
 }
 
 struct Inner {
@@ -124,7 +138,14 @@ impl ManagedLedger {
             write_ready: Arc::new(Notify::new()),
             drain: Arc::new(Notify::new()),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            e1_loss: E1LossPolicy::default(),
         }
+    }
+
+    /// Install the broker E=1 loss policy (call before wrapping in [`Arc`]).
+    pub fn with_e1_loss_policy(mut self, policy: E1LossPolicy) -> Self {
+        self.e1_loss = policy;
+        self
     }
 
     /// Current open ledger id, if loaded and not cleared.
@@ -189,6 +210,12 @@ impl ManagedLedger {
                 }
                 if let Some(open) = rec.value.open_ledger_id {
                     if let Err(e) = self.ol.fence_and_recover(open).await {
+                        // E=1 unique replica down: keep the chain, record wait, open a successor.
+                        if self.ledger_e1_applies(open).await {
+                            let lac = self.ol.last_entry_id(open).await.unwrap_or(-1);
+                            self.note_e1_wait(open, lac).await?;
+                            return self.open_and_prepare().await;
+                        }
                         let _ = self.ol.mark_orphan(open).await;
                         return self
                             .reset_index_and_open(rec.version)
@@ -444,6 +471,7 @@ impl ManagedLedger {
     /// Failure: Create errors propagate; Index is unchanged. Roll may call this again.
     /// Invariant: prepared ledger is never written as `openLedgerId` until roll attaches it.
     pub async fn ensure_prepared(&self) -> anyhow::Result<()> {
+        self.drop_dead_prepared().await;
         {
             let g = self.inner.lock();
             if g.prepared_id.is_some() || g.fenced {
@@ -451,6 +479,7 @@ impl ManagedLedger {
             }
         }
         let _guard = self.prepare_lock.lock().await;
+        self.drop_dead_prepared().await;
         {
             let g = self.inner.lock();
             if g.prepared_id.is_some() || g.fenced || !g.ready {
@@ -684,6 +713,7 @@ impl ManagedLedger {
             anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
         }
         // Create while L_old is still writable (design 02 §3.1 pre-create).
+        self.drop_dead_prepared().await;
         self.ensure_prepared().await?;
         let (old, next) = {
             let g = self.inner.lock();
@@ -702,8 +732,16 @@ impl ManagedLedger {
         }
         // New writes already target L_new; waiting here does not block produce.
         if let Err(e) = self.drain_and_close(old).await {
-            tracing::debug!(ledger_id = old, error=%e, "auto-close after roll failed");
-            self.spawn_drain_close(old);
+            if self.defer_e1_close(old).await {
+                tracing::info!(
+                    ledger_id = old,
+                    error=%e,
+                    "E=1 replica down; leaving old ledger unclosed"
+                );
+            } else {
+                tracing::debug!(ledger_id = old, error=%e, "auto-close after roll failed");
+                self.spawn_drain_close(old);
+            }
         }
         self.spawn_prepare();
         Ok(())
@@ -760,12 +798,18 @@ impl ManagedLedger {
                     tokio::time::sleep(Duration::from_millis(CLOSE_PENDING_SLEEP_MS)).await;
                 }
                 Err(e) => {
+                    if self.defer_e1_close(old).await {
+                        return Ok(());
+                    }
                     self.recover_after_close(old, &e.to_string()).await?;
                     return Ok(());
                 }
             }
         }
         if force_recover {
+            if self.defer_e1_close(old).await {
+                return Ok(());
+            }
             let msg = last_unavail.as_deref().unwrap_or("close pending");
             self.recover_after_close(old, msg).await?;
             return Ok(());
@@ -808,11 +852,16 @@ impl ManagedLedger {
         self.wait_inflight_appends().await;
         for id in closing {
             if Some(id) != old {
+                if self.defer_e1_close(id).await {
+                    continue;
+                }
                 self.close_current(id, true).await?;
             }
         }
         if let Some(old) = old {
-            self.close_current(old, true).await?;
+            if !self.defer_e1_close(old).await {
+                self.close_current(old, true).await?;
+            }
             let _ = self
                 .meta
                 .clear_open_ledger(&self.tenant, &self.namespace, &self.topic, old)
@@ -829,6 +878,73 @@ impl ManagedLedger {
     /// Steps: delegate to [`RemoteOl::read`] (async bookie ReadEntry) and map errors.
     pub async fn read_entry(&self, ledger_id: u64, entry_id: u64) -> anyhow::Result<Vec<u8>> {
         Ok(self.ol.read(ledger_id, entry_id).await?)
+    }
+
+    /// Consume hint for `ledger_id` under the E=1 loss policy.
+    ///
+    /// Policy off or `E > 1` always returns [`E1ConsumeHint::Read`].
+    pub async fn e1_consume_hint(&self, ledger_id: u64) -> E1ConsumeHint {
+        if !self.e1_loss.enabled {
+            return E1ConsumeHint::Read;
+        }
+        let Ok(rec) = self
+            .meta
+            .get_index(&self.tenant, &self.namespace, &self.topic)
+            .await
+        else {
+            return E1ConsumeHint::Read;
+        };
+        let Some(wait) = rec.value.e1_wait.get(&ledger_id) else {
+            return E1ConsumeHint::Read;
+        };
+        if wait.lost {
+            return E1ConsumeHint::Lost;
+        }
+        if self.ensemble_writable(ledger_id).await {
+            E1ConsumeHint::Read
+        } else {
+            E1ConsumeHint::Wait
+        }
+    }
+
+    /// Recover / close returned E=1 ledgers, or mark them lost after timeout.
+    ///
+    /// No-op when the policy is off. `E > 1` ledgers are never recorded in `e1_wait`.
+    pub async fn tick_e1_wait(&self) -> anyhow::Result<()> {
+        if !self.e1_loss.enabled {
+            return Ok(());
+        }
+        let rec = match self
+            .meta
+            .get_index(&self.tenant, &self.namespace, &self.topic)
+            .await
+        {
+            Ok(r) => r,
+            Err(om_metadata::Error::NotFound) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let now = self.meta.clock.now_unix_milli();
+        let waits: Vec<(u64, E1WaitRecord)> = rec
+            .value
+            .e1_wait
+            .iter()
+            .map(|(id, w)| (*id, w.clone()))
+            .collect();
+        for (id, wait) in waits {
+            if self.ensemble_writable(id).await {
+                if self.ol.fence_and_recover(id).await.is_ok() {
+                    let _ = self.ol.close(id).await;
+                    if !wait.lost {
+                        self.clear_e1_wait(id).await?;
+                    }
+                }
+                continue;
+            }
+            if !wait.lost && e1_policy::timed_out(self.e1_loss, wait.since_ms, now) {
+                self.mark_e1_lost(id, wait.lac).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Last committed entry id for a ledger (`-1` if empty), via OL.
@@ -882,6 +998,142 @@ impl ManagedLedger {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// True when policy is on and this ledger's ensemble size is 1.
+    async fn ledger_e1_applies(&self, ledger_id: u64) -> bool {
+        if !self.e1_loss.enabled {
+            return false;
+        }
+        match self.ol.ledger_meta(ledger_id).await {
+            Ok(meta) => e1_policy::applies(self.e1_loss, meta.quorum.e),
+            Err(_) => e1_policy::applies(self.e1_loss, self.policy.e),
+        }
+    }
+
+    /// True when every ensemble member is in the live writable set.
+    async fn ensemble_writable(&self, ledger_id: u64) -> bool {
+        let Ok(meta) = self.ol.ledger_meta(ledger_id).await else {
+            return false;
+        };
+        meta.fragments
+            .iter()
+            .all(|frag| frag.ensemble.iter().all(|id| self.ol.bookie_writable(id)))
+    }
+
+    /// Orphan a pre-created successor whose E=1 replica is no longer writable.
+    async fn drop_dead_prepared(&self) {
+        let Some(pid) = self.inner.lock().prepared_id else {
+            return;
+        };
+        if !self.ledger_e1_applies(pid).await {
+            return;
+        }
+        if self.ensemble_writable(pid).await {
+            return;
+        }
+        self.orphan_ledger(pid).await;
+        self.clear_prepared_if(pid);
+    }
+
+    /// Record E=1 wait and skip recover/close while the unique replica is down.
+    async fn defer_e1_close(&self, ledger_id: u64) -> bool {
+        if !self.ledger_e1_applies(ledger_id).await {
+            return false;
+        }
+        if self.ensemble_writable(ledger_id).await {
+            return false;
+        }
+        let lac = self.ol.last_entry_id(ledger_id).await.unwrap_or(-1);
+        if let Err(e) = self.note_e1_wait(ledger_id, lac).await {
+            tracing::warn!(ledger_id, error=%e, "E=1 wait record failed");
+        }
+        true
+    }
+
+    /// CAS `e1_wait[ledger_id]` if absent; keep the first `since_ms`.
+    async fn note_e1_wait(&self, ledger_id: u64, lac: i64) -> anyhow::Result<()> {
+        let now = self.meta.clock.now_unix_milli();
+        for _ in 0..16 {
+            let rec = self
+                .meta
+                .get_index(&self.tenant, &self.namespace, &self.topic)
+                .await?;
+            let mut v = rec.value;
+            v.e1_wait.entry(ledger_id).or_insert(E1WaitRecord {
+                since_ms: now,
+                lac,
+                lost: false,
+            });
+            match self
+                .meta
+                .cas_index(&self.tenant, &self.namespace, &self.topic, rec.version, &v)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(om_metadata::Error::VersionConflict) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("e1 wait cas exhausted")
+    }
+
+    /// Drop wait state after the original bookie recovered and the ledger closed.
+    async fn clear_e1_wait(&self, ledger_id: u64) -> anyhow::Result<()> {
+        for _ in 0..16 {
+            let rec = self
+                .meta
+                .get_index(&self.tenant, &self.namespace, &self.topic)
+                .await?;
+            let mut v = rec.value;
+            if v.e1_wait.remove(&ledger_id).is_none() {
+                return Ok(());
+            }
+            match self
+                .meta
+                .cas_index(&self.tenant, &self.namespace, &self.topic, rec.version, &v)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(om_metadata::Error::VersionConflict) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("e1 wait clear cas exhausted")
+    }
+
+    /// Mark the ledger lost; close meta with the recorded LAC when known.
+    async fn mark_e1_lost(&self, ledger_id: u64, lac: i64) -> anyhow::Result<()> {
+        // Pin CLOSED only when LAC is known; `-1` on OPEN meta would drop unread entries.
+        if lac >= 0 {
+            let _ = self.ol.close_at(ledger_id, lac).await;
+        }
+        for _ in 0..16 {
+            let rec = self
+                .meta
+                .get_index(&self.tenant, &self.namespace, &self.topic)
+                .await?;
+            let mut v = rec.value;
+            let entry = v.e1_wait.entry(ledger_id).or_insert(E1WaitRecord {
+                since_ms: self.meta.clock.now_unix_milli(),
+                lac,
+                lost: true,
+            });
+            entry.lost = true;
+            match self
+                .meta
+                .cas_index(&self.tenant, &self.namespace, &self.topic, rec.version, &v)
+                .await
+            {
+                Ok(_) => {
+                    tracing::warn!(ledger_id, lac, "E=1 ledger marked lost");
+                    return Ok(());
+                }
+                Err(om_metadata::Error::VersionConflict) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("e1 lost cas exhausted")
     }
 }
 

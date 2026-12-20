@@ -224,6 +224,7 @@ impl Store {
             v.ledger_ids.drain(..trim_ids.len());
             for id in trim_ids {
                 v.fully_acked_at.remove(id);
+                v.e1_wait.remove(id);
             }
             v.truncated_before = v
                 .ledger_ids
@@ -349,5 +350,12 @@ mod tests {
         let rec = s.get_index("public", "default", "t").await.unwrap();
         assert_eq!(rec.value.open_ledger_id, Some(9));
         assert_eq!(rec.value.ledger_ids, vec![9]);
+    }
+
+    #[test]
+    fn ledger_index_deserializes_without_e1_wait() {
+        let v: crate::LedgerIndexValue =
+            serde_json::from_str(r#"{"ledgerIds":[1],"openLedgerId":1}"#).unwrap();
+        assert!(v.e1_wait.is_empty());
     }
 }

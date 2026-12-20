@@ -51,4 +51,17 @@ Add Bookie → register in open-ledger; new ledger/fragment can use the new node
 
 1. Drop 1 Bookie (Qw≥2): confirmed data remains readable; AR → underreplicated=0.  
 2. When AR fences an OPEN ledger: Owner **automatically rolls ledger on same primary**; topic becomes writable again; no dual-write.  
-3. No AR scheduling thread inside Broker process; OM Meta has no `led/` / underreplicated keys.  
+3. No AR scheduling thread inside Broker process; OM Meta has no `led/` / underreplicated keys.
+
+## 7. E=1 loss policy (default on)
+
+`OM_E1_LOSS_POLICY` defaults to on: continue-service when a ledger's unique replica is down. `E > 1` is unchanged. Pair with open-ledger `--e1-skip-underreplicated` (also default on). Set `OM_E1_LOSS_POLICY=false` to restore the previous load/reset path.
+
+When `E=1`:
+
+1. Produce rolls a new ledger on remaining writable bookies. Recover of the old ledger is deferred; the chain is not reset.
+2. A pre-created successor on the dead bookie is orphaned and recreated.
+3. Consume waits while the replica is down. If the bookie returns with disk, recover/close restores the old data.
+4. `OM_E1_LOST_AFTER_SECS` (default `0` = never) marks the ledger lost after the timeout; consume then skips it.
+
+`OM_E1_LOSS_POLICY=false` keeps the previous load/reset and recover-before-close behaviour.  

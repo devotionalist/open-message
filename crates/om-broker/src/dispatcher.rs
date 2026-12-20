@@ -769,6 +769,36 @@ impl Dispatcher {
             let Some((lid, eid)) = next_fetch_ids(&fetch, started, &ids) else {
                 return;
             };
+            match self.ml.e1_consume_hint(lid).await {
+                crate::managed::E1ConsumeHint::Wait => return,
+                crate::managed::E1ConsumeHint::Lost => {
+                    if let Some((nlid, neid)) =
+                        self.next_ledger_after_miss(lid, eid, &mut ids).await
+                    {
+                        let mut st = self.state.lock();
+                        st.fetch_head = Position {
+                            ledger_id: nlid,
+                            entry_id: neid as i64 - 1,
+                        };
+                        st.fetch_started = true;
+                        continue;
+                    }
+                    // Lost tip with no successor: treat as past this ledger.
+                    if let Some(i) = ids.iter().position(|id| *id == lid) {
+                        if i + 1 < ids.len() {
+                            let mut st = self.state.lock();
+                            st.fetch_head = Position {
+                                ledger_id: ids[i + 1],
+                                entry_id: -1,
+                            };
+                            st.fetch_started = true;
+                            continue;
+                        }
+                    }
+                    return;
+                }
+                crate::managed::E1ConsumeHint::Read => {}
+            }
             let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
             if last < 0 || (eid as i64) > last {
                 // Past this ledger's confirmed tail: advance only when a successor exists.
@@ -853,9 +883,13 @@ impl Dispatcher {
         eid: u64,
         ids: &mut Vec<u64>,
     ) -> Option<(u64, u64)> {
-        let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
-        if last >= 0 && (eid as i64) <= last {
-            return None;
+        if self.ml.e1_consume_hint(lid).await == crate::managed::E1ConsumeHint::Lost {
+            // Lost E=1 ledger: skip remaining entries even when LAC is unknown.
+        } else {
+            let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+            if last >= 0 && (eid as i64) <= last {
+                return None;
+            }
         }
         let mut i = match ids.iter().position(|id| *id == lid) {
             Some(i) => i,

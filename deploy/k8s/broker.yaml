@@ -58,6 +58,12 @@ spec:
               value: "3"
             - name: OL_QA
               value: "2"
+            # E=1 loss policy is on by default (E>1 unchanged). Disable with:
+            # - name: OM_E1_LOSS_POLICY
+            #   value: "false"
+            # Optional lost timeout (`0` = wait until the original bookie returns):
+            # - name: OM_E1_LOST_AFTER_SECS
+            #   value: "3600"
             - name: PERSIST_IDEM
               value: "true"
             # Fault inject off by default; set true only for under-traffic chaos (design 12 / 27).

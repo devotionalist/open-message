@@ -41,6 +41,19 @@ pub struct OwnershipRecord {
     pub standby: Option<StandbyInfo>,
 }
 
+/// E=1 ledger whose unique replica was unreachable when the owner rolled away.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct E1WaitRecord {
+    /// Unix-ms when the replica was first observed down.
+    pub since_ms: i64,
+    /// Last known LAC when writes moved on (`-1` if unknown).
+    pub lac: i64,
+    /// After the configured timeout, consume skips this ledger.
+    #[serde(default)]
+    pub lost: bool,
+}
+
 /// Per-topic ledger chain + which ledger is currently open for append.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +68,9 @@ pub struct LedgerIndexValue {
     /// Unix-ms when every durable cursor first passed this CLOSED ledger (retention clock).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fully_acked_at: std::collections::BTreeMap<u64, i64>,
+    /// E=1 ledgers waiting for the original bookie, or marked lost after timeout.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub e1_wait: std::collections::BTreeMap<u64, E1WaitRecord>,
 }
 
 /// Subscription cursor: cumulative mark-delete plus optional individual acks.

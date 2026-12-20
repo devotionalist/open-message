@@ -10,6 +10,8 @@
 //!   OM_METRICS_ADDR          Prometheus listen (default `:9091`; empty disables)
 //!   AUTH_TOKEN               optional shared auth token
 //!   OL_E / OL_QW / OL_QA     open-ledger quorum
+//!   OM_E1_LOSS_POLICY        E=1 continue-service / lost policy (default on; `0`/`false` disables)
+//!   OM_E1_LOST_AFTER_SECS    seconds before an unreachable E=1 ledger is marked lost (`0` = never)
 //!   MIN_BOOKIES / MIN_BROKERS / MIN_BOOKIE_CREATE_RATIO_PCT  Create admission floors
 //!   PERSIST_IDEM             persist idempotency keys (`1`/`true`)
 //!   RUST_LOG                 tracing filter

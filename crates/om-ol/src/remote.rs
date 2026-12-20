@@ -196,6 +196,33 @@ impl RemoteOl {
         self.inner.pool.stats()
     }
 
+    /// Writable bookie ids currently eligible for Create (registry snapshot).
+    pub fn writable_ids(&self) -> Vec<BookieId> {
+        self.inner.pool.writable_ids()
+    }
+
+    /// True when `bookie_id` is in the live writable set.
+    pub fn bookie_writable(&self, bookie_id: &str) -> bool {
+        self.inner
+            .pool
+            .writable_ids()
+            .iter()
+            .any(|id| id == bookie_id)
+    }
+
+    /// Load LedgerMeta for `ledger_id` (Oxia / blocking).
+    pub async fn ledger_meta(&self, ledger_id: u64) -> Result<LedgerMeta> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            inner
+                .metas
+                .as_ref()
+                .get(ledger_id as LedgerId)
+                .map_err(map_err)
+        })
+        .await
+    }
+
     /// Purpose: Install cluster Create admission floors from broker config.
     ///
     /// Steps:
@@ -493,6 +520,30 @@ impl RemoteOl {
                     s.meta = meta;
                 }
                 s.lac = last;
+            }
+            Ok(last)
+        })
+        .await
+    }
+
+    /// CAS LedgerMeta to CLOSED at `last_entry_id` without requiring a local writer slot.
+    ///
+    /// Used when an E=1 replica is gone and the owner already recorded LAC.
+    pub async fn close_at(&self, ledger_id: u64, last_entry_id: i64) -> Result<i64> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            let last = close_ledger(
+                inner.metas.as_ref() as &dyn LedgerMetaStore,
+                ledger_id as LedgerId,
+                last_entry_id,
+            )
+            .map_err(map_err)?;
+            if let Some(s) = inner.writers.lock().get_mut(&ledger_id) {
+                s.open = false;
+                s.lac = last;
+                if let Ok(meta) = inner.metas.as_ref().get(ledger_id as LedgerId) {
+                    s.meta = meta;
+                }
             }
             Ok(last)
         })

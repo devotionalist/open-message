@@ -51,4 +51,17 @@ Client 侧：对进行中的 Send 返回可重试错误；依赖 [23](./23-produ
 
 1. 掉 1 个 Bookie（Qw≥2）：已确认可读；AR → underreplicated=0。  
 2. AR fence OPEN 本时：Owner **自动同主滚本**，topic 恢复可写；无双写。  
-3. Broker 进程内无 AR 调度线程；OM Meta 无 `led/` / underreplicated 键。  
+3. Broker 进程内无 AR 调度线程；OM Meta 无 `led/` / underreplicated 键。
+
+## 7. E=1 丢失策略（默认开启）
+
+`OM_E1_LOSS_POLICY` 默认开启：唯一副本不可用时仍可在其它 bookie 上继续服务。`E > 1` 不变。open-ledger `--e1-skip-underreplicated` 同样默认开启。设 `OM_E1_LOSS_POLICY=false` 可恢复原来的 load/reset 路径。
+
+`E=1` 时：
+
+1. Produce 在仍可写的 bookie 上滚新 ledger。旧本 Recover 推迟，不重置整条链。
+2. 落在故障 bookie 上的预创建后继会 MarkOrphan 并重建。
+3. 副本不在时 Consume 等待。原 bookie 带着盘回来后 Recover/Close，旧数据仍可读。
+4. `OM_E1_LOST_AFTER_SECS`（默认 `0` = 永不）超时后将该 ledger 标为丢失，Consume 跳过。
+
+`OM_E1_LOSS_POLICY=false` 时，仍走原来的 load/reset 与 recover-before-close。  

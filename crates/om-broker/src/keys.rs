@@ -99,6 +99,10 @@ pub mod env {
     pub const ROLL_MAX_ENTRIES: &str = "OM_ROLL_MAX_ENTRIES";
     /// Owner trim scan period in milliseconds (default 10000).
     pub const TRIM_EVERY_MS: &str = "OM_TRIM_EVERY_MS";
+    /// E=1 bookie loss rolls a new ledger on remaining nodes (default on; `0`/`false` disables).
+    pub const E1_LOSS_POLICY: &str = "OM_E1_LOSS_POLICY";
+    /// Seconds to wait for the original E=1 bookie before marking the ledger lost (`0` = never).
+    pub const E1_LOST_AFTER_SECS: &str = "OM_E1_LOST_AFTER_SECS";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";

@@ -82,6 +82,18 @@ pub fn retention_elapsed(retention_ms: i64, acked_at: Option<i64>, now_ms: i64) 
 }
 
 impl Broker {
+    /// Recover returned E=1 ledgers or mark timed-out waits lost (policy default on).
+    pub(crate) async fn tick_e1_waits(&self) {
+        if !self.cfg.e1_loss.enabled {
+            return;
+        }
+        for rt in self.loaded_topics() {
+            if let Err(e) = rt.ml.tick_e1_wait().await {
+                tracing::warn!(topic=%rt.name.as_str(), error=%e, "E=1 wait tick");
+            }
+        }
+    }
+
     /// Purpose: Scan owned topics, roll oversized OPEN ledgers, then trim eligible CLOSED prefixes.
     ///
     /// Steps:

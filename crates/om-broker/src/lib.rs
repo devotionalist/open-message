@@ -8,6 +8,8 @@ mod admin;
 mod async_pool;
 mod cursor_flush;
 mod dispatcher;
+/// E=1 continue-service / lost-timeout policy (default on).
+pub mod e1_policy;
 pub mod inject;
 pub mod keys;
 mod loadmgr;
@@ -19,6 +21,7 @@ mod server;
 mod topic;
 mod trim;
 
+pub use e1_policy::E1LossPolicy;
 pub use inject::FaultInject;
 pub use managed::ManagedLedger;
 pub use quota::Limiter;
@@ -65,6 +68,8 @@ pub struct Config {
     pub max_bundles_per_broker: u32,
     /// Minimum seconds between semi-auto rebalance unloads.
     pub rebalance_cooldown: Duration,
+    /// E=1 continue-service policy (default on; `E > 1` unchanged).
+    pub e1_loss: E1LossPolicy,
 }
 
 impl Default for Config {
@@ -89,6 +94,7 @@ impl Default for Config {
             num_bundles: om_metadata::DEFAULT_NUM_BUNDLES,
             max_bundles_per_broker: 32,
             rebalance_cooldown: Duration::from_secs(30),
+            e1_loss: E1LossPolicy::default(),
         }
     }
 }
@@ -187,6 +193,18 @@ pub fn env_config() -> Config {
     }
     if let Some(ms) = env_parse::<u64>(env::TRIM_EVERY_MS) {
         c.trim_every = Duration::from_millis(ms.max(1));
+    }
+    if let Ok(v) = std::env::var(env::E1_LOSS_POLICY) {
+        let off = v == "0" || v.eq_ignore_ascii_case("false");
+        let on = v == env::PERSIST_IDEM_ONE || v.eq_ignore_ascii_case(env::PERSIST_IDEM_TRUE);
+        if off {
+            c.e1_loss.enabled = false;
+        } else if on {
+            c.e1_loss.enabled = true;
+        }
+    }
+    if let Some(secs) = env_parse::<u64>(env::E1_LOST_AFTER_SECS) {
+        c.e1_loss.lost_after = Duration::from_secs(secs);
     }
     c
 }
