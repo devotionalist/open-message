@@ -83,7 +83,7 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | Standby assign / promote | **Implemented** |
 | health / stats / load alerts / drain / scale-in-check | **Implemented** (`/admin/v1/stats` stays JSON) |
 | `GET /metrics` | **Implemented** on Broker `OM_METRICS_ADDR` (Prometheus text; not on Admin) |
-| `GET /metrics/topics` | **Implemented** on the same metrics listen; `tenant`/`namespace`/`topic` labels |
+| `GET /metrics/topics` | **Implemented** on the same metrics listen; `tenant`/`namespace`/`topic` labels; includes per-topic ledger chain length / OPEN id / OPEN LAC |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |

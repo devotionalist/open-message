@@ -95,6 +95,7 @@ Local LAC / TailHint **only** shrinks scan start; still require full Fence cover
 2. CLOSED.lastEntryId set once (same value idempotent).  
 3. Receipt’d ⊆ reached Qa ⊆ Recover CLOSED tail (under Qa durability assumptions).  
 4. Broker does not implement a second Recover algorithm.  
+5. Graceful Close must Recover-scan when local LAC is still `-1`; it must not seal durable bookie entries as an empty CLOSED ledger.  
 
 ## 7. Acceptance
 

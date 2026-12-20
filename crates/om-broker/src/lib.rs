@@ -52,7 +52,8 @@ pub struct Config {
     /// How often the renew loop refreshes node heartbeat and bundle leases.
     pub renew_every: Duration,
     pub roll_every: Option<Duration>,
-    /// Close the OPEN ledger after this many entries (`0` disables size roll).
+    /// Close the OPEN ledger after this many entries (`0` disables size roll;
+    /// default [`keys::env::DEFAULT_ROLL_MAX_ENTRIES`]).
     pub roll_max_entries: u64,
     /// Period of the owner trim scan.
     pub trim_every: Duration,
@@ -85,7 +86,7 @@ impl Default for Config {
             lease_ttl: Duration::from_secs(15),
             renew_every: Duration::from_secs(3),
             roll_every: None,
-            roll_max_entries: 4096,
+            roll_max_entries: keys::env::DEFAULT_ROLL_MAX_ENTRIES,
             trim_every: Duration::from_secs(10),
             quorum: QuorumPolicy::default(),
             persist_idem: true,
@@ -114,7 +115,8 @@ pub struct BrokerDeps {
 /// 3. Set `advertise` from `ADVERTISE_ADDR`, else `{broker_id}{ADVERTISE_SUFFIX}` (default `:6650`).
 /// 4. Normalize `LISTEN_ADDR` / `ADMIN_ADDR` / `OM_METRICS_ADDR` via [`normalize_listen`].
 /// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `MIN_BOOKIE_CREATE_RATIO_PCT`, `PERSIST_IDEM`.
-/// 6. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
+/// 6. Size roll `OM_ROLL_MAX_ENTRIES` (default [`keys::env::DEFAULT_ROLL_MAX_ENTRIES`]; `0` disables) and time roll `ROLL_EVERY` seconds.
+/// 7. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();
@@ -259,5 +261,14 @@ mod derive_admin_http_tests {
             ),
             "http://broker-0.broker.open-message.svc.cluster.local:8080"
         );
+    }
+
+    #[test]
+    fn default_size_roll_is_100k_entries() {
+        assert_eq!(
+            super::Config::default().roll_max_entries,
+            crate::keys::env::DEFAULT_ROLL_MAX_ENTRIES
+        );
+        assert_eq!(crate::keys::env::DEFAULT_ROLL_MAX_ENTRIES, 100_000);
     }
 }

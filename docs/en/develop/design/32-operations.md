@@ -151,7 +151,7 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
 | Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS/latency/errors, Ack/Nack/redeliver, produce/consume bytes, consume ReadEntry p99, unacked/prefetch, RSS |
 | Load | bundles/broker, over-density alerts (`om_load_density_alert` is current over-cap state, not historical alert presence) |
-| Tenant / namespace / topic | Separate `GET /metrics/topics`: `om_topic_*` / `om_ns_*` / `om_tenant_*`; Admin `GET .../topics/{t}/stats`, `GET .../namespaces/{tenant}/{ns}/stats`, `GET .../tenants/{t}/stats`. Default `/metrics` still has none of these labels |
+| Tenant / namespace / topic | Separate `GET /metrics/topics`: `om_topic_*` / `om_ns_*` / `om_tenant_*` (including per-topic ledger chain length and OPEN tail); Admin `GET .../topics/{t}/stats`, `GET .../namespaces/{tenant}/{ns}/stats`, `GET .../tenants/{t}/stats`. Default `/metrics` still has none of these labels |
 
 ### 7.2.1 Prometheus scrape (decided)
 
@@ -168,7 +168,7 @@ Why this scrape face: scrape load and Admin Bearer stay off the same socket, so 
 
 Default `/metrics` labels are only `code`, `reason`, and `op` (`op` = wire `Header.type`, low cardinality). Do **not** use `topic` / `ledgerId` / `subscription` as default labels.
 
-Tenant / namespace / topic dimensions use a separate scrape: `GET /metrics/topics` with labels `tenant`, `namespace`, and `topic` (no `ledgerId` / `subscription`). Each Broker reports only topics it has seen; Grafana sums by those labels. This scrape job must set `honor_labels`, otherwise Kubernetes scrape relabel overwrites OM `namespace` with the cluster namespace name. Admin JSON fills throughput, `backlogMessages`, and cursors: `omctl topics stats` (logical names sum physical partitions), `omctl namespaces stats`, `omctl tenants stats`. `/metrics/topics` also exports `om_topic_backlog_messages` and namespace/tenant consume bytes. `ledgerId` / `subscription` stay on-demand Admin.
+Tenant / namespace / topic dimensions use a separate scrape: `GET /metrics/topics` with labels `tenant`, `namespace`, and `topic` (no `ledgerId` / `subscription`). Each Broker reports topics it has seen, plus topics whose bundles it still owns after unload (backlog comes from durable cursors so namespace/tenant `backlog_messages` does not drop to 0). Grafana sums by those labels. This scrape job must set `honor_labels`, otherwise Kubernetes scrape relabel overwrites OM `namespace` with the cluster namespace name. Admin JSON fills throughput, `backlogMessages`, and cursors: `omctl topics stats` (logical names sum physical partitions), `omctl namespaces stats`, `omctl tenants stats`. `/metrics/topics` also exports `om_topic_backlog_messages`, namespace/tenant consume bytes, and per-topic ledger chain length / CLOSED count / OPEN id / OPEN LAC / OPEN entries (`om_topic_ledgers`, `om_topic_closed_ledgers`, `om_topic_open_ledger_id`, `om_topic_open_lac`, `om_topic_open_entries`; namespace/tenant rollups `om_ns_ledgers` / `om_tenant_ledgers`). OPEN id is the gauge value. The full `ledgerId` list and `subscription` stay on-demand Admin.
 
 Reconciliation gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) are published by the reconcile job after it lands; Broker **must not** emit `0` as a stand-in. underreplicated is scraped from OL; Broker does not duplicate it.
 

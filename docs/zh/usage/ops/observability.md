@@ -13,7 +13,7 @@ OM 系列名以 `crates/om-admin` Prometheus 常量为准。OL 系列名以 open
 | 目标 | 地址 | Job（本地集群） | 说明 |
 |---|---|---|---|
 | Broker | `:9091/metrics`（`OM_METRICS_ADDR`） | `open-message-broker` | Prometheus 文本；无 Bearer；与 Admin `:8080` 同进程 |
-| Broker 维度 | `:9091/metrics/topics` | `open-message-broker-topics` | `tenant` / `namespace` / `topic`；每 Broker 只报本机见过的 topic。该 job 必须 `honor_labels`，避免 K8s scrape 把 `namespace` 盖成集群命名空间名 |
+| Broker 维度 | `:9091/metrics/topics` | `open-message-broker-topics` | `tenant` / `namespace` / `topic`；每 Broker 报本机见过的 topic，以及本机仍持有 Ownership 但已卸载的 topic 积压。该 job 必须 `honor_labels`，避免 K8s scrape 把 `namespace` 盖成集群命名空间名 |
 | Proxy | `:9090/metrics`（`OM_METRICS_ADDR`） | `open-message-proxy` | Prometheus 文本 |
 | Bookie | open-ledger `:3182/metrics` | `openledger-bookie` | 每节点只报本机 |
 | AutoRecovery | open-ledger `:3183/metrics` | `openledger-autorecovery` | 每 sidecar 只报本机；欠副本用 `max(openledger_ar_underreplicated_seen)` |
@@ -132,10 +132,16 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_topic_unacked` | gauge | 同上 | Shared/Key_Shared 未确认 |
 | `om_topic_prefetch` | gauge | 同上 | 预取待派发 |
 | `om_topic_backlog_messages` | gauge | 同上 | 该 topic 最慢订阅相对 LAC 的积压条数；Grafana 用 `max by` |
+| `om_topic_ledgers` | gauge | 同上 | Index 链上仍挂着的 ledger 数；Grafana 用 `max by` |
+| `om_topic_closed_ledgers` | gauge | 同上 | 链上非 OPEN 的 ledger 数（尚未 trim 的 CLOSED 前缀） |
+| `om_topic_open_ledger_id` | gauge | 同上 | 当前 OPEN ledger id；无 OPEN 为 0。值是 id，**不是** `ledgerId` label |
+| `om_topic_open_lac` | gauge | 同上 | OPEN 最后确认 entry id；未知/空本/无 OPEN 为 `-1` |
+| `om_topic_open_entries` | gauge | 同上 | OPEN 条数（`lac+1`；未知或空为 0）。对照 `OM_ROLL_MAX_ENTRIES`（默认 100000） |
 | `om_ns_topics` | gauge | `tenant`,`namespace` | 本机该 ns 的 topic 数 |
 | `om_ns_backlog_bytes` | gauge | 同上 | 本机 namespace 配额积压字节（produce 增加，该物理 entry 首次 Ack 扣回） |
 | `om_ns_backlog_limit_bytes` | gauge | 同上 | backlog 配额；0 表示不限 |
 | `om_ns_backlog_messages` | gauge | 同上 | ns 内 topic 积压条数合计 |
+| `om_ns_ledgers` | gauge | 同上 | ns 内 topic Index ledger 数合计 |
 | `om_ns_produce_ok_total` | counter | 同上 | ns 内 produce 成功合计 |
 | `om_ns_produce_err_total` | counter | 同上 | ns 内 produce 失败合计 |
 | `om_ns_produce_bytes_total` | counter | 同上 | ns 内 produce 字节合计 |
@@ -151,6 +157,7 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_tenant_consume_bytes_total` | counter | `tenant` | 租户 consume 字节合计 |
 | `om_tenant_unacked` | gauge | `tenant` | 租户 unacked 合计 |
 | `om_tenant_backlog_messages` | gauge | `tenant` | 租户积压条数合计 |
+| `om_tenant_ledgers` | gauge | `tenant` | 租户 Index ledger 数合计 |
 
 ## 4. Proxy 系列（`:9090`）
 
@@ -269,7 +276,7 @@ JSON：`deploy/k8s/grafana/`。Folder：`open-message`。
 | `open-message-proxy` | Proxy | Up/connections/roster；Client QPS/p99 by op；Forward p99 与失败；Lookup hit/miss；Reply errors；Lookup p99 |
 | `openledger` | open-ledger | Alive/writable/under-replicated；RPC QPS/p99/errors/bytes；Journal/ledgers/fenced；Force/hydrate/checkpoint；AR worker/copy/contention；Disk/RSS；Writable vs readonly |
 | `oxia` | Oxia | Leaders/goroutines；gRPC handled；DB p99 与 QPS；WAL/leader write p99；Puts/sessions/Pebble；WAL read/RSS；session 创建与过期 |
-| `open-message-topics` | 租户 / ns / topic | 变量 `$tenant` `$namespace` `$topic`；当前值表（租户 / ns / topic）；QPS / 错误 / unacked / 积压条数 / 字节 / 配额 backlog / ack / nack / 幂等 / ready / loaded / prefetch。Grafana `topic` 是物理分区名 `{name}-partition-{i}` |
+| `open-message-topics` | 租户 / ns / topic | 变量 `$tenant` `$namespace` `$topic`；当前值表（租户 / ns / topic）；QPS / 错误 / unacked / 积压条数 / 字节 / 配额 backlog / ack / nack / 幂等 / ready / loaded / prefetch；每 topic 的 ledger 链长 / CLOSED 数 / OPEN id / LAC / OPEN 条数。Grafana `topic` 是物理分区名 `{name}-partition-{i}` |
 
 本地：`http://127.0.0.1:30091`。
 
@@ -302,7 +309,7 @@ Prometheus 自身序列 `up` 表示 scrape 是否成功。
 ## 10. 明确不导出
 
 对账任务落地前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。Broker 不得用 0 冒充。  
-`ledgerId` / `subscription` 明细走 Admin。默认 `/metrics` 仍不含 topic label。
+`ledgerId` 列表与 `subscription` 明细走 Admin。`/metrics/topics` 只报每 topic 的链长、OPEN id 与 OPEN LAC，不把 `ledgerId` 做成 label。默认 `/metrics` 仍不含 topic label。
 
 ## 11. 日志 / 追踪
 

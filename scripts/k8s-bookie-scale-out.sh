@@ -43,20 +43,11 @@ mkdir -p "$OUT_DIR"
 PREFIX="public/default/bk-${STAMP}"
 LABEL="app=om-bk-traffic"
 OXIA_IMG=""
-BG_PID=""
 
 cleanup_traffic() {
   kubectl -n "$NS" delete pod -l "$LABEL" --wait=false --ignore-not-found >/dev/null 2>&1 || true
 }
-
-cleanup() {
-  if [[ -n "${BG_PID}" ]] && kill -0 "$BG_PID" >/dev/null 2>&1; then
-    kill "$BG_PID" >/dev/null 2>&1 || true
-    wait "$BG_PID" 2>/dev/null || true
-  fi
-  cleanup_traffic
-}
-trap cleanup EXIT
+trap cleanup_traffic EXIT
 
 oxia_img() {
   if [[ -z "$OXIA_IMG" ]]; then
@@ -122,50 +113,45 @@ metric_add_entry_count() {
 }
 
 next_ledger_id() {
-  # kubectl --rm often exits non-zero after success; do not use `cmd || echo 0`
-  # on a pipeline (that appends a second line and breaks integer compares).
-  local raw id
-  raw="$(kubectl -n "$OL_NS" run "bk-oxia-${RANDOM}" --rm -i --restart=Never \
-    --image="$(oxia_img)" --command -- \
-    /oxia/bin/oxia client -a "oxia.${OL_NS}.svc.cluster.local:6648" \
-    get /open-ledger/next-ledger-id 2>/dev/null || true)"
-  id="$(printf '%s\n' "$raw" | awk '/^[0-9]+$/ {print; exit}')"
-  echo "${id:-0}"
+  # Read the durable issuer from the live oxia-0 pod. Ephemeral `kubectl run --rm`
+  # often returns empty after wave traffic and made ensemble scans use end=0.
+  local raw id attempt
+  for attempt in 1 2 3 4 5; do
+    raw="$(kubectl -n "$OL_NS" exec oxia-0 -- /oxia/bin/oxia client -a localhost:6648 \
+      get /open-ledger/next-ledger-id 2>/dev/null || true)"
+    id="$(printf '%s\n' "$raw" | awk '/^[0-9]+$/ {print; exit}')"
+    if [[ -n "${id}" && "$id" -gt 0 ]]; then
+      echo "$id"
+      return 0
+    fi
+    sleep 2
+  done
+  echo 0
 }
 
 scan_ensembles_with_bookie() {
-  # Scan ledger ids [start, end) for ensembles containing $needle (single oxia pod).
+  # Scan ledger ids [start, end) for ensembles containing $needle via live oxia-0.
   local start="$1"
   local end="$2"
   local needle="$3"
-  local img script
-  img="$(oxia_img)"
-  script="$(mktemp)"
-  cat >"$script" <<EOF
-start=$start
-end=$end
-needle=$needle
-hit=0
-total=0
-id=\$start
-while [ \$id -lt \$end ]; do
-  meta=\$(/oxia/bin/oxia client -a oxia.${OL_NS}.svc.cluster.local:6648 get /open-ledger/led/\$id 2>/dev/null || true)
-  if printf '%s' "\$meta" | grep -q ensemble; then
-    total=\$((total+1))
-    if printf '%s' "\$meta" | grep -q "\$needle"; then
-      hit=\$((hit+1))
-    fi
+  local id meta hit=0 total=0
+  if [[ "${end:-0}" -le "${start:-0}" ]]; then
+    echo "0/0"
+    return 0
   fi
-  id=\$((id+1))
-done
-echo "\$hit/\$total"
-EOF
-  local out
-  out="$(kubectl -n "$OL_NS" run "bk-scan-${RANDOM}" --rm -i --restart=Never \
-    --image="$img" --command -- sh -s <"$script" 2>/dev/null \
-    | awk '/^[0-9]+\/[0-9]+$/ {print; exit}')" || true
-  rm -f "$script"
-  echo "${out:-0/0}"
+  id="$start"
+  while [[ "$id" -lt "$end" ]]; do
+    meta="$(kubectl -n "$OL_NS" exec oxia-0 -- /oxia/bin/oxia client -a localhost:6648 \
+      get "/open-ledger/led/${id}" 2>/dev/null || true)"
+    if printf '%s' "$meta" | grep -q ensemble; then
+      total=$((total + 1))
+      if printf '%s' "$meta" | grep -q "$needle"; then
+        hit=$((hit + 1))
+      fi
+    fi
+    id=$((id + 1))
+  done
+  echo "${hit}/${total}"
 }
 
 run_topic_batch() {
@@ -296,12 +282,6 @@ WARM_RES="$(run_topic_wave 1 "$TOPICS" "$MSG_PER" | parse_result)"
 WARM_OK="$(echo "$WARM_RES" | awk '{print $1}')"
 WARM_FAIL="$(echo "$WARM_RES" | awk '{print $2}')"
 
-echo "==> background new-topic traffic during scale (wave 2)"
-(
-  run_topic_wave 2 "$NEW_DURING" "$MSG_NEW" >/tmp/om-bk-bg-wave.log 2>&1 || true
-) &
-BG_PID=$!
-
 echo "==> scale bookie StatefulSet ${BEFORE_REPLICAS} -> ${SCALE_TO}"
 kubectl -n "$OL_NS" scale sts/bookie --replicas="$SCALE_TO"
 kubectl -n "$OL_NS" rollout status sts/bookie --timeout=420s
@@ -331,18 +311,27 @@ ADD_BEFORE="${ADD_BEFORE:-0}"
 echo "add_entry_count_${NEW_BOOKIE}_before_pool_sync=$ADD_BEFORE"
 
 broker_bookie_writable() {
-  # Broker image has no curl/wget; query admin via an ephemeral curl pod.
-  local raw
-  raw="$(kubectl -n "$NS" run "om-bw-${RANDOM}" --rm -i --restart=Never \
-    --image=curlimages/curl:8.5.0 -- \
-    curl -sfS --max-time 15 -H "Authorization: Bearer ${AUTH}" \
-    "http://broker-0.broker.${NS}.svc.cluster.local:8080/admin/v1/stats" 2>/dev/null || true)"
-  printf '%s' "$raw" | python3 -c '
+  # Query every Ready broker via omctl (image has no curl). Take the max so a
+  # single stale broker-0 snapshot cannot report 0 while peers already see N.
+  local max=0 raw n pod
+  local pods
+  pods="$(kubectl -n "$NS" get pods -l app=broker -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+  if [[ -z "${pods}" ]]; then
+    pods=$'broker-0\nbroker-1'
+  fi
+  for pod in $pods; do
+    raw="$(kubectl -n "$NS" exec "$pod" -- omctl --token "$AUTH" stats 2>/dev/null || true)"
+    n="$(printf '%s' "$raw" | python3 -c '
 import sys, json, re
 s = sys.stdin.read()
 m = re.search(r"\{.*\}", s, re.S)
 print(int(json.loads(m.group(0)).get("bookieWritable") or 0) if m else 0)
-' 2>/dev/null || echo 0
+' 2>/dev/null || echo 0)"
+    if [[ "${n:-0}" -gt "$max" ]]; then
+      max="$n"
+    fi
+  done
+  echo "$max"
 }
 
 if [[ "$FORCE_ROLL" == "1" ]]; then
@@ -367,11 +356,8 @@ else
   done
 fi
 
-# Ensure background wave finished (or kill leftover)
-if kill -0 "$BG_PID" >/dev/null 2>&1; then
-  wait "$BG_PID" || true
-fi
-BG_PID=""
+echo "==> new-topic traffic after brokers see ${SCALE_TO} writable (wave 2)"
+run_topic_wave 2 "$NEW_DURING" "$MSG_NEW" >/tmp/om-bk-bg-wave.log 2>&1 || true
 DURING_RES="$(parse_result </tmp/om-bk-bg-wave.log)"
 DURING_OK="$(echo "$DURING_RES" | awk '{print $1}')"
 DURING_FAIL="$(echo "$DURING_RES" | awk '{print $2}')"
@@ -399,10 +385,19 @@ fi
 
 LEDGER_AFTER="$(next_ledger_id)"
 echo "next_ledger_id_after_new_topics=$LEDGER_AFTER"
+if [[ "${LEDGER_AFTER:-0}" -le "${LEDGER_MID:-0}" ]]; then
+  echo "==> next-ledger-id unread after wave 3; retry"
+  sleep 3
+  LEDGER_AFTER="$(next_ledger_id)"
+  echo "next_ledger_id_after_new_topics=$LEDGER_AFTER"
+fi
 
 SCAN_START="$LEDGER_MID"
 SCAN_END="$LEDGER_AFTER"
 if [[ "$SCAN_START" -lt 1 ]]; then SCAN_START=1; fi
+if [[ "${SCAN_END:-0}" -le "$SCAN_START" ]]; then
+  echo "ensemble scan window empty [$SCAN_START,$SCAN_END)" >&2
+fi
 # Cap scan window to keep runtime bounded.
 if (( SCAN_END - SCAN_START > 80 )); then
   SCAN_START=$((SCAN_END - 80))

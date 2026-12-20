@@ -118,8 +118,8 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 |---|---|---|
 | No-fault baseline | Steady produce + consume | Pass |
 | Kill current Owner Broker | Write recovers; consume catches up | Pass |
-| Kill one Bookie | Quorum still writes; receipts readable | Pass |
-| Kill two Bookies | Drain first; recover write probe; no false Receipt | Pass |
+| Kill one Bookie | Kill one member of the current OPEN ledger ensemble; Qa=2 still writes; receipts readable | Pass |
+| Kill two Bookies | Catch up first, resume produce, then kill two members of the current ensemble; produce must degrade while those replicas are down; recover write probe; no false Receipt | Pass |
 | Receipts ⊆ final consume set | Safety over the whole run | Pass |
 | Client reconnect under fault | Eventually recovers; no permanent hang | Pass |
 | Kill non-Owner Broker contrast | Kill non-Owner; traffic mostly unaffected (`C-BN`) | Pass |

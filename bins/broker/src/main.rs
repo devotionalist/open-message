@@ -14,6 +14,8 @@
 //!   OM_E1_LOST_AFTER_SECS    seconds before an unreachable E=1 ledger is marked lost (`0` = never)
 //!   MIN_BOOKIES / MIN_BROKERS / MIN_BOOKIE_CREATE_RATIO_PCT  Create admission floors
 //!   PERSIST_IDEM             persist idempotency keys (`1`/`true`)
+//!   OM_ROLL_MAX_ENTRIES      size roll (default 100000; `0` disables)
+//!   ROLL_EVERY               time roll seconds (`0` / unset disables)
 //!   RUST_LOG                 tracing filter
 //!
 //! Also: metadata and open-ledger backends are opened from their own env

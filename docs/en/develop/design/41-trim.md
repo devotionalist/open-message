@@ -14,6 +14,7 @@ Rationale template: [37](./37-design-rationale.md).
 | Rejected | Schedule inside OL (OL does not interpret topics/subscriptions); Broker disk scan; Delete before Index unlink |
 | Cost | Need CLOSED prefix via roll; retention>0 needs durable `fullyAckedAt`; unlink-then-delete failure becomes orphan |
 | Accept | No subscription → keep; any lagging cursor → keep; never trim OPEN; Index before OL Delete; unit tests in `trim` / `unlink_trim_prefix` |
+| Size roll | Default **100000** entries (`OM_ROLL_MAX_ENTRIES`). A smaller cap rolls (Create + Index CAS) too often; skipping roll leaves an unbounded OPEN tail and raises Recover cost ([15](./15-availability-failover-window.md) D). `0` disables size roll; fully-acked / time roll can still close. Accepted: consumed data on OPEN below 100000 entries waits for roll before trim. |
 
 ## 1. Boundary
 
@@ -41,7 +42,7 @@ A ledger may be trimmed only when:
 Owner tick
   → flush Cursor
   → roll when needed:
-       size `OM_ROLL_MAX_ENTRIES` default 4096 (0 disables)
+       size `OM_ROLL_MAX_ENTRIES` default 100000 (0 disables)
        time `ROLL_EVERY` seconds (0 disables)
        or OPEN is non-empty and every durable cursor has passed that OPEN
   → no durable subscription? stop
@@ -67,10 +68,10 @@ Trim deletes CLOSED ledgers only. Consumed data still on OPEN must Close first. 
 | Env | Default | Meaning |
 |---|---|---|
 | `OM_TRIM_EVERY_MS` | 10000 | Owner scan period |
-| `OM_ROLL_MAX_ENTRIES` | 4096 | Size roll; 0 disables |
+| `OM_ROLL_MAX_ENTRIES` | 100000 | Size roll; 0 disables |
 | `ROLL_EVERY` | unset / 0 | Time-roll seconds |
 
-Metrics: `trimDeleted`, `ledgerRolls` (`/admin/v1/stats`).
+Metrics: `trimDeleted`, `ledgerRolls` (`/admin/v1/stats`). Per-topic chain length, CLOSED count, and OPEN entries are on `/metrics/topics` (`om_topic_ledgers` / `om_topic_closed_ledgers` / `om_topic_open_entries`).
 
 ## 6. Phases
 

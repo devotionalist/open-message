@@ -2786,20 +2786,68 @@ impl Broker {
             .unwrap_or(0)
     }
 
-    /// Purpose: Encode `GET /metrics/topics` for locally known topics.
+    /// Purpose: Fill Index chain length, OPEN id, and OPEN LAC for one topic scrape row.
+    ///
+    /// Steps:
+    /// 1. Parse the FQN; leave defaults when parse or Index read fails.
+    /// 2. Copy `ledger_ids` length. CLOSED count is every chain id that is not OPEN.
+    /// 3. When OPEN is set, reuse `cache` or call OL `last_entry_id`. Unknown/empty is `-1`.
+    /// 4. `open_entries` is `lac+1` when `lac >= 0`, else `0`.
+    ///
+    /// `ledgerId` is a gauge value, not a Prometheus label.
+    async fn fill_topic_ledger_gauges(
+        &self,
+        live: &mut TopicLive,
+        cache: &mut std::collections::HashMap<u64, i64>,
+    ) {
+        let fqn = format!("{}/{}/{}", live.tenant, live.namespace, live.topic);
+        let Ok(tn) = TopicName::parse(&fqn) else {
+            return;
+        };
+        let Ok(Some(rec)) = self.get_index_opt(&tn).await else {
+            return;
+        };
+        live.ledger_count = rec.value.ledger_ids.len() as i64;
+        live.open_ledger_id = rec.value.open_ledger_id.unwrap_or(0);
+        live.closed_ledgers = rec
+            .value
+            .ledger_ids
+            .iter()
+            .filter(|id| rec.value.open_ledger_id != Some(**id))
+            .count() as i64;
+        let Some(open) = rec.value.open_ledger_id else {
+            live.open_lac = -1;
+            live.open_entries = 0;
+            return;
+        };
+        let lac = if let Some(v) = cache.get(&open) {
+            *v
+        } else {
+            let v = self.ol.last_entry_id(open).await.unwrap_or(-1);
+            cache.insert(open, v);
+            v
+        };
+        live.open_lac = lac;
+        live.open_entries = if lac >= 0 { lac.saturating_add(1) } else { 0 };
+    }
+
+    /// Purpose: Encode `GET /metrics/topics` for locally known and owned topics.
     ///
     /// Steps:
     /// 1. Snapshot every meter FQN plus every loaded topic.
-    /// 2. Fill per-topic subscription lag from durable cursors and ledger LAC.
-    /// 3. Roll up namespace (with quota backlog) and tenant series.
-    /// 4. Encode Prometheus text with `tenant` / `namespace` / `topic` labels.
+    /// 2. Add owned topic indexes that are neither metered nor loaded so durable cursor backlog is still reported.
+    /// 3. Fill per-topic ledger chain / OPEN LAC gauges, then subscription lag from durable cursors.
+    /// 4. Roll up namespace (with quota backlog) and tenant series.
+    /// 5. Encode Prometheus text with `tenant` / `namespace` / `topic` labels.
     ///
     /// Default `/metrics` does not call this; those labels stay off the process scrape.
     pub async fn metrics_topics_text(&self) -> String {
         let mut lives = self.local_topic_lives();
+        self.append_owned_unloaded_topic_lives(&mut lives).await;
         let mut cache = std::collections::HashMap::new();
         for live in &mut lives {
             let fqn = format!("{}/{}/{}", live.tenant, live.namespace, live.topic);
+            self.fill_topic_ledger_gauges(live, &mut cache).await;
             live.backlog_messages = self.topic_backlog_messages(&fqn, &mut cache).await;
         }
         let mut backlog = std::collections::BTreeMap::new();
@@ -2823,6 +2871,42 @@ impl Broker {
             fqns.insert(k.clone());
         }
         fqns.into_iter().map(|k| self.topic_live_one(&k)).collect()
+    }
+
+    /// Purpose: Include owned indexes that are absent from the local meter/load snapshot.
+    ///
+    /// Steps:
+    /// 1. List Meta indexes; skip FQNs already in `lives`.
+    /// 2. Keep topics whose bundle this Broker currently owns.
+    /// 3. Push a zero-RED [`TopicLive`] so backlog math can still run.
+    ///
+    /// Failure: Meta list errors leave `lives` unchanged (scrape stays available).
+    async fn append_owned_unloaded_topic_lives(&self, lives: &mut Vec<TopicLive>) {
+        let Ok(indexes) = self.meta.list_indexes().await else {
+            return;
+        };
+        let mut seen: std::collections::BTreeSet<String> = lives
+            .iter()
+            .map(|t| format!("{}/{}/{}", t.tenant, t.namespace, t.topic))
+            .collect();
+        for (tenant, namespace, topic, _) in indexes {
+            let fqn = format!("{tenant}/{namespace}/{topic}");
+            if !seen.insert(fqn.clone()) {
+                continue;
+            }
+            let Ok(tn) = TopicName::parse(&fqn) else {
+                continue;
+            };
+            if !self.owns_topic_bundle(&tn) {
+                continue;
+            }
+            lives.push(TopicLive {
+                tenant,
+                namespace,
+                topic,
+                ..TopicLive::default()
+            });
+        }
     }
 
     /// Purpose: Tenant stats JSON. `local` skips peer fan-out (cluster hop).

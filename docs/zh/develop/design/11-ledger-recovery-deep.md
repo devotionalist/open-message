@@ -95,6 +95,7 @@ Cas LedgerIndex: append L_new, open=L_new
 2. CLOSED.lastEntryId 只定一次（同值幂等）。  
 3. 已 Receipt ⊆ 达 Qa ⊆ Recover 后 CLOSED 尾（在 Qa 耐久假设下）。  
 4. Broker 不实现第二套 Recover 算法。  
+5. 优雅 Close 在本地 LAC 仍为 `-1` 时必须走 Recover 扫描，不得把 Bookie 上已有 entry 封成空 CLOSED。  
 
 ## 7. 验收
 

@@ -83,7 +83,7 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 | Standby assign / promote | **已实现** |
 | health / stats / load alerts / drain / scale-in-check | **已实现**（`/admin/v1/stats` 仍为 JSON） |
 | `GET /metrics` | **已实现**，挂在 Broker `OM_METRICS_ADDR`（Prometheus 文本；不在 Admin） |
-| `GET /metrics/topics` | **已实现**，同指标口；`tenant`/`namespace`/`topic` label |
+| `GET /metrics/topics` | **已实现**，同指标口；`tenant`/`namespace`/`topic` label；含每 topic ledger 链长 / OPEN id / OPEN LAC |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **已实现**（Create 高水位；PUT 不得低于当前 `bookieWritable`；计划内 Bookie 缩容后下调，[07 §4.1](./07-multitenancy.md)） |
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
 | `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership；`MinBookies` 写入后本机 Create 读 quota 缓存；其他 Broker 随 trim 回填，无需 Unload） |

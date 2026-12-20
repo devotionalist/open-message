@@ -14,6 +14,7 @@
 | 放弃 | 把调度放进 OL（OL 不解释 topic/订阅）；Broker 自扫 Bookie 盘；先 Delete 再摘 Index |
 | 代价 | 滚本后才有 CLOSED 前缀；retention>0 需持久 `fullyAckedAt`；摘链成功 Delete 失败走 orphan |
 | 验收 | 无订阅不删；任一 cursor 未越过不删；OPEN 不删；Index 先于 OL Delete；单测见 `trim` / `unlink_trim_prefix` |
+| 条数滚本 | 默认 **100000** 条（`OM_ROLL_MAX_ENTRIES`）。更少会频繁 Create/挂链；不滚则 OPEN 尾部无界，Recover 成本升（[15](./15-availability-failover-window.md) D）。`0` 关闭条数滚本，仍可由全 ack / 时间滚本关本。已接受：OPEN 上未满 10 万条的已消费数据要等滚本后才 trim |
 
 ## 1. 已定边界
 
@@ -41,7 +42,7 @@
 Owner tick
   → flush Cursor
   → 必要时滚本：
-       条数 `OM_ROLL_MAX_ENTRIES` 默认 4096（0=关）
+       条数 `OM_ROLL_MAX_ENTRIES` 默认 100000（0=关）
        时间 `ROLL_EVERY` 秒（0=关）
        或 OPEN 非空且全部 durable cursor 已越过该 OPEN（关本后才可 trim）
   → 无 durable 订阅？停
@@ -67,10 +68,10 @@ Trim 只删 CLOSED。OPEN 本上的已消费数据要先 Close。Owner 在同一
 | Env | 默认 | 含义 |
 |---|---|---|
 | `OM_TRIM_EVERY_MS` | 10000 | Owner 扫描周期 |
-| `OM_ROLL_MAX_ENTRIES` | 4096 | 条数滚本；0 关闭 |
+| `OM_ROLL_MAX_ENTRIES` | 100000 | 条数滚本；0 关闭 |
 | `ROLL_EVERY` | 未设 / 0 | 时间滚本秒数 |
 
-指标：`trimDeleted`、`ledgerRolls`（`/admin/v1/stats`）。
+指标：`trimDeleted`、`ledgerRolls`（`/admin/v1/stats`）。每 topic 的链长、CLOSED 数、OPEN 条数在 `/metrics/topics`（`om_topic_ledgers` / `om_topic_closed_ledgers` / `om_topic_open_entries`）。
 
 ## 6. 阶段
 

@@ -98,14 +98,15 @@
         { "expr": "max by (tenant) (om_tenant_backlog_messages{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "E" },
         { "expr": "sum by (tenant) (om_tenant_unacked{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "F" },
         { "expr": "max by (tenant) (om_tenant_namespaces{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "G" },
-        { "expr": "max by (tenant) (om_tenant_topics{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "H" }
+        { "expr": "max by (tenant) (om_tenant_topics{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "H" },
+        { "expr": "max by (tenant) (om_tenant_ledgers{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "I" }
       ],
       "transformations": [
         { "id": "merge", "options": {} },
         { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
           "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "produceBytes",
           "Value #D": "consumeBytes", "Value #E": "backlogMessages", "Value #F": "unacked",
-          "Value #G": "namespaces", "Value #H": "topics"
+          "Value #G": "namespaces", "Value #H": "topics", "Value #I": "ledgers"
         } } }
       ],
       "fieldConfig": { "defaults": {}, "overrides": [] }
@@ -124,14 +125,15 @@
         { "expr": "max by (tenant, namespace) (om_ns_backlog_messages{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "E" },
         { "expr": "sum by (tenant, namespace) (om_ns_backlog_bytes{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "F" },
         { "expr": "sum by (tenant, namespace) (om_ns_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "G" },
-        { "expr": "max by (tenant, namespace) (om_ns_topics{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "H" }
+        { "expr": "max by (tenant, namespace) (om_ns_topics{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "H" },
+        { "expr": "max by (tenant, namespace) (om_ns_ledgers{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "I" }
       ],
       "transformations": [
         { "id": "merge", "options": {} },
         { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
           "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "produceBytes",
           "Value #D": "consumeBytes", "Value #E": "backlogMessages", "Value #F": "backlogBytes",
-          "Value #G": "unacked", "Value #H": "topics"
+          "Value #G": "unacked", "Value #H": "topics", "Value #I": "ledgers"
         } } }
       ],
       "fieldConfig": { "defaults": {}, "overrides": [] }
@@ -151,14 +153,21 @@
         { "expr": "sum by (tenant, namespace, topic) (om_topic_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "F" },
         { "expr": "sum by (tenant, namespace, topic) (om_topic_subscriptions{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "G" },
         { "expr": "max by (tenant, namespace, topic) (om_topic_loaded{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "H" },
-        { "expr": "min by (tenant, namespace, topic) (om_topic_ready{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "I" }
+        { "expr": "min by (tenant, namespace, topic) (om_topic_ready{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "I" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_ledgers{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "J" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_closed_ledgers{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "K" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_ledger_id{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "L" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_lac{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "M" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_entries{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "N" }
       ],
       "transformations": [
         { "id": "merge", "options": {} },
         { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
           "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "ack",
           "Value #D": "produceErr", "Value #E": "backlogMessages", "Value #F": "unacked",
-          "Value #G": "subscriptions", "Value #H": "loaded", "Value #I": "ready"
+          "Value #G": "subscriptions", "Value #H": "loaded", "Value #I": "ready",
+          "Value #J": "ledgers", "Value #K": "closedLedgers", "Value #L": "openLedgerId",
+          "Value #M": "openLac", "Value #N": "openEntries"
         } } }
       ],
       "fieldConfig": { "defaults": {}, "overrides": [] }
@@ -315,6 +324,31 @@
       "datasource": { "type": "prometheus" },
       "targets": [
         { "expr": "sum by (tenant, namespace, topic) (om_topic_prefetch{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} prefetch", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Topic ledgers / OPEN entries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 78 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "max by (tenant, namespace, topic) (om_topic_ledgers{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} ledgers", "refId": "A" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_closed_ledgers{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} closed", "refId": "B" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_entries{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} open entries", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Topic OPEN id / LAC",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 78 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_ledger_id{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} open id", "refId": "A" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_open_lac{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} open lac", "refId": "B" }
       ],
       "fieldConfig": { "defaults": {}, "overrides": [] }
     }

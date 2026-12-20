@@ -13,7 +13,7 @@ This page is the **full landed catalog**: scrape, labels, every series, Grafana 
 | Target | Address | Job (local cluster) | Notes |
 |---|---|---|---|
 | Broker | `:9091/metrics` (`OM_METRICS_ADDR`) | `open-message-broker` | Prometheus text; no Bearer; same process as Admin `:8080` |
-| Broker dimensions | `:9091/metrics/topics` | `open-message-broker-topics` | `tenant` / `namespace` / `topic`; each Broker reports only topics it has seen. This job must set `honor_labels` so Kubernetes scrape relabel cannot overwrite OM `namespace` with the cluster namespace name |
+| Broker dimensions | `:9091/metrics/topics` | `open-message-broker-topics` | `tenant` / `namespace` / `topic`; each Broker reports topics it has seen, plus backlog for owned topics after unload. This job must set `honor_labels` so Kubernetes scrape relabel cannot overwrite OM `namespace` with the cluster namespace name |
 | Proxy | `:9090/metrics` (`OM_METRICS_ADDR`) | `open-message-proxy` | Prometheus text |
 | Bookie | open-ledger `:3182/metrics` | `openledger-bookie` | each node reports only itself |
 | AutoRecovery | open-ledger `:3183/metrics` | `openledger-autorecovery` | each sidecar reports only itself; under-replicated via `max(openledger_ar_underreplicated_seen)` |
@@ -132,10 +132,16 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `om_topic_unacked` | gauge | same | Shared/Key_Shared unacked pending |
 | `om_topic_prefetch` | gauge | same | prefetched entries waiting for dispatch |
 | `om_topic_backlog_messages` | gauge | same | slowest-subscription lag vs LAC in entries; Grafana uses `max by` |
+| `om_topic_ledgers` | gauge | same | ledgers still on the Index chain; Grafana uses `max by` |
+| `om_topic_closed_ledgers` | gauge | same | chain members that are not OPEN (CLOSED prefix not yet trimmed) |
+| `om_topic_open_ledger_id` | gauge | same | current OPEN ledger id; `0` when none. The value is the id, not a `ledgerId` label |
+| `om_topic_open_lac` | gauge | same | OPEN last confirmed entry id; `-1` when unknown, empty, or no OPEN |
+| `om_topic_open_entries` | gauge | same | OPEN entry count (`lac+1`; 0 when unknown or empty). Compare with `OM_ROLL_MAX_ENTRIES` (default 100000) |
 | `om_ns_topics` | gauge | `tenant`,`namespace` | local topic count in this namespace |
 | `om_ns_backlog_bytes` | gauge | same | local namespace quota backlog bytes (produce adds; the first Ack of that physical entry subtracts) |
 | `om_ns_backlog_limit_bytes` | gauge | same | backlog quota; 0 means unlimited |
 | `om_ns_backlog_messages` | gauge | same | topic lag entries summed in the namespace |
+| `om_ns_ledgers` | gauge | same | Index ledger count summed in the namespace |
 | `om_ns_produce_ok_total` | counter | same | produce successes summed in the namespace |
 | `om_ns_produce_err_total` | counter | same | produce failures summed in the namespace |
 | `om_ns_produce_bytes_total` | counter | same | produce bytes summed in the namespace |
@@ -151,6 +157,7 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `om_tenant_consume_bytes_total` | counter | `tenant` | consume bytes summed for the tenant |
 | `om_tenant_unacked` | gauge | `tenant` | unacked pending summed for the tenant |
 | `om_tenant_backlog_messages` | gauge | `tenant` | lag entries summed for the tenant |
+| `om_tenant_ledgers` | gauge | `tenant` | Index ledger count summed for the tenant |
 
 ## 4. Proxy series (`:9090`)
 
@@ -269,7 +276,7 @@ JSON: `deploy/k8s/grafana/`. Folder: `open-message`.
 | `open-message-proxy` | Proxy | Up/connections/roster; Client QPS/p99 by op; Forward p99 and failures; Lookup hit/miss; Reply errors; Lookup p99 |
 | `openledger` | open-ledger | Alive/writable/under-replicated; RPC QPS/p99/errors/bytes; Journal/ledgers/fenced; Force/hydrate/checkpoint; AR worker/copy/contention; Disk/RSS; Writable vs readonly |
 | `oxia` | Oxia | Leaders/goroutines; gRPC handled; DB p99 and QPS; WAL/leader write p99; Puts/sessions/Pebble; WAL read/RSS; session create and expire |
-| `open-message-topics` | tenant / ns / topic | variables `$tenant` `$namespace` `$topic`; current-value tables (tenant / ns / topic); QPS / errors / unacked / lag entries / bytes / quota backlog / ack / nack / idempotent / ready / loaded / prefetch. Grafana `topic` is the physical leaf `{name}-partition-{i}` |
+| `open-message-topics` | tenant / ns / topic | variables `$tenant` `$namespace` `$topic`; current-value tables (tenant / ns / topic); QPS / errors / unacked / lag entries / bytes / quota backlog / ack / nack / idempotent / ready / loaded / prefetch; per-topic ledger chain length / CLOSED count / OPEN id / LAC / OPEN entries. Grafana `topic` is the physical leaf `{name}-partition-{i}` |
 
 Local: `http://127.0.0.1:30091`.
 
@@ -302,7 +309,7 @@ Prometheus `up` reports whether scrape succeeded.
 ## 10. Explicitly absent
 
 Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`. Broker must not emit `0` as a stand-in.  
-`ledgerId` / `subscription` detail stays on Admin. Default `/metrics` still has no topic labels.
+The `ledgerId` list and `subscription` detail stay on Admin. `/metrics/topics` reports per-topic chain length, OPEN id, and OPEN LAC, and does not use `ledgerId` as a label. Default `/metrics` still has no topic labels.
 
 ## 11. Logs / tracing
 

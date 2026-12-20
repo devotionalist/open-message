@@ -131,7 +131,7 @@ Industry practice (Pulsar / Kafka) is usually: **compress the window + turn fail
 | **A. Graceful Drain/Unload** | Planned restart ≈ business-transparent | Release process must be disciplined | **Must do** |
 | **B. Proxy + SDK auto-retry + idempotency** | Window becomes delay; M2 covers same-Owner retry; cross-crash dedupe is M3 | SDK/idempotency | **Must do (production)** |
 | **C. Faster failure detection** (φ/heartbeat/Renew lag; **need not wait full TTL**) | Shorten T0→T3; warm Standby Promote depends on this | False failover risk; needs jitter suppression | **Must do (accept with warm standby)** |
-| **D. Bound Recover cost** (periodic roll; limit OPEN tail) | Shorten T4 | Slightly more Meta writes on roll | **Should do** |
+| **D. Bound Recover cost** (periodic roll; limit OPEN tail) | Shorten T4; OPEN size cap defaults to 100000 entries ([41](./41-trim.md)) | Slightly more Meta writes on roll | **Should do** |
 | **E. Warm Standby (hot standby Broker)** | Greatly shorten T4–T5 (state pre-warmed) | ~2× memory/connections; soft state sync needed | **Must do (M3)** |
 | **F. Read/write split: Follower read-only** | Consume may continue on crash; produce still has a window | Reads may be slightly stale; complex | **Evolution track (M3+)** |
 | **G. Multi-active write / Leaderless (e.g. S3 as primary store)** | Closer to any-node accept write | Latency↑ or order/conflict model changes a lot | **Mutually exclusive with current ledger single-writer; not adopted** |

@@ -73,6 +73,9 @@ spec:
               value: "1"
             - name: ROLL_EVERY
               value: "0"
+            # Size roll after 100000 OPEN entries (design 41); 0 disables.
+            - name: OM_ROLL_MAX_ENTRIES
+              value: "100000"
             - name: MIN_BOOKIES
               value: "3"
             # Create requires writable >= ceil(highwater * pct / 100) (design/07 §4.1).

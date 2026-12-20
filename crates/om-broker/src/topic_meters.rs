@@ -28,7 +28,7 @@ pub struct TopicMeters {
 }
 
 /// Snapshot of one topic for Admin JSON and Prometheus text.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TopicLive {
     pub tenant: String,
     pub namespace: String,
@@ -50,6 +50,47 @@ pub struct TopicLive {
     pub prefetch: i64,
     /// Max subscription lag in entries (cursor mark vs last confirmed).
     pub backlog_messages: i64,
+    /// Ledgers still on the Index chain.
+    pub ledger_count: i64,
+    /// CLOSED ledgers still on the Index (`ledger_count` minus OPEN when present).
+    pub closed_ledgers: i64,
+    /// Current OPEN ledger id (`0` when none).
+    pub open_ledger_id: u64,
+    /// OPEN last confirmed entry id (`-1` when unknown, empty, or no OPEN).
+    pub open_lac: i64,
+    /// OPEN entry count (`open_lac+1` when `open_lac >= 0`, else 0).
+    pub open_entries: i64,
+}
+
+impl Default for TopicLive {
+    fn default() -> Self {
+        Self {
+            tenant: String::new(),
+            namespace: String::new(),
+            topic: String::new(),
+            produce_ok: 0,
+            produce_err: 0,
+            produce_bytes: 0,
+            consume_messages: 0,
+            consume_bytes: 0,
+            ack: 0,
+            nack: 0,
+            redeliver: 0,
+            idempotent_hit: 0,
+            quota_exceeded: 0,
+            loaded: false,
+            ready: false,
+            subscriptions: 0,
+            unacked: 0,
+            prefetch: 0,
+            backlog_messages: 0,
+            ledger_count: 0,
+            closed_ledgers: 0,
+            open_ledger_id: 0,
+            open_lac: -1,
+            open_entries: 0,
+        }
+    }
 }
 
 /// Namespace rollup of [`TopicLive`] plus quota gauges.
@@ -67,6 +108,8 @@ pub struct NsLive {
     pub backlog_bytes: i64,
     pub backlog_limit: i64,
     pub backlog_messages: i64,
+    /// Index ledger count summed over topics in this namespace.
+    pub ledgers: i64,
 }
 
 /// Tenant rollup of [`NsLive`].
@@ -82,6 +125,8 @@ pub struct TenantLive {
     pub consume_bytes: u64,
     pub unacked: i64,
     pub backlog_messages: i64,
+    /// Index ledger count summed over topics for this tenant.
+    pub ledgers: i64,
 }
 
 /// FQN → meters. Survives topic unload so counters do not reset mid-process.
@@ -276,6 +321,36 @@ pub fn encode_topics_text(
         "gauge",
         "Max subscription lag in entries on this topic",
     );
+    write_help(
+        &mut out,
+        prom_topic::LEDGERS,
+        "gauge",
+        "Ledgers still on this topic Index chain",
+    );
+    write_help(
+        &mut out,
+        prom_topic::CLOSED_LEDGERS,
+        "gauge",
+        "CLOSED ledgers still on this topic Index",
+    );
+    write_help(
+        &mut out,
+        prom_topic::OPEN_LEDGER_ID,
+        "gauge",
+        "Current OPEN ledger id on this topic (0 if none)",
+    );
+    write_help(
+        &mut out,
+        prom_topic::OPEN_LAC,
+        "gauge",
+        "OPEN last confirmed entry id on this topic (-1 if unknown or empty)",
+    );
+    write_help(
+        &mut out,
+        prom_topic::OPEN_ENTRIES,
+        "gauge",
+        "OPEN entry count on this topic (0 when LAC is unknown or empty)",
+    );
     for t in topics {
         let labels = topic_labels(&t.tenant, &t.namespace, &t.topic);
         write_sample(&mut out, prom_topic::PRODUCE_OK, &labels, t.produce_ok);
@@ -328,6 +403,31 @@ pub fn encode_topics_text(
             prom_topic::BACKLOG_MESSAGES,
             &labels,
             t.backlog_messages as u64,
+        );
+        write_sample(
+            &mut out,
+            prom_topic::LEDGERS,
+            &labels,
+            t.ledger_count as u64,
+        );
+        write_sample(
+            &mut out,
+            prom_topic::CLOSED_LEDGERS,
+            &labels,
+            t.closed_ledgers as u64,
+        );
+        write_sample(
+            &mut out,
+            prom_topic::OPEN_LEDGER_ID,
+            &labels,
+            t.open_ledger_id,
+        );
+        write_sample_i64(&mut out, prom_topic::OPEN_LAC, &labels, t.open_lac);
+        write_sample(
+            &mut out,
+            prom_topic::OPEN_ENTRIES,
+            &labels,
+            t.open_entries as u64,
         );
     }
 
@@ -391,6 +491,12 @@ pub fn encode_topics_text(
         "gauge",
         "Subscription lag in entries summed over namespace topics",
     );
+    write_help(
+        &mut out,
+        prom_ns::LEDGERS,
+        "gauge",
+        "Index ledger count summed over namespace topics",
+    );
     for n in namespaces {
         let labels = ns_labels(&n.tenant, &n.namespace);
         write_sample(&mut out, prom_ns::TOPICS, &labels, n.topics as u64);
@@ -423,6 +529,7 @@ pub fn encode_topics_text(
             &labels,
             n.backlog_messages as u64,
         );
+        write_sample(&mut out, prom_ns::LEDGERS, &labels, n.ledgers as u64);
     }
 
     write_help(
@@ -479,6 +586,12 @@ pub fn encode_topics_text(
         "gauge",
         "Subscription lag in entries summed over tenant topics",
     );
+    write_help(
+        &mut out,
+        prom_tenant::LEDGERS,
+        "gauge",
+        "Index ledger count summed over tenant topics",
+    );
     for t in tenants {
         let labels = format!("{}=\"{}\"", labels::TENANT, escape_label(&t.tenant));
         write_sample(
@@ -515,6 +628,7 @@ pub fn encode_topics_text(
             &labels,
             t.backlog_messages as u64,
         );
+        write_sample(&mut out, prom_tenant::LEDGERS, &labels, t.ledgers as u64);
     }
     out
 }
@@ -545,6 +659,7 @@ pub fn rollup(
         e.consume_bytes += t.consume_bytes;
         e.unacked += t.unacked;
         e.backlog_messages += t.backlog_messages;
+        e.ledgers += t.ledger_count;
     }
     for ((tenant, ns), live) in ns_map.iter_mut() {
         if let Some((bytes, limit)) = backlog.get(&(tenant.clone(), ns.clone())) {
@@ -570,6 +685,7 @@ pub fn rollup(
         e.consume_bytes += n.consume_bytes;
         e.unacked += n.unacked;
         e.backlog_messages += n.backlog_messages;
+        e.ledgers += n.ledgers;
     }
     (namespaces, tenant_map.into_values().collect())
 }
@@ -617,6 +733,11 @@ fn write_help(out: &mut String, name: &str, typ: &str, help: &str) {
 }
 
 fn write_sample(out: &mut String, name: &str, labels: &str, value: u64) {
+    write_sample_i64(out, name, labels, value as i64);
+}
+
+/// Purpose: Append one Prometheus sample, including negative gauges such as LAC `-1`.
+fn write_sample_i64(out: &mut String, name: &str, labels: &str, value: i64) {
     out.push_str(name);
     out.push('{');
     out.push_str(labels);
@@ -668,6 +789,11 @@ mod tests {
         live.ready = true;
         live.unacked = 3;
         live.backlog_messages = 4;
+        live.ledger_count = 3;
+        live.closed_ledgers = 2;
+        live.open_ledger_id = 11;
+        live.open_lac = 4;
+        live.open_entries = 5;
         let mut backlog = BTreeMap::new();
         backlog.insert(("public".into(), "default".into()), (40, 1000));
         let (ns, tenants) = rollup(&[live.clone()], &backlog);
@@ -685,6 +811,30 @@ mod tests {
             text.contains("om_ns_consume_bytes_total{tenant=\"public\",namespace=\"default\"} 8")
         );
         assert!(text.contains("om_tenant_backlog_messages{tenant=\"public\"} 4"));
+        assert!(text.contains(
+            "om_topic_ledgers{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 3"
+        ));
+        assert!(text.contains(
+            "om_topic_open_ledger_id{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 11"
+        ));
+        assert!(text.contains(
+            "om_topic_open_lac{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 4"
+        ));
+        assert!(text.contains(
+            "om_topic_open_entries{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 5"
+        ));
+        assert!(text.contains("om_ns_ledgers{tenant=\"public\",namespace=\"default\"} 3"));
+        assert!(text.contains("om_tenant_ledgers{tenant=\"public\"} 3"));
+        let empty = TopicLive {
+            tenant: "public".into(),
+            namespace: "default".into(),
+            topic: "empty".into(),
+            ..TopicLive::default()
+        };
+        let empty_text = encode_topics_text(&[empty], &[], &[]);
+        assert!(empty_text.contains(
+            "om_topic_open_lac{tenant=\"public\",namespace=\"default\",topic=\"empty\"} -1"
+        ));
     }
 
     #[test]

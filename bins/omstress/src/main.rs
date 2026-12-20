@@ -767,12 +767,14 @@ where
     Ok(())
 }
 
-/// Exclusive subscribe drain until `expect` messages or a timeout; return count.
+/// Subscribe drain until `expect` messages or a timeout; return count.
 ///
 /// Steps:
-/// 1. Lookup Owner (re-Lookup on session failure) and Subscribe Exclusive.
+/// 1. Lookup Owner (re-Lookup on session failure) and Subscribe (`Shared` default).
 /// 2. Grant Flow permits and spawn a refresher every 200ms.
-/// 3. Read Messages up to `expect` or 300s: Ack cumulative each.
+/// 3. Read Messages up to `expect` or 300s. Shared / Key_Shared Ack individually;
+///    Exclusive / Failover Ack cumulative. Shared / Key_Shared reuse one subscription
+///    name across reconnects; Exclusive / Failover rotate the name.
 /// 4. On IO / retryable signals / sustained idle, end the session and re-Lookup.
 async fn consume_all(
     bootstrap: &str,
@@ -785,14 +787,20 @@ async fn consume_all(
     let mode = std::env::var(ENV_SUB_MODE).unwrap_or_else(|_| modes::SHARED.to_string());
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut session_failures = 0u32;
+    // Shared / Key_Shared keep one durable subscription across reconnects.
+    // Exclusive / Failover still rotate the name so a lingering prior consumer cannot block.
+    let shared_sub = format!("stress-sub-{}", chrono_like());
+    let exclusive = matches!(mode.as_str(), modes::EXCLUSIVE | modes::FAILOVER);
 
     while got.load(Ordering::Relaxed) < expect {
         if Instant::now() > deadline {
             break;
         }
-        // Fresh subscription name each attempt so Exclusive reconnect is not blocked by a
-        // lingering prior consumer (Proxy Owner TCP may close slightly after client drop).
-        let sub_name = format!("stress-sub-{}-{}", chrono_like(), session_failures);
+        let sub_name = if exclusive {
+            format!("stress-sub-{}-{}", chrono_like(), session_failures)
+        } else {
+            shared_sub.clone()
+        };
         let owner = lookup_owner(bootstrap, auth, topic).await?;
         let addr = rewrite_owner(&owner, owner_map);
         match consume_session(
@@ -821,7 +829,7 @@ async fn consume_all(
     Ok(got.load(Ordering::Relaxed))
 }
 
-/// One Exclusive consume session until expect/deadline/idle/error.
+/// One consume session until expect/deadline/idle/error.
 async fn consume_session(
     addr: &str,
     topic: &str,

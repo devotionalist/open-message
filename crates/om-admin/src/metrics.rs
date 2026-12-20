@@ -52,6 +52,16 @@ pub mod topic {
     pub const PREFETCH: &str = "om_topic_prefetch";
     /// Max subscription lag (entries after mark-delete) on this topic.
     pub const BACKLOG_MESSAGES: &str = "om_topic_backlog_messages";
+    /// Ledgers still on the topic Index chain.
+    pub const LEDGERS: &str = "om_topic_ledgers";
+    /// CLOSED ledgers still on the Index (chain members that are not OPEN).
+    pub const CLOSED_LEDGERS: &str = "om_topic_closed_ledgers";
+    /// Current OPEN ledger id (`0` when the Index has no OPEN).
+    pub const OPEN_LEDGER_ID: &str = "om_topic_open_ledger_id";
+    /// OPEN last confirmed entry id (`-1` when unknown, empty, or no OPEN).
+    pub const OPEN_LAC: &str = "om_topic_open_lac";
+    /// OPEN entry count (`lac+1` when lac >= 0, else 0). Size roll uses this.
+    pub const OPEN_ENTRIES: &str = "om_topic_open_entries";
 }
 
 /// Broker `/metrics/topics` namespace series. Labels: `tenant`, `namespace`.
@@ -67,6 +77,8 @@ pub mod ns {
     pub const UNACKED: &str = "om_ns_unacked";
     /// Sum of per-topic max subscription lag in this namespace.
     pub const BACKLOG_MESSAGES: &str = "om_ns_backlog_messages";
+    /// Index ledger count summed over namespace topics.
+    pub const LEDGERS: &str = "om_ns_ledgers";
 }
 
 /// Broker `/metrics/topics` tenant series. Label: `tenant`.
@@ -81,6 +93,8 @@ pub mod tenant {
     pub const UNACKED: &str = "om_tenant_unacked";
     /// Sum of per-topic max subscription lag for this tenant.
     pub const BACKLOG_MESSAGES: &str = "om_tenant_backlog_messages";
+    /// Index ledger count summed over tenant topics.
+    pub const LEDGERS: &str = "om_tenant_ledgers";
 }
 
 /// Reason label values.

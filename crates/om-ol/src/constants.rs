@@ -51,6 +51,8 @@ pub mod err_tag {
     pub const CLOSED: &str = "closed";
     pub const NOT_ENOUGH: &str = "not enough";
     pub const UNAVAILABLE: &str = "unavailable";
+    /// open-ledger-client `NoSuchEntry` display text.
+    pub const NO_SUCH_ENTRY: &str = "not on this bookie";
 }
 
 /// Relative keys under the OL Oxia prefix.

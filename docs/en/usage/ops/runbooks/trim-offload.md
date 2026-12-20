@@ -21,7 +21,7 @@ Aggressive Trim makes history unreadable; Offload failures keep consuming disk.
 
 1. Confirm **every** durable cursor has passed the CLOSED prefix and namespace retention has elapsed. With no durable subscription the owner **does not** auto-delete.  
 2. Owner automatic Trim: Cas-unlink `LedgerIndex`, then `Client.Delete`; Delete failure becomes MarkOrphan. Watch `trimDeleted` / `ledgerRolls` on `/admin/v1/stats`.  
-3. To reclaim disk sooner, wait for the next `OM_TRIM_EVERY_MS` tick (default 10s). Consumed data still on OPEN rolls first (size default 4096, or fully-acked roll).  
+3. To reclaim disk sooner, wait for the next `OM_TRIM_EVERY_MS` tick (default 10s). Consumed data still on OPEN rolls first (size default 100000, or fully-acked roll).  
 4. Offload: write OffloadLocation → verify readable → then delete hot replicas (design order). Do not delete hot copies before verify.  
 5. Watch disk and read latency.
 

@@ -91,6 +91,18 @@ async fn metrics_http_lists_broker_series_and_admin_hides_metrics() {
         "{topics_text}"
     );
     assert!(
+        topics_text.contains(om_admin::prom_topic::LEDGERS),
+        "{topics_text}"
+    );
+    assert!(
+        topics_text.contains(om_admin::prom_topic::OPEN_ENTRIES),
+        "{topics_text}"
+    );
+    assert!(
+        !text.contains(om_admin::prom_topic::LEDGERS),
+        "default /metrics must not list topic ledger series: {text}"
+    );
+    assert!(
         topics_text.contains(om_admin::prom_ns::CONSUME_BYTES),
         "{topics_text}"
     );

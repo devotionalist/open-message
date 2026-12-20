@@ -194,9 +194,11 @@ impl ManagedLedger {
     ///
     /// Steps:
     /// 1. Read the topic ledger index from metadata.
-    /// 2. If an `open_ledger_id` exists, `fence_and_recover` it; on failure mark orphan and [`Self::reset_index_and_open`].
-    /// 3. On successful recover (or no open id / NotFound index), [`Self::open_and_prepare`].
-    /// 4. Propagate other metadata errors.
+    /// 2. If an `open_ledger_id` exists, `fence_and_recover` it. On failure, record E=1 wait
+    ///    when that ledger applies; otherwise mark orphan and [`Self::reset_index_and_open`].
+    /// 3. Recover leftover OPEN ledgers still listed on the chain (roll close missed).
+    /// 4. [`Self::open_and_prepare`] after recover, E=1 wait, no open id, or NotFound index.
+    /// 5. Propagate other metadata errors.
     pub async fn load(&self) -> anyhow::Result<()> {
         match self
             .meta
@@ -208,25 +210,53 @@ impl ManagedLedger {
                     let mut g = self.inner.lock();
                     g.ledger_ids = rec.value.ledger_ids.clone();
                 }
-                if let Some(open) = rec.value.open_ledger_id {
+                let keep_open = rec.value.open_ledger_id;
+                if let Some(open) = keep_open {
                     if let Err(e) = self.ol.fence_and_recover(open).await {
                         // E=1 unique replica down: keep the chain, record wait, open a successor.
                         if self.ledger_e1_applies(open).await {
                             let lac = self.ol.last_entry_id(open).await.unwrap_or(-1);
                             self.note_e1_wait(open, lac).await?;
-                            return self.open_and_prepare().await;
+                        } else {
+                            let _ = self.ol.mark_orphan(open).await;
+                            return self
+                                .reset_index_and_open(rec.version)
+                                .await
+                                .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"));
                         }
-                        let _ = self.ol.mark_orphan(open).await;
-                        return self
-                            .reset_index_and_open(rec.version)
-                            .await
-                            .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"));
                     }
                 }
+                self.recover_stale_open_chain(&rec.value.ledger_ids, keep_open)
+                    .await;
                 self.open_and_prepare().await
             }
             Err(om_metadata::Error::NotFound) => self.open_and_prepare().await,
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Purpose: On load, fence leftover chain ledgers that are not CLOSED.
+    ///
+    /// Steps:
+    /// 1. For each chain id except `keep_open`, skip when OL meta is already CLOSED.
+    /// 2. `fence_and_recover` remaining ids (including when the closed check errors) so consume LAC can advance.
+    ///
+    /// Failure: recover errors are logged; load still opens a new writer.
+    async fn recover_stale_open_chain(&self, ledger_ids: &[u64], keep_open: Option<u64>) {
+        for &id in ledger_ids {
+            if keep_open == Some(id) {
+                continue;
+            }
+            if matches!(self.ol.ledger_is_closed(id).await, Ok(true)) {
+                continue;
+            }
+            if let Err(e) = self.ol.fence_and_recover(id).await {
+                tracing::warn!(
+                    ledger_id = id,
+                    error = %e,
+                    "stale OPEN chain ledger recover failed"
+                );
+            }
         }
     }
 
@@ -783,11 +813,11 @@ impl ManagedLedger {
     ///
     /// Steps:
     /// 1. Call `ol.close`.
-    /// 2. On `Unavailable` (pending adds): sleep and retry up to [`CLOSE_PENDING_RETRIES`].
+    /// 2. On `Unavailable` (pending adds, or recover while LAC is still unknown): sleep and retry up to [`CLOSE_PENDING_RETRIES`].
     /// 3. If `force_recover` or Close fails for a non-pending reason: `fence_and_recover`.
     ///
     /// Failure: exhausted pending retries without `force_recover` → error (caller keeps OPEN).
-    /// `force_recover=true` is unload: after retries, fence so the ledger cannot stay half-open.
+    /// `force_recover=true` (roll drain and unload): after retries, fence so the ledger cannot stay half-open.
     async fn close_current(&self, old: u64, force_recover: bool) -> anyhow::Result<()> {
         let mut last_unavail = None;
         for _ in 0..CLOSE_PENDING_RETRIES {
@@ -947,9 +977,9 @@ impl ManagedLedger {
         Ok(())
     }
 
-    /// Last committed entry id for a ledger (`-1` if empty), via OL.
+    /// Last contiguous durable entry id for a ledger (`-1` if none), via OL.
     ///
-    /// Steps: delegate to [`RemoteOl::last_entry_id`].
+    /// Steps: delegate to [`RemoteOl::last_entry_id`], which scans bookies when writer/meta LAC is still `-1`.
     pub async fn last_entry_id(&self, ledger_id: u64) -> anyhow::Result<i64> {
         Ok(self.ol.last_entry_id(ledger_id).await?)
     }

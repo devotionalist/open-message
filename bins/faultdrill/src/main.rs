@@ -36,7 +36,45 @@ const ENV_PRODUCE_EVERY: &str = "PRODUCE_EVERY";
 const ENV_STATS_ADDR: &str = "STATS_ADDR";
 /// Bound TCP connect so Lookup→dead Owner after kill cannot hang the produce loop.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound a single produce/handshake I/O so a half-open Owner TCP cannot stall stop/failover.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+/// Purpose: Bound a produce/consume frame read so a dead Owner cannot pin the loop.
+///
+/// Steps:
+/// 1. Await [`read_frame`] under [`IO_TIMEOUT`].
+/// 2. Map timeout to `io timeout`; propagate decode / EOF errors unchanged.
+///
+/// Failure: timeout or the inner `read_frame` error. Does not reconnect.
+async fn read_frame_timeout<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+) -> anyhow::Result<om_wire::Frame> {
+    match tokio::time::timeout(IO_TIMEOUT, read_frame(r)).await {
+        Ok(Ok(fr)) => Ok(fr),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(anyhow!("io timeout")),
+    }
+}
+
+/// Purpose: Bound a produce/consume frame write so half-open TCP cannot pin stop/failover.
+///
+/// Steps:
+/// 1. Await [`write_frame`] under [`IO_TIMEOUT`].
+/// 2. Map timeout to `io timeout`; propagate write errors unchanged.
+///
+/// Failure: timeout or the inner `write_frame` error. Caller drops the session.
+async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    header: &Header,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    match tokio::time::timeout(IO_TIMEOUT, write_frame(w, header, payload)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(anyhow!("io timeout")),
+    }
+}
 
 /// TCP connect with a hard timeout (dead Owner after kill must not block forever).
 ///
@@ -425,7 +463,7 @@ impl ProduceSession {
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
         connect(&mut w, &mut r, &d.auth, "faultdrill-p").await?;
-        write_frame(
+        write_frame_timeout(
             &mut w,
             &Header {
                 type_: types::PRODUCER.into(),
@@ -442,7 +480,7 @@ impl ProduceSession {
             &[],
         )
         .await?;
-        let prod = read_frame(&mut r).await?;
+        let prod = read_frame_timeout(&mut r).await?;
         if let Some(code) = prod.header.broker_err.as_deref() {
             if code != err::OK && !code.is_empty() {
                 bail!("producer failed: {code}");
@@ -456,7 +494,7 @@ impl ProduceSession {
         let payload = format!("fault-{seq}").into_bytes();
         let req = self.req;
         self.req = self.req.saturating_add(1);
-        write_frame(
+        write_frame_timeout(
             &mut self.w,
             &Header {
                 type_: types::SEND.into(),
@@ -468,7 +506,7 @@ impl ProduceSession {
             &payload,
         )
         .await?;
-        let fr = read_frame(&mut self.r).await?;
+        let fr = read_frame_timeout(&mut self.r).await?;
         match fr.header.type_.as_str() {
             types::SEND_RECEIPT => Ok(MsgId::from_body(fr.header.body.as_ref())),
             types::SEND_ERROR => {
@@ -529,7 +567,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
     {
         let mut wg = w.lock().await;
         connect(&mut *wg, &mut r, &d.auth, "faultdrill-c").await?;
-        write_frame(
+        write_frame_timeout(
             &mut *wg,
             &Header {
                 type_: types::SUBSCRIBE.into(),
@@ -548,7 +586,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
         )
         .await?;
     }
-    let sub = read_frame(&mut r).await?;
+    let sub = read_frame_timeout(&mut r).await?;
     if sub.header.type_ != types::SUBSCRIBE_SUCCESS {
         if let Some(code) = sub.header.broker_err.as_deref() {
             if retryable(code) {
@@ -569,7 +607,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
 
     {
         let mut wg = w.lock().await;
-        write_frame(
+        write_frame_timeout(
             &mut *wg,
             &Header {
                 type_: types::FLOW.into(),
@@ -594,7 +632,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
             }
             tick.tick().await;
             let mut wg = flow_w.lock().await;
-            if write_frame(
+            if write_frame_timeout(
                 &mut *wg,
                 &Header {
                     type_: types::FLOW.into(),
@@ -631,7 +669,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                     d.consumed.insert(id.key());
                     d.window.consume_ok.fetch_add(1, Ordering::Relaxed);
                     let mut wg = w.lock().await;
-                    write_frame(
+                    write_frame_timeout(
                         &mut *wg,
                         &Header {
                             type_: types::ACK.into(),
@@ -691,7 +729,7 @@ async fn connect<W: AsyncWriteExt + Unpin>(
     auth: &str,
     client: &str,
 ) -> anyhow::Result<()> {
-    write_frame(
+    write_frame_timeout(
         w,
         &Header {
             type_: types::CONNECT.into(),
@@ -707,7 +745,7 @@ async fn connect<W: AsyncWriteExt + Unpin>(
         &[],
     )
     .await?;
-    let connected = read_frame(r).await?;
+    let connected = read_frame_timeout(r).await?;
     if connected.header.broker_err.as_deref() == Some(err::AUTH_FAILED) {
         bail!("{}", client_msg::AUTH_FAILED);
     }
@@ -727,7 +765,7 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
     connect(&mut w, &mut r, auth, "faultdrill-lookup").await?;
-    write_frame(
+    write_frame_timeout(
         &mut w,
         &Header {
             type_: types::LOOKUP.into(),
@@ -739,7 +777,7 @@ async fn lookup_owner(addr: &str, auth: &str, topic: &str) -> anyhow::Result<Str
         &[],
     )
     .await?;
-    let fr = read_frame(&mut r).await?;
+    let fr = read_frame_timeout(&mut r).await?;
     if let Some(code) = fr.header.broker_err.as_deref() {
         if code != err::OK && !code.is_empty() {
             bail!("lookup failed: {code}");

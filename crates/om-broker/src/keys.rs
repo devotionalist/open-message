@@ -95,8 +95,10 @@ pub mod env {
     pub const DISPATCH_PREFETCH: &str = "OM_DISPATCH_PREFETCH";
     /// Seconds between time-based OPEN ledger rolls (`0` / unset disables).
     pub const ROLL_EVERY: &str = "ROLL_EVERY";
-    /// Entry count that triggers a size-based roll (`0` disables; default 4096).
+    /// Entry count that triggers a size-based roll (`0` disables; default [`DEFAULT_ROLL_MAX_ENTRIES`]).
     pub const ROLL_MAX_ENTRIES: &str = "OM_ROLL_MAX_ENTRIES";
+    /// Default OPEN ledger size before a size-based roll (design 41).
+    pub const DEFAULT_ROLL_MAX_ENTRIES: u64 = 100_000;
     /// Owner trim scan period in milliseconds (default 10000).
     pub const TRIM_EVERY_MS: &str = "OM_TRIM_EVERY_MS";
     /// E=1 bookie loss rolls a new ledger on remaining nodes (default on; `0`/`false` disables).
