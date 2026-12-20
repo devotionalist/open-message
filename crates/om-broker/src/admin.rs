@@ -53,10 +53,12 @@ pub async fn serve_admin(broker: Arc<Broker>, addr: &str) -> anyhow::Result<()> 
         )
         .route(paths::BROKERS, get(list_brokers))
         .route(paths::TENANT, put(put_tenant).delete(delete_tenant))
+        .route(paths::TENANT_STATS, get(tenant_stats))
         .route(
             paths::NAMESPACE,
             put(put_namespace).delete(delete_namespace),
         )
+        .route(paths::NAMESPACE_STATS, get(namespace_stats))
         .route(paths::UNLOAD, post(unload))
         .route(paths::LOAD, post(load_bundle))
         .route(paths::ASSIGN_STANDBY, post(assign_standby))
@@ -745,10 +747,11 @@ async fn alerts(State(b): State<Arc<Broker>>, headers: HeaderMap) -> impl IntoRe
     )
 }
 
-/// Purpose: Bind-already-done Prometheus listener serves only `GET /metrics`.
+/// Purpose: Bind-already-done Prometheus listener serves `/metrics` and `/metrics/topics`.
 ///
 /// Steps:
-/// 1. Register [`paths::METRICS`] with no Bearer (cluster scrape).
+/// 1. Register [`paths::METRICS`] (process series) and [`paths::METRICS_TOPICS`]
+///    (tenant / namespace / topic labels) with no Bearer (cluster scrape).
 /// 2. Hand the router to `axum::serve` on `listener` for the process lifetime.
 pub async fn serve_metrics(
     broker: Arc<Broker>,
@@ -756,6 +759,7 @@ pub async fn serve_metrics(
 ) -> anyhow::Result<()> {
     let app = Router::new()
         .route(paths::METRICS, get(metrics))
+        .route(paths::METRICS_TOPICS, get(metrics_topics))
         .with_state(broker);
     axum::serve(listener, app).await?;
     Ok(())
@@ -776,6 +780,52 @@ async fn metrics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// Purpose: Expose tenant / namespace / topic Prometheus text (no Admin Bearer).
+///
+/// Steps:
+/// 1. Encode [`Broker::metrics_topics_text`].
+/// 2. Return `text/plain; version=0.0.4`.
+async fn metrics_topics(State(b): State<Arc<Broker>>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, om_admin::TEXT_CONTENT_TYPE)],
+        b.metrics_topics_text().await,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct LocalQ {
+    #[serde(default)]
+    local: bool,
+}
+
+/// Purpose: Tenant stats GET (`?local=true` skips peer fan-out).
+async fn tenant_stats(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path(tenant): Path<String>,
+    Query(q): Query<LocalQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_or_500(b.tenant_stats_json(&tenant, q.local).await)
+}
+
+/// Purpose: Namespace stats GET (`?local=true` skips peer fan-out).
+async fn namespace_stats(
+    State(b): State<Arc<Broker>>,
+    headers: HeaderMap,
+    Path((tenant, ns)): Path<(String, String)>,
+    Query(q): Query<LocalQ>,
+) -> impl IntoResponse {
+    if !auth_ok(&b, &headers) {
+        return unauthorized();
+    }
+    ok_or_500(b.namespace_stats_json(&tenant, &ns, q.local).await)
 }
 
 #[derive(Deserialize, Default)]

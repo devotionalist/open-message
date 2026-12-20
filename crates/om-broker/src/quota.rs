@@ -244,6 +244,17 @@ impl Limiter {
             .map(|s| s.backlog < p.backlog_bytes)
             .unwrap_or(true)
     }
+
+    /// Current produce backlog bytes for `ns`, or `0` when unset.
+    ///
+    /// Steps: lock state → read `backlog` or return 0.
+    pub fn backlog(&self, ns: &str) -> i64 {
+        self.state
+            .lock()
+            .get(ns)
+            .map(|s| s.backlog)
+            .unwrap_or(0)
+    }
 }
 
 /// Purpose: Whether scale-in would leave at least `policy.min_brokers` (default 1).

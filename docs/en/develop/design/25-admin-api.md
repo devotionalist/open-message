@@ -41,7 +41,9 @@ Changing a path or field name is an ops-contract break and must update `om-admin
 | `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused |
 | `GET .../topics/{topic}/partitions` | Read partition count `{ "partitions": N }` (missing meta → `1`) |
 | `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`; or delete `{topic}-partition-{i}` directly |
-| `GET .../topics/{topic}/stats` | Throughput summary, backlog, owner, chain length (no full ledger list) |
+| `GET .../topics/{topic}/stats` | Throughput summary, `backlogMessages`, owner, chain length, cursor marks and per-subscription lag (no full ledger list). A logical name sums `{topic}-partition-{i}`; a physical leaf reports that shard only |
+| `GET /admin/v1/namespaces/{tenant}/{ns}/stats` | Topic list and RED rollup for the namespace, plus quota backlog; cluster-merge by default |
+| `GET /admin/v1/tenants/{tenant}/stats` | Namespace rollup for the tenant; cluster-merge by default |
 | `GET .../topics/{topic}/internalStats` | Per-topic ordered `ledgers[]` (Pulsar stats-internal; on demand) |
 | `GET .../brokers` | NodeStore list |
 | `POST .../bundles/{id}/unload` | Graceful Unload |
@@ -81,13 +83,16 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | Standby assign / promote | **Implemented** |
 | health / stats / load alerts / drain / scale-in-check | **Implemented** (`/admin/v1/stats` stays JSON) |
 | `GET /metrics` | **Implemented** on Broker `OM_METRICS_ADDR` (Prometheus text; not on Admin) |
+| `GET /metrics/topics` | **Implemented** on the same metrics listen; `tenant`/`namespace`/`topic` labels |
 | `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |
 | `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
 | Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
-| `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load; not full throughput histograms; **no** full `ledgerIds`) |
-| `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; entries/size pending OL) |
+| `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load + produce/consume counters + unacked + `backlogMessages` + cursor marks and per-subscription lag; a logical name sums `{topic}-partition-{i}`; not full throughput histograms; **no** full `ledgerIds`; hops to Owner Admin when this Broker is not owner and has not loaded the topic) |
+| `GET .../namespaces/{tenant}/{ns}/stats` | **Implemented** (topic list and RED; `?local=true` is this Broker only) |
+| `GET .../tenants/{tenant}/stats` | **Implemented** (namespace rollup; `?local=true` is this Broker only) |
+| `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; logical names expand physical partitions; entries/size pending OL) |
 | `GET .../brokers` | **Implemented** (NodeStore) |
 | `POST .../load` | **Implemented** (local Acquire); `?broker=` → **Admin HTTP forward** to peer local load (NodeStore `admin_http`; `X-OM-Load-Forwarded` anti-loop) |
 | Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (clients may hop/retry) |
@@ -118,5 +123,7 @@ omctl --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
 omctl --metrics http://127.0.0.1:9091 metrics
 omctl namespaces create public default --min-bookies 3 --persistence-e 3 --persistence-qw 3 --persistence-qa 2
 omctl topics stats public/default/orders
+omctl namespaces stats public default
+omctl tenants stats public
 omctl bookies set-create-highwater --writable-highwater 6
 ```  

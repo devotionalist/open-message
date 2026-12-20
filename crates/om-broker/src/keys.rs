@@ -110,3 +110,4 @@ pub mod env {
 
 /// Published Admin HTTP tokens (design/25). Broker handlers keep using `crate::keys`.
 pub use om_admin::{admin, paths, policy, stats, topic_stats};
+pub use om_admin::{prom_ns, prom_tenant, prom_topic};

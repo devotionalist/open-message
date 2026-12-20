@@ -151,12 +151,13 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
 | Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS/latency/errors, Ack/Nack/redeliver, produce/consume bytes, consume ReadEntry p99, unacked/prefetch, RSS |
 | Load | bundles/broker, over-density alerts |
+| Tenant / namespace / topic | Separate `GET /metrics/topics`: `om_topic_*` / `om_ns_*` / `om_tenant_*`; Admin `GET .../topics/{t}/stats`, `GET .../namespaces/{tenant}/{ns}/stats`, `GET .../tenants/{t}/stats`. Default `/metrics` still has none of these labels |
 
 ### 7.2.1 Prometheus scrape (decided)
 
 | Process | Path | Format |
 |---|---|---|
-| Broker | `GET /metrics` on `OM_METRICS_ADDR` (default `:9091`; empty disables; no Bearer; cluster scrape only) | Prometheus text |
+| Broker | `GET /metrics` on `OM_METRICS_ADDR` (default `:9091`; empty disables; no Bearer; cluster scrape only); dimension face `GET /metrics/topics` | Prometheus text |
 | Proxy | `GET /metrics` on `OM_METRICS_ADDR` (default `:9090`) | Prometheus text |
 | Bookie / AR | open-ledger `:3182` / `:3183`; each node reports only itself | already Prometheus |
 | Oxia | Meta's own port | quorum / Cas; OM does not fake these |
@@ -165,18 +166,20 @@ Broker Admin stays on `ADMIN_ADDR` (`:8080`). Metrics listen on the same Broker 
 
 Why this scrape face: scrape load and Admin Bearer stay off the same socket, so Prometheus and `omctl` can be firewalled independently. Rejected: OL-style sidecar scrape (OM counters live in Broker memory; an extra process adds a hop with no new authority); keeping `/metrics` on Admin `:8080`. Cost: one more Broker listen and NetworkPolicy port. Acceptance: Broker `/metrics` on `:9091` lists `om_broker_*`; Admin `:8080/metrics` is 404.
 
-Default labels are only `code`, `reason`, and `op` (`op` = wire `Header.type`, low cardinality). Do **not** use `topic` / `ledgerId` / `subscription` as default labels. Topic stats / internalStats / orphan lists stay on-demand Admin.
+Default `/metrics` labels are only `code`, `reason`, and `op` (`op` = wire `Header.type`, low cardinality). Do **not** use `topic` / `ledgerId` / `subscription` as default labels.
+
+Tenant / namespace / topic dimensions use a separate scrape: `GET /metrics/topics` with labels `tenant`, `namespace`, and `topic` (no `ledgerId` / `subscription`). Each Broker reports only topics it has seen; Grafana sums by those labels. This scrape job must set `honor_labels`, otherwise Kubernetes scrape relabel overwrites OM `namespace` with the cluster namespace name. Admin JSON fills throughput, `backlogMessages`, and cursors: `omctl topics stats` (logical names sum physical partitions), `omctl namespaces stats`, `omctl tenants stats`. `/metrics/topics` also exports `om_topic_backlog_messages` and namespace/tenant consume bytes. `ledgerId` / `subscription` stay on-demand Admin.
 
 Reconciliation gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) are published by the reconcile job after it lands; Broker **must not** emit `0` as a stand-in. underreplicated is scraped from OL; Broker does not duplicate it.
 
-Series names follow the Prometheus constants in `crates/om-admin` (for example `om_produce_requests_total`, `om_failover_duration_seconds`, `om_proxy_connections`).
+Series names follow the Prometheus constants in `crates/om-admin` (for example `om_produce_requests_total`, `om_failover_duration_seconds`, `om_proxy_connections`). The full landed series, dashboard, and alert catalog is [observability.md](../../usage/ops/observability.md).
 
 K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations (Broker scrape port `9091`); Prometheus Operator scrapes OM `:9091` / `:9090` and the existing OL ports via ServiceMonitors in `deploy/k8s/monitoring`.
 
 ### 7.3 Alerts
 
 Every alert must have: **severity, threshold, duration, runbook link, escalation owner**.  
-Alerts without a runbook must not enter the production on-call table. Example rules and the catalog live in [observability.md](../../usage/ops/observability.md) §3; the local cluster keeps those rules on the Prometheus ConfigMap in the independent `monitoring` namespace and does not install Prometheus into `open-message`.
+Alerts without a runbook must not enter the production on-call table. The rule table is [observability.md](../../usage/ops/observability.md) §9; the local cluster keeps those rules on the Prometheus ConfigMap in the independent `monitoring` namespace and does not install Prometheus into `open-message`.
 
 ---
 

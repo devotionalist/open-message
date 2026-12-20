@@ -8,12 +8,15 @@ use crate::admin::{serve_admin, serve_metrics};
 use crate::async_pool::AsyncPool;
 use crate::cursor_flush::CursorFlusher;
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
-use crate::keys::{env as broker_env, fail, stats as stats_keys, status};
+use crate::keys::{admin, env as broker_env, fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
 use crate::metrics::{BrokerMetrics, GaugeSnapshot};
 use crate::quota::{allow_scale_in, Limiter, Policy};
 use crate::topic::TopicName;
+use crate::topic_meters::{
+    drop_meters, encode_topics_text, entries_after_mark, meters_for, rollup, MeterMap, TopicLive,
+};
 use crate::{derive_admin_http, BrokerDeps, Config};
 use om_metadata::{BrokerNode, Position, Store};
 use om_ol::RemoteOl;
@@ -341,6 +344,8 @@ pub struct Broker {
     status: Mutex<String>,
     owned: Mutex<HashMap<String, OwnedBundle>>,
     topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,
+    /// Per-topic RED counters; survive unload until the topic is deleted.
+    topic_meters: MeterMap,
     seq_dedup: Mutex<HashMap<String, Dedup>>,
     /// Cleared on drain so new TCP accepts are dropped.
     accepting: AtomicBool,
@@ -399,6 +404,7 @@ impl Broker {
             status: Mutex::new(status::SERVING.into()),
             owned: Mutex::new(HashMap::new()),
             topics: Mutex::new(HashMap::new()),
+            topic_meters: Mutex::new(HashMap::new()),
             seq_dedup: Mutex::new(HashMap::new()),
             accepting: AtomicBool::new(true),
             inflight: AtomicI64::new(0),
@@ -1725,6 +1731,7 @@ impl Broker {
             rt.stop_all();
             let _ = rt.ml.close_for_unload().await;
         }
+        drop_meters(&self.topic_meters, &key);
         let Some(rec) = self.get_index_opt(tn).await? else {
             return Ok(());
         };
@@ -1758,16 +1765,30 @@ impl Broker {
 
     /// Purpose: Topic operational stats (Pulsar `topics stats` analogue; design/25).
     ///
-    /// Returns owner / load / open LAC / chain length — not the full ledger id list.
-    /// Full chains use [`Self::topic_internal_stats_json`].
+    /// Logical names (`orders`) expand to physical shards (`orders-partition-0`).
+    /// Physical leaves return owner / load / open LAC / chain length plus RED
+    /// counters and cursor marks. Full chains use [`Self::topic_internal_stats_json`].
     ///
     /// Steps:
-    /// 1. Build [`TopicIndexSnap`] (parse, owner, index, local load, open LAC).
-    /// 2. Serialize summary fields only (`ledgerCount`, not `ledgerIds[]`).
+    /// 1. Parse the path. A logical leaf sums each `{topic}-partition-{i}`.
+    /// 2. A physical leaf builds [`TopicIndexSnap`] and attaches counters/cursors.
+    /// 3. When this Broker is not the owner and the shard is not loaded, hop to
+    ///    the owner Admin `.../stats` so produce counters stay authoritative.
     pub async fn topic_stats_json(&self, topic: &str) -> anyhow::Result<String> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if om_metadata::is_physical_partition_leaf(&tn.topic) {
+            return self.physical_topic_stats_json(topic).await;
+        }
+        self.logical_topic_stats_json(&tn).await
+    }
+
+    /// Purpose: Stats for one physical shard `{topic}-partition-{i}`.
+    async fn physical_topic_stats_json(&self, topic: &str) -> anyhow::Result<String> {
         use crate::keys::topic_stats as ts;
         let snap = self.topic_index_snapshot(topic).await?;
-        Ok(json!({
+        let live = self.topic_live_one(&snap.key);
+        let cursors = self.topic_cursors_json(topic).await?;
+        let body = json!({
             (ts::TOPIC): snap.key,
             (ts::OWNER): snap.owner,
             (ts::LEDGER_COUNT): snap.ledger_ids.len(),
@@ -1775,20 +1796,160 @@ impl Broker {
             (ts::OPEN_LAC): snap.open_lac,
             (ts::LOADED_LOCALLY): snap.loaded,
             (ts::READY): snap.ready,
-        })
-        .to_string())
+            (ts::PRODUCE_OK): live.produce_ok,
+            (ts::PRODUCE_ERR): live.produce_err,
+            (ts::PRODUCE_BYTES): live.produce_bytes,
+            (ts::CONSUME_MESSAGES): live.consume_messages,
+            (ts::CONSUME_BYTES): live.consume_bytes,
+            (ts::ACK): live.ack,
+            (ts::NACK): live.nack,
+            (ts::REDELIVER): live.redeliver,
+            (ts::IDEMPOTENT_HIT): live.idempotent_hit,
+            (ts::QUOTA_EXCEEDED): live.quota_exceeded,
+            (ts::SUBSCRIPTIONS): live.subscriptions,
+            (ts::UNACKED): live.unacked,
+            (ts::PREFETCH): live.prefetch,
+            (ts::BACKLOG_MESSAGES): self
+                .topic_backlog_messages(&snap.key, &mut std::collections::HashMap::new())
+                .await,
+            (ts::CURSORS): cursors,
+        });
+        if !snap.loaded {
+            if let Some(owner) = snap.owner.as_ref() {
+                if let Some(oid) = owner.get(ts::BROKER_ID).and_then(|v| v.as_str()) {
+                    if oid != self.cfg.broker_id {
+                        if let Ok(rec) = self.meta.get_node(oid).await {
+                            if let Some(base) = rec.value.admin_http.filter(|s| !s.is_empty()) {
+                                let path = om_admin::topic_stats_path(topic);
+                                if let Ok(remote) = self.fetch_peer_json(&base, &path).await {
+                                    return Ok(remote.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(body.to_string())
+    }
+
+    /// Purpose: Sum physical-shard stats for a logical topic name.
+    ///
+    /// Steps:
+    /// 1. Resolve N (default 1) and fetch each `{topic}-partition-{i}` stats.
+    /// 2. Sum RED / unacked / subscription counters.
+    /// 3. When N=1, lift owner, chain, load, and cursors from partition-0.
+    async fn logical_topic_stats_json(&self, tn: &TopicName) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let n = self.partition_count(tn).await?;
+        let mut parts = Vec::new();
+        for i in 0..n {
+            let leaf = om_metadata::physical_partition_leaf(&tn.topic, i);
+            let fqn = format!("{}/{}/{}", tn.tenant, tn.namespace, leaf);
+            let raw = self.physical_topic_stats_json(&fqn).await?;
+            parts.push(serde_json::from_str::<Value>(&raw)?);
+        }
+        let mut produce_ok = 0u64;
+        let mut produce_err = 0u64;
+        let mut produce_bytes = 0u64;
+        let mut consume_messages = 0u64;
+        let mut consume_bytes = 0u64;
+        let mut ack = 0u64;
+        let mut nack = 0u64;
+        let mut redeliver = 0u64;
+        let mut idempotent_hit = 0u64;
+        let mut quota_exceeded = 0u64;
+        let mut subscriptions = 0i64;
+        let mut unacked = 0i64;
+        let mut prefetch = 0i64;
+        let mut backlog_messages = 0i64;
+        let mut ledger_count = 0i64;
+        let mut loaded = false;
+        let mut ready = !parts.is_empty();
+        for p in &parts {
+            produce_ok += p[ts::PRODUCE_OK].as_u64().unwrap_or(0);
+            produce_err += p[ts::PRODUCE_ERR].as_u64().unwrap_or(0);
+            produce_bytes += p[ts::PRODUCE_BYTES].as_u64().unwrap_or(0);
+            consume_messages += p[ts::CONSUME_MESSAGES].as_u64().unwrap_or(0);
+            consume_bytes += p[ts::CONSUME_BYTES].as_u64().unwrap_or(0);
+            ack += p[ts::ACK].as_u64().unwrap_or(0);
+            nack += p[ts::NACK].as_u64().unwrap_or(0);
+            redeliver += p[ts::REDELIVER].as_u64().unwrap_or(0);
+            idempotent_hit += p[ts::IDEMPOTENT_HIT].as_u64().unwrap_or(0);
+            quota_exceeded += p[ts::QUOTA_EXCEEDED].as_u64().unwrap_or(0);
+            subscriptions += p[ts::SUBSCRIPTIONS].as_i64().unwrap_or(0);
+            unacked += p[ts::UNACKED].as_i64().unwrap_or(0);
+            prefetch += p[ts::PREFETCH].as_i64().unwrap_or(0);
+            backlog_messages += p[ts::BACKLOG_MESSAGES].as_i64().unwrap_or(0);
+            ledger_count += p[ts::LEDGER_COUNT].as_i64().unwrap_or(0);
+            loaded |= p[ts::LOADED_LOCALLY].as_bool().unwrap_or(false);
+            ready &= p[ts::READY].as_bool().unwrap_or(false);
+        }
+        let mut body = json!({
+            (ts::TOPIC): tn.as_str(),
+            (ts::PARTITIONS): n,
+            (ts::LEDGER_COUNT): ledger_count,
+            (ts::LOADED_LOCALLY): loaded,
+            (ts::READY): ready,
+            (ts::PRODUCE_OK): produce_ok,
+            (ts::PRODUCE_ERR): produce_err,
+            (ts::PRODUCE_BYTES): produce_bytes,
+            (ts::CONSUME_MESSAGES): consume_messages,
+            (ts::CONSUME_BYTES): consume_bytes,
+            (ts::ACK): ack,
+            (ts::NACK): nack,
+            (ts::REDELIVER): redeliver,
+            (ts::IDEMPOTENT_HIT): idempotent_hit,
+            (ts::QUOTA_EXCEEDED): quota_exceeded,
+            (ts::SUBSCRIPTIONS): subscriptions,
+            (ts::UNACKED): unacked,
+            (ts::PREFETCH): prefetch,
+            (ts::BACKLOG_MESSAGES): backlog_messages,
+            (ts::PARTITION_STATS): parts,
+        });
+        if n == 1 {
+            let lifted = body[ts::PARTITION_STATS]
+                .as_array()
+                .and_then(|a| a.first())
+                .map(|p0| {
+                    (
+                        p0.get(ts::OWNER).cloned().unwrap_or(Value::Null),
+                        p0.get(ts::OPEN_LEDGER_ID).cloned().unwrap_or(Value::Null),
+                        p0.get(ts::OPEN_LAC).cloned().unwrap_or(Value::Null),
+                        p0.get(ts::CURSORS).cloned().unwrap_or(json!({})),
+                    )
+                });
+            if let Some((owner, open_ledger_id, open_lac, cursors)) = lifted {
+                body[ts::OWNER] = owner;
+                body[ts::OPEN_LEDGER_ID] = open_ledger_id;
+                body[ts::OPEN_LAC] = open_lac;
+                body[ts::CURSORS] = cursors;
+            }
+        }
+        Ok(body.to_string())
     }
 
     /// Purpose: Topic managed-ledger internal stats (Pulsar `stats-internal` analogue).
     ///
     /// Returns the ordered `ledgers[]` for one topic on demand (not catalog/list).
     /// Per-ledger `entries`/`size` stay null until OL exposes them; `offloaded` is false.
+    /// Logical names expand to physical shards.
     ///
     /// Steps:
-    /// 1. Build [`TopicIndexSnap`].
-    /// 2. Map each ledger id into `{ledgerId, entries, size, offloaded}`.
-    /// 3. Stamp `state` and `lastConfirmedEntry` from open ledger + LAC.
+    /// 1. Logical leaf: collect each `{topic}-partition-{i}` internal stats.
+    /// 2. Physical leaf: build [`TopicIndexSnap`].
+    /// 3. Map each ledger id into `{ledgerId, entries, size, offloaded}`.
+    /// 4. Stamp `state` and `lastConfirmedEntry` from open ledger + LAC.
     pub async fn topic_internal_stats_json(&self, topic: &str) -> anyhow::Result<String> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if !om_metadata::is_physical_partition_leaf(&tn.topic) {
+            return self.logical_topic_internal_stats_json(&tn).await;
+        }
+        self.physical_topic_internal_stats_json(topic).await
+    }
+
+    /// Purpose: Internal stats for one physical shard.
+    async fn physical_topic_internal_stats_json(&self, topic: &str) -> anyhow::Result<String> {
         use crate::keys::topic_stats as ts;
         let snap = self.topic_index_snapshot(topic).await?;
         let ledgers: Vec<_> = snap
@@ -1824,7 +1985,41 @@ impl Broker {
             (ts::READY): snap.ready,
             (ts::LEDGER_COUNT): snap.ledger_ids.len(),
             (ts::LEDGERS): ledgers,
-            (ts::CURSORS): json!({}),
+            (ts::CURSORS): self.topic_cursors_json(topic).await?,
+        })
+        .to_string())
+    }
+
+    /// Purpose: Internal stats for a logical topic across its physical shards.
+    ///
+    /// Steps:
+    /// 1. Resolve N and fetch each physical shard.
+    /// 2. N=1 lifts partition-0 ledgers onto the logical name.
+    /// 3. N>1 returns `partitionStats` plus the summed `ledgerCount`.
+    async fn logical_topic_internal_stats_json(&self, tn: &TopicName) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let n = self.partition_count(tn).await?;
+        let mut parts = Vec::new();
+        let mut ledger_count = 0i64;
+        for i in 0..n {
+            let leaf = om_metadata::physical_partition_leaf(&tn.topic, i);
+            let fqn = format!("{}/{}/{}", tn.tenant, tn.namespace, leaf);
+            let raw = self.physical_topic_internal_stats_json(&fqn).await?;
+            let v: Value = serde_json::from_str(&raw)?;
+            ledger_count += v[ts::LEDGER_COUNT].as_i64().unwrap_or(0);
+            parts.push(v);
+        }
+        if n == 1 {
+            let mut one = parts.into_iter().next().unwrap_or(json!({}));
+            one[ts::TOPIC] = json!(tn.as_str());
+            one[ts::PARTITIONS] = json!(1);
+            return Ok(one.to_string());
+        }
+        Ok(json!({
+            (ts::TOPIC): tn.as_str(),
+            (ts::PARTITIONS): n,
+            (ts::LEDGER_COUNT): ledger_count,
+            (ts::PARTITION_STATS): parts,
         })
         .to_string())
     }
@@ -2146,17 +2341,18 @@ impl Broker {
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
         if self.status.lock().as_str() != status::SERVING {
-            self.note_produce_err(fail::DRAINING, started);
+            self.note_topic_produce_err(&tn, fail::DRAINING, started);
             anyhow::bail!("{}", fail::DRAINING);
         }
         if self.inject.take_om_meta_down() {
-            self.note_produce_err(fail::INJECT_OM_META, started);
+            self.note_topic_produce_err(&tn, fail::INJECT_OM_META, started);
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
         if idempotent && !producer_name.is_empty() {
             if let Some(mid) = self.lookup_idem(&tn, producer_name, sequence_id).await {
                 self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
                 self.metrics.idempotent_hit();
+                meters_for(&self.topic_meters, &tn.as_str()).idempotent_hit();
                 return Ok(mid);
             }
         }
@@ -2165,19 +2361,19 @@ impl Broker {
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), stored.len())
         {
-            self.note_produce_err(fail::QUOTA, started);
+            self.note_topic_produce_err(&tn, fail::QUOTA, started);
             anyhow::bail!("{}", fail::QUOTA);
         }
 
         // Get or load the topic runtime.
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
-            self.note_produce_err_anyhow(&e, started);
+            self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
         })?;
 
         // Ensure the managed ledger is ready.
         if !rt.ml.ready() {
-            self.note_produce_err(fail::NOT_READY, started);
+            self.note_topic_produce_err(&tn, fail::NOT_READY, started);
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
@@ -2185,7 +2381,7 @@ impl Broker {
         let append_started = std::time::Instant::now();
         let (lid, eid) = rt.ml.append(&stored).await.map_err(|e| {
             self.metrics.observe_append(append_started.elapsed(), true);
-            self.note_produce_err_anyhow(&e, started);
+            self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
         })?;
         self.metrics.observe_append(append_started.elapsed(), false);
@@ -2201,6 +2397,7 @@ impl Broker {
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
         self.metrics.produce_bytes(stored.len() as u64);
+        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(stored.len() as u64);
         Ok((lid, eid))
     }
 
@@ -2255,11 +2452,11 @@ impl Broker {
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let _guard = InflightGuard(&self.inflight);
         if self.status.lock().as_str() != status::SERVING {
-            self.note_produce_err(fail::DRAINING, started);
+            self.note_topic_produce_err(&tn, fail::DRAINING, started);
             anyhow::bail!("{}", fail::DRAINING);
         }
         if self.inject.take_om_meta_down() {
-            self.note_produce_err(fail::INJECT_OM_META, started);
+            self.note_topic_produce_err(&tn, fail::INJECT_OM_META, started);
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
 
@@ -2273,10 +2470,11 @@ impl Broker {
                 if let Some(mid) = first {
                     self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
                     self.metrics.idempotent_hit();
+                    meters_for(&self.topic_meters, &tn.as_str()).idempotent_hit();
                     return Ok(mid);
                 }
             } else {
-                self.note_produce_err(fail::INVALID_FRAME, started);
+                self.note_topic_produce_err(&tn, fail::INVALID_FRAME, started);
                 anyhow::bail!("{}", fail::INVALID_FRAME);
             }
         }
@@ -2286,23 +2484,23 @@ impl Broker {
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), packed.len())
         {
-            self.note_produce_err(fail::QUOTA, started);
+            self.note_topic_produce_err(&tn, fail::QUOTA, started);
             anyhow::bail!("{}", fail::QUOTA);
         }
 
         let rt = self.get_or_load_topic(&tn).await.map_err(|e| {
-            self.note_produce_err_anyhow(&e, started);
+            self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
         })?;
         if !rt.ml.ready() {
-            self.note_produce_err(fail::NOT_READY, started);
+            self.note_topic_produce_err(&tn, fail::NOT_READY, started);
             anyhow::bail!("{}", fail::NOT_READY);
         }
 
         let append_started = std::time::Instant::now();
         let (lid, eid) = rt.ml.append(&packed).await.map_err(|e| {
             self.metrics.observe_append(append_started.elapsed(), true);
-            self.note_produce_err_anyhow(&e, started);
+            self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
         })?;
         self.metrics.observe_append(append_started.elapsed(), false);
@@ -2319,6 +2517,7 @@ impl Broker {
         self.metrics.produce_ok(started.elapsed());
         self.metrics.produce_bytes(packed.len() as u64);
         self.metrics.batch_send();
+        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(packed.len() as u64);
         Ok((lid, eid))
     }
 
@@ -2431,6 +2630,419 @@ impl Broker {
         self.produce_err.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .produce_err(send_fail_code(e), started.elapsed());
+    }
+
+    /// Purpose: Record a produce failure on process and per-topic counters.
+    ///
+    /// Steps:
+    /// 1. [`Self::note_produce_err`].
+    /// 2. Bump this topic's `produce_err` (and quota when `tag` is quota).
+    fn note_topic_produce_err(&self, tn: &TopicName, tag: &str, started: std::time::Instant) {
+        self.note_produce_err(tag, started);
+        self.topic_meters_for(&tn.as_str())
+            .produce_err(tag == fail::QUOTA);
+    }
+
+    /// Purpose: Record a produce failure from an `anyhow` error on process and topic counters.
+    ///
+    /// Steps: same as [`Self::note_topic_produce_err`], mapping Display through [`send_fail_code`].
+    fn note_topic_produce_err_anyhow(
+        &self,
+        tn: &TopicName,
+        e: &anyhow::Error,
+        started: std::time::Instant,
+    ) {
+        self.note_produce_err_anyhow(e, started);
+        let quota = send_fail_code(e) == err::QUOTA_EXCEEDED;
+        self.topic_meters_for(&tn.as_str()).produce_err(quota);
+    }
+
+    /// Meter cell for one topic FQN.
+    fn topic_meters_for(&self, fqn: &str) -> std::sync::Arc<crate::topic_meters::TopicMeters> {
+        meters_for(&self.topic_meters, fqn)
+    }
+
+    /// Purpose: Snapshot one topic's counters plus live dispatch gauges.
+    ///
+    /// Steps:
+    /// 1. Parse FQN; missing parse yields zeros.
+    /// 2. Copy meters when the FQN has been seen.
+    /// 3. If loaded, fill subscriptions / unacked / prefetch / ready.
+    fn topic_live_one(&self, fqn: &str) -> TopicLive {
+        let Ok(tn) = TopicName::parse(fqn) else {
+            return TopicLive::default();
+        };
+        let mut live = match self.topic_meters.lock().get(fqn) {
+            Some(m) => m.snapshot(&tn),
+            None => TopicLive {
+                tenant: tn.tenant.clone(),
+                namespace: tn.namespace.clone(),
+                topic: tn.topic.clone(),
+                ..TopicLive::default()
+            },
+        };
+        if let Some(rt) = self.topics.lock().get(fqn).cloned() {
+            live.loaded = true;
+            live.ready = rt.ml.ready();
+            for sr in rt.subs.lock().values() {
+                live.subscriptions += 1;
+                live.unacked += sr.disp.pending_len() as i64;
+                live.prefetch += sr.disp.prefetch_len() as i64;
+            }
+        }
+        live
+    }
+
+    /// Purpose: Durable cursor marks for one topic (subscription names stay in Admin JSON).
+    ///
+    /// Steps:
+    /// 1. Parse topic → [`Store::list_topic_cursors`].
+    /// 2. Load the ledger chain and last confirmed id per ledger.
+    /// 3. Map markDelete / ack count / per-subscription `backlogMessages`.
+    async fn topic_cursors_json(&self, topic: &str) -> anyhow::Result<serde_json::Value> {
+        use crate::keys::topic_stats as ts;
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        let mut cache = std::collections::HashMap::new();
+        let (chain, lasts) = self.topic_chain_lasts(&tn, &mut cache).await;
+        let mut out = serde_json::Map::new();
+        for (sub, cur) in self
+            .meta
+            .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
+            .await?
+        {
+            out.insert(
+                sub,
+                json!({
+                    (ts::MARK_DELETE): {
+                        (ts::LEDGER_ID): cur.mark_delete.ledger_id,
+                        (ts::ENTRY_ID): cur.mark_delete.entry_id,
+                    },
+                    (ts::INDIVIDUAL_ACKS): cur.individual_acks.len(),
+                    (ts::BACKLOG_MESSAGES): entries_after_mark(&cur.mark_delete, &chain, &lasts),
+                }),
+            );
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    /// Purpose: Ledger chain and last confirmed entry ids for backlog math.
+    ///
+    /// Steps:
+    /// 1. Read Index `ledger_ids` (empty when the topic has no index).
+    /// 2. For each id, reuse `cache` or call OL `last_entry_id` (`-1` on error).
+    async fn topic_chain_lasts(
+        &self,
+        tn: &TopicName,
+        cache: &mut std::collections::HashMap<u64, i64>,
+    ) -> (Vec<u64>, Vec<i64>) {
+        let chain = match self.get_index_opt(tn).await {
+            Ok(Some(rec)) => rec.value.ledger_ids,
+            _ => Vec::new(),
+        };
+        let mut lasts = Vec::with_capacity(chain.len());
+        for &lid in &chain {
+            let last = if let Some(v) = cache.get(&lid) {
+                *v
+            } else {
+                let v = self.ol.last_entry_id(lid).await.unwrap_or(-1);
+                cache.insert(lid, v);
+                v
+            };
+            lasts.push(last);
+        }
+        (chain, lasts)
+    }
+
+    /// Purpose: Max subscription lag in entries for one physical topic FQN.
+    ///
+    /// Steps:
+    /// 1. No cursors ⇒ 0 (no consumer is behind).
+    /// 2. Compute [`entries_after_mark`] per cursor; return the max.
+    async fn topic_backlog_messages(
+        &self,
+        topic: &str,
+        cache: &mut std::collections::HashMap<u64, i64>,
+    ) -> i64 {
+        let Ok(tn) = TopicName::parse(topic) else {
+            return 0;
+        };
+        let Ok(cursors) = self
+            .meta
+            .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        else {
+            return 0;
+        };
+        if cursors.is_empty() {
+            return 0;
+        }
+        let (chain, lasts) = self.topic_chain_lasts(&tn, cache).await;
+        cursors
+            .iter()
+            .map(|(_, cur)| entries_after_mark(&cur.mark_delete, &chain, &lasts))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Purpose: Encode `GET /metrics/topics` for locally known topics.
+    ///
+    /// Steps:
+    /// 1. Snapshot every meter FQN plus every loaded topic.
+    /// 2. Fill per-topic subscription lag from durable cursors and ledger LAC.
+    /// 3. Roll up namespace (with quota backlog) and tenant series.
+    /// 4. Encode Prometheus text with `tenant` / `namespace` / `topic` labels.
+    ///
+    /// Default `/metrics` does not call this; those labels stay off the process scrape.
+    pub async fn metrics_topics_text(&self) -> String {
+        let mut lives = self.local_topic_lives();
+        let mut cache = std::collections::HashMap::new();
+        for live in &mut lives {
+            let fqn = format!("{}/{}/{}", live.tenant, live.namespace, live.topic);
+            live.backlog_messages = self.topic_backlog_messages(&fqn, &mut cache).await;
+        }
+        let mut backlog = std::collections::BTreeMap::new();
+        for t in &lives {
+            let ns_id = om_metadata::ns_id(&t.tenant, &t.namespace);
+            let policy = self.quota.policy(&ns_id);
+            backlog.insert(
+                (t.tenant.clone(), t.namespace.clone()),
+                (self.quota.backlog(&ns_id), policy.backlog_bytes),
+            );
+        }
+        let (ns, tenants) = rollup(&lives, &backlog);
+        encode_topics_text(&lives, &ns, &tenants)
+    }
+
+    /// Local topic snapshots: meters plus loaded runtimes with no traffic yet.
+    fn local_topic_lives(&self) -> Vec<TopicLive> {
+        let mut fqns: std::collections::BTreeSet<String> =
+            self.topic_meters.lock().keys().cloned().collect();
+        for k in self.topics.lock().keys() {
+            fqns.insert(k.clone());
+        }
+        fqns.into_iter().map(|k| self.topic_live_one(&k)).collect()
+    }
+
+    /// Purpose: Tenant stats JSON. `local` skips peer fan-out (cluster hop).
+    ///
+    /// Steps:
+    /// 1. Build local counters for indexes / meters under `tenant`.
+    /// 2. When `local` is false, GET each peer `?local=true` and sum RED counters.
+    /// 3. Inventory (`topicCount`, namespaces) comes from Meta on this Broker.
+    pub async fn tenant_stats_json(&self, tenant: &str, local: bool) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let local_body = self.tenant_stats_local(tenant).await?;
+        if local {
+            return Ok(local_body.to_string());
+        }
+        let mut merged = local_body;
+        for peer in self.peer_admin_bases().await? {
+            if let Ok(v) = self
+                .fetch_peer_json(&peer, &format!("{}?{}={}", om_admin::tenant_stats(tenant), admin::QUERY_LOCAL, admin::QUERY_TRUE))
+                .await
+            {
+                merge_counter_fields(&mut merged, &v);
+            }
+        }
+        merged[ts::SCOPE] = json!(ts::SCOPE_CLUSTER);
+        Ok(merged.to_string())
+    }
+
+    /// Purpose: Namespace stats JSON. `local` skips peer fan-out.
+    ///
+    /// Steps: same merge rules as [`Self::tenant_stats_json`], scoped to one namespace.
+    pub async fn namespace_stats_json(
+        &self,
+        tenant: &str,
+        ns: &str,
+        local: bool,
+    ) -> anyhow::Result<String> {
+        use crate::keys::topic_stats as ts;
+        let local_body = self.namespace_stats_local(tenant, ns).await?;
+        if local {
+            return Ok(local_body.to_string());
+        }
+        let mut merged = local_body;
+        for peer in self.peer_admin_bases().await? {
+            let path = format!(
+                "{}?{}={}",
+                om_admin::namespace_stats(tenant, ns),
+                admin::QUERY_LOCAL,
+                admin::QUERY_TRUE
+            );
+            if let Ok(v) = self.fetch_peer_json(&peer, &path).await {
+                merge_counter_fields(&mut merged, &v);
+            }
+        }
+        merged[ts::SCOPE] = json!(ts::SCOPE_CLUSTER);
+        Ok(merged.to_string())
+    }
+
+    async fn tenant_stats_local(&self, tenant: &str) -> anyhow::Result<serde_json::Value> {
+        use crate::keys::topic_stats as ts;
+        let indexes = self.meta.list_indexes().await?;
+        let mut ns_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (t, ns, _, _) in &indexes {
+            if t == tenant {
+                ns_names.insert(ns.clone());
+            }
+        }
+        for live in self.local_topic_lives() {
+            if live.tenant == tenant {
+                ns_names.insert(live.namespace);
+            }
+        }
+        let mut namespaces = Vec::new();
+        let mut produce_ok = 0u64;
+        let mut produce_err = 0u64;
+        let mut produce_bytes = 0u64;
+        let mut consume_messages = 0u64;
+        let mut consume_bytes = 0u64;
+        let mut unacked = 0i64;
+        let mut backlog_messages = 0i64;
+        let mut topic_count = 0i64;
+        for ns in ns_names {
+            let body = self.namespace_stats_local(tenant, &ns).await?;
+            produce_ok += body[ts::PRODUCE_OK].as_u64().unwrap_or(0);
+            produce_err += body[ts::PRODUCE_ERR].as_u64().unwrap_or(0);
+            produce_bytes += body[ts::PRODUCE_BYTES].as_u64().unwrap_or(0);
+            consume_messages += body[ts::CONSUME_MESSAGES].as_u64().unwrap_or(0);
+            consume_bytes += body[ts::CONSUME_BYTES].as_u64().unwrap_or(0);
+            unacked += body[ts::UNACKED].as_i64().unwrap_or(0);
+            backlog_messages += body[ts::BACKLOG_MESSAGES].as_i64().unwrap_or(0);
+            topic_count += body[ts::TOPIC_COUNT].as_i64().unwrap_or(0);
+            namespaces.push(body);
+        }
+        Ok(json!({
+            (ts::TENANT): tenant,
+            (ts::SCOPE): ts::SCOPE_LOCAL,
+            (stats_keys::BROKER_ID): self.cfg.broker_id,
+            (ts::NAMESPACE_COUNT): namespaces.len(),
+            (ts::TOPIC_COUNT): topic_count,
+            (ts::PRODUCE_OK): produce_ok,
+            (ts::PRODUCE_ERR): produce_err,
+            (ts::PRODUCE_BYTES): produce_bytes,
+            (ts::CONSUME_MESSAGES): consume_messages,
+            (ts::CONSUME_BYTES): consume_bytes,
+            (ts::UNACKED): unacked,
+            (ts::BACKLOG_MESSAGES): backlog_messages,
+            (ts::NAMESPACES): namespaces,
+        }))
+    }
+
+    async fn namespace_stats_local(
+        &self,
+        tenant: &str,
+        ns: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        use crate::keys::topic_stats as ts;
+        let indexes = self.meta.list_indexes().await?;
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (t, n, topic, _) in &indexes {
+            if t == tenant && n == ns {
+                names.insert(topic.clone());
+            }
+        }
+        for live in self.local_topic_lives() {
+            if live.tenant == tenant && live.namespace == ns {
+                names.insert(live.topic);
+            }
+        }
+        let ns_id = om_metadata::ns_id(tenant, ns);
+        let policy = self.quota.policy(&ns_id);
+        let mut topics = Vec::new();
+        let mut produce_ok = 0u64;
+        let mut produce_err = 0u64;
+        let mut produce_bytes = 0u64;
+        let mut consume_messages = 0u64;
+        let mut consume_bytes = 0u64;
+        let mut unacked = 0i64;
+        let mut backlog_messages = 0i64;
+        let mut cache = std::collections::HashMap::new();
+        for topic in names {
+            let fqn = format!("{tenant}/{ns}/{topic}");
+            let live = self.topic_live_one(&fqn);
+            let lag = self.topic_backlog_messages(&fqn, &mut cache).await;
+            produce_ok += live.produce_ok;
+            produce_err += live.produce_err;
+            produce_bytes += live.produce_bytes;
+            consume_messages += live.consume_messages;
+            consume_bytes += live.consume_bytes;
+            unacked += live.unacked;
+            backlog_messages += lag;
+            topics.push(json!({
+                (ts::TOPIC): fqn,
+                (ts::LOADED_LOCALLY): live.loaded,
+                (ts::READY): live.ready,
+                (ts::PRODUCE_OK): live.produce_ok,
+                (ts::PRODUCE_ERR): live.produce_err,
+                (ts::PRODUCE_BYTES): live.produce_bytes,
+                (ts::CONSUME_MESSAGES): live.consume_messages,
+                (ts::CONSUME_BYTES): live.consume_bytes,
+                (ts::UNACKED): live.unacked,
+                (ts::SUBSCRIPTIONS): live.subscriptions,
+                (ts::BACKLOG_MESSAGES): lag,
+            }));
+        }
+        Ok(json!({
+            (ts::TENANT): tenant,
+            (ts::NAMESPACE): ns,
+            (ts::SCOPE): ts::SCOPE_LOCAL,
+            (stats_keys::BROKER_ID): self.cfg.broker_id,
+            (ts::TOPIC_COUNT): topics.len(),
+            (ts::BACKLOG_BYTES): self.quota.backlog(&ns_id),
+            (ts::BACKLOG_LIMIT): policy.backlog_bytes,
+            (ts::PUBLISH_RATE_MSG): policy.publish_rate_msg,
+            (ts::PRODUCE_OK): produce_ok,
+            (ts::PRODUCE_ERR): produce_err,
+            (ts::PRODUCE_BYTES): produce_bytes,
+            (ts::CONSUME_MESSAGES): consume_messages,
+            (ts::CONSUME_BYTES): consume_bytes,
+            (ts::UNACKED): unacked,
+            (ts::BACKLOG_MESSAGES): backlog_messages,
+            (ts::TOPICS): topics,
+        }))
+    }
+
+    async fn peer_admin_bases(&self) -> anyhow::Result<Vec<String>> {
+        let ids = self.meta.list_brokers().await?;
+        let mut out = Vec::new();
+        for id in ids {
+            if id == self.cfg.broker_id {
+                continue;
+            }
+            let Ok(rec) = self.meta.get_node(&id).await else {
+                continue;
+            };
+            if rec.value.status != status::SERVING {
+                continue;
+            }
+            if let Some(base) = rec.value.admin_http.clone().filter(|s| !s.is_empty()) {
+                out.push(base);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_peer_json(&self, base: &str, path: &str) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let mut req = client
+            .get(&url)
+            .header(admin::FORWARD_HEADER, admin::FORWARD_VALUE);
+        if !self.cfg.auth_token.is_empty() {
+            req = req.header(
+                admin::AUTHORIZATION,
+                format!("{}{}", admin::BEARER_PREFIX, self.cfg.auth_token),
+            );
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("peer stats HTTP {}", resp.status());
+        }
+        Ok(resp.json().await?)
     }
 
     /// Purpose: Encode Prometheus text for `GET /metrics`.
@@ -2975,6 +3587,7 @@ impl Broker {
                 self.metrics.consumer_open();
                 let write = Arc::clone(&sess.write);
                 let metrics_broker = Arc::clone(self);
+                let topic_fqn = tn.as_str();
                 // Start writing messages to the consumer.
                 tokio::spawn(async move {
                     while let Some(d) = rx.recv().await {
@@ -2996,6 +3609,9 @@ impl Broker {
                             metrics_broker
                                 .metrics
                                 .consume_message(d.payload.len() as u64, d.redelivery);
+                            metrics_broker
+                                .topic_meters_for(&topic_fqn)
+                                .consume(d.payload.len() as u64, d.redelivery);
                         }
                     }
                 });
@@ -3054,6 +3670,7 @@ impl Broker {
         let Ok(tn) = TopicName::parse(&topic) else {
             return Ok(());
         };
+        self.topic_meters_for(&tn.as_str()).nack();
         let Ok(rt) = self.get_or_load_topic(&tn).await else {
             return Ok(());
         };
@@ -3102,6 +3719,7 @@ impl Broker {
 
         if let Some((topic, sub, _cs)) = sess.consumers.get(&cid).cloned() {
             if let Ok(tn) = TopicName::parse(&topic) {
+                self.topic_meters_for(&tn.as_str()).ack();
                 if let Ok(rt) = self.get_or_load_topic(&tn).await {
                     let sr = rt.get_sub(&sub);
                     if let Some(cum) = body.get(fields::CUMULATIVE) {
@@ -3229,6 +3847,99 @@ impl Broker {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Purpose: Sum RED counters from a peer stats JSON into `dst`.
+///
+/// Steps:
+/// 1. Add scalar produce/consume/unacked fields.
+/// 2. Recurse into `namespaces[]` / `topics[]` matched by name.
+fn merge_counter_fields(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    use crate::keys::topic_stats as ts;
+    const UKEYS: &[&str] = &[
+        ts::PRODUCE_OK,
+        ts::PRODUCE_ERR,
+        ts::PRODUCE_BYTES,
+        ts::CONSUME_MESSAGES,
+        ts::CONSUME_BYTES,
+        ts::ACK,
+        ts::NACK,
+        ts::REDELIVER,
+    ];
+    for k in UKEYS {
+        if dst.get(*k).is_some() || src.get(*k).is_some() {
+            let a = dst.get(*k).and_then(|v| v.as_u64()).unwrap_or(0);
+            let b = src.get(*k).and_then(|v| v.as_u64()).unwrap_or(0);
+            dst[*k] = json!(a + b);
+        }
+    }
+    if dst.get(ts::UNACKED).is_some() || src.get(ts::UNACKED).is_some() {
+        let a = dst.get(ts::UNACKED).and_then(|v| v.as_i64()).unwrap_or(0);
+        let b = src.get(ts::UNACKED).and_then(|v| v.as_i64()).unwrap_or(0);
+        dst[ts::UNACKED] = json!(a + b);
+    }
+    if dst.get(ts::SUBSCRIPTIONS).is_some() || src.get(ts::SUBSCRIPTIONS).is_some() {
+        let a = dst.get(ts::SUBSCRIPTIONS).and_then(|v| v.as_i64()).unwrap_or(0);
+        let b = src.get(ts::SUBSCRIPTIONS).and_then(|v| v.as_i64()).unwrap_or(0);
+        dst[ts::SUBSCRIPTIONS] = json!(a + b);
+    }
+    if dst.get(ts::PREFETCH).is_some() || src.get(ts::PREFETCH).is_some() {
+        let a = dst.get(ts::PREFETCH).and_then(|v| v.as_i64()).unwrap_or(0);
+        let b = src.get(ts::PREFETCH).and_then(|v| v.as_i64()).unwrap_or(0);
+        dst[ts::PREFETCH] = json!(a + b);
+    }
+    if dst.get(ts::BACKLOG_BYTES).is_some() || src.get(ts::BACKLOG_BYTES).is_some() {
+        let a = dst
+            .get(ts::BACKLOG_BYTES)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let b = src
+            .get(ts::BACKLOG_BYTES)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        dst[ts::BACKLOG_BYTES] = json!(a + b);
+    }
+    // Cursor lag is cluster-visible; take max so peer fan-out does not double-count.
+    if dst.get(ts::BACKLOG_MESSAGES).is_some() || src.get(ts::BACKLOG_MESSAGES).is_some() {
+        let a = dst
+            .get(ts::BACKLOG_MESSAGES)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let b = src
+            .get(ts::BACKLOG_MESSAGES)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        dst[ts::BACKLOG_MESSAGES] = json!(a.max(b));
+    }
+    merge_named_array(dst, src, ts::NAMESPACES, ts::NAMESPACE);
+    merge_named_array(dst, src, ts::TOPICS, ts::TOPIC);
+}
+
+fn merge_named_array(
+    dst: &mut serde_json::Value,
+    src: &serde_json::Value,
+    arr_key: &str,
+    name_key: &str,
+) {
+    let Some(src_arr) = src.get(arr_key).and_then(|v| v.as_array()) else {
+        return;
+    };
+    let Some(dst_arr) = dst.get_mut(arr_key).and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for item in src_arr {
+        let Some(name) = item.get(name_key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(existing) = dst_arr
+            .iter_mut()
+            .find(|d| d.get(name_key).and_then(|v| v.as_str()) == Some(name))
+        {
+            merge_counter_fields(existing, item);
+        } else {
+            dst_arr.push(item.clone());
         }
     }
 }

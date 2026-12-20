@@ -151,12 +151,13 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | Proxy | Lookup 刷新/命中/延迟、上游失败、连接数、Owner 连接、按 `op` 的请求/延迟、reply `code` 错误、producer/consumer、roster、RSS |
 | Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS/延迟/错误、Ack/Nack/redeliver、produce/consume bytes、consume ReadEntry p99、unacked/prefetch、RSS |
 | Load | bundles/broker、超密度告警 |
+| 租户 / namespace / topic | 独立口 `GET /metrics/topics`：`om_topic_*` / `om_ns_*` / `om_tenant_*`；Admin `GET .../topics/{t}/stats`、`GET .../namespaces/{tenant}/{ns}/stats`、`GET .../tenants/{t}/stats`。默认 `/metrics` 仍不含这些 label |
 
 ### 7.2.1 Prometheus 抓取（已定）
 
 | 进程 | 路径 | 格式 |
 |---|---|---|
-| Broker | `OM_METRICS_ADDR`（默认 `:9091`；空则关闭；无 Bearer；仅集群内 scrape）上 `GET /metrics` | Prometheus 文本 |
+| Broker | `OM_METRICS_ADDR`（默认 `:9091`；空则关闭；无 Bearer；仅集群内 scrape）上 `GET /metrics`；维度面 `GET /metrics/topics` | Prometheus 文本 |
 | Proxy | `OM_METRICS_ADDR`（默认 `:9090`）上 `GET /metrics` | Prometheus 文本 |
 | Bookie / AR | 沿用 open-ledger `:3182` / `:3183`；每节点只报本机 | 已是 Prometheus |
 | Oxia | Meta 自带口 | 法定人数 / Cas；OM 不伪造 |
@@ -165,18 +166,20 @@ Broker Admin 仍在 `ADMIN_ADDR`（`:8080`）。指标口与 Admin 同进程、�
 
 为何这样抓取：scrape 流量与 Admin Bearer 不共用同一 socket，Prometheus 与 `omctl` 可分别设防火墙。放弃：仿 OL sidecar 再起进程（OM 计数在 Broker 内存，多一跳无新权威）；继续把 `/metrics` 挂在 Admin `:8080`。代价：Broker 多一个监听口与 NetworkPolicy 端口。验收：Broker `/metrics` 在 `:9091` 列出 `om_broker_*`；Admin `:8080/metrics` 为 404。
 
-标签默认只用 `code`、`reason`、`op`（`op` = 线协议 `Header.type`，低基数）。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。Topic stats / internalStats / orphans 列表仍走 Admin 按需查询。
+默认 `/metrics` 标签只用 `code`、`reason`、`op`（`op` = 线协议 `Header.type`，低基数）。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。
+
+租户 / namespace / topic 维度走单独 scrape：`GET /metrics/topics`，label 为 `tenant`、`namespace`、`topic`（不含 `ledgerId` / `subscription`）。每 Broker 只报本机见过的 topic；Grafana 按 label 求和。该 scrape job 必须 `honor_labels`，否则 K8s 附加的 `namespace` 会盖掉 OM namespace。Admin JSON 补齐吞吐、`backlogMessages`、cursor：`omctl topics stats`（逻辑名汇总物理分区）、`omctl namespaces stats`、`omctl tenants stats`。`/metrics/topics` 另报 `om_topic_backlog_messages` 与 ns/tenant consume bytes。`ledgerId` / `subscription` 仍只在 Admin 按需查询。
 
 对账 gauge（`om_index_ledger_missing_ol`、`om_orphan_pending`）等对账任务落地后再由该任务暴露；Broker **不得**用 0 冒充。underreplicated 刮 OL，不在 Broker 重做一套。
 
-实现名以 `crates/om-admin` 的 Prometheus 常量为准（如 `om_produce_requests_total`、`om_failover_duration_seconds`、`om_proxy_connections`）。
+实现名以 `crates/om-admin` 的 Prometheus 常量为准（如 `om_produce_requests_total`、`om_failover_duration_seconds`、`om_proxy_connections`）。已落地全量系列、看板与告警目录见 [observability.md](../../usage/ops/observability.md)。
 
 K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`（Broker scrape 口 `9091`）；Prometheus Operator 用 `deploy/k8s/monitoring` 的 ServiceMonitor 刮 OM `:9091` / `:9090` 与既有 OL 口。
 
 ### 7.3 告警
 
 每条告警必须：**级别、阈值、持续时长、链接 runbook、升级人**。  
-无 runbook 的告警不得进生产值班表。示例规则与目录见 [observability.md](../../usage/ops/observability.md) §3；本地集群把规则放在独立 `monitoring` 命名空间的 Prometheus ConfigMap，不把 Prometheus 装进 `open-message`。
+无 runbook 的告警不得进生产值班表。规则表见 [observability.md](../../usage/ops/observability.md) §9；本地集群把规则放在独立 `monitoring` 命名空间的 Prometheus ConfigMap，不把 Prometheus 装进 `open-message`。
 
 ---
 

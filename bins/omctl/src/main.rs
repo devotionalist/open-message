@@ -124,6 +124,8 @@ enum TenantCmd {
         #[arg(long)]
         force: bool,
     },
+    /// GET /admin/v1/tenants/{tenant}/stats
+    Stats { tenant: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -149,6 +151,8 @@ enum NamespaceCmd {
         #[arg(long)]
         force: bool,
     },
+    /// GET /admin/v1/namespaces/{tenant}/{ns}/stats
+    Stats { tenant: String, ns: String },
 }
 
 /// Namespace policy flags mapped to Admin PascalCase JSON fields.
@@ -373,6 +377,9 @@ async fn dispatch(client: &AdminClient, cmd: Command) -> anyhow::Result<om_admin
                     .delete(&om_admin::tenant(&tenant), &force_query(force))
                     .await?
             }
+            TenantCmd::Stats { tenant } => {
+                client.get(&om_admin::tenant_stats(&tenant), &[]).await?
+            }
         },
         Command::Namespaces { cmd } => match cmd {
             NamespaceCmd::Create { tenant, ns, policy } => {
@@ -394,6 +401,11 @@ async fn dispatch(client: &AdminClient, cmd: Command) -> anyhow::Result<om_admin
             NamespaceCmd::Delete { tenant, ns, force } => {
                 client
                     .delete(&om_admin::namespace(&tenant, &ns), &force_query(force))
+                    .await?
+            }
+            NamespaceCmd::Stats { tenant, ns } => {
+                client
+                    .get(&om_admin::namespace_stats(&tenant, &ns), &[])
                     .await?
             }
         },

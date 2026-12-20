@@ -20,6 +20,12 @@ spec:
     - port: metrics
       path: /metrics
       interval: 15s
+    - port: metrics
+      path: /metrics/topics
+      interval: 15s
+      # Metric label `namespace` is the OM namespace. Honor it so Kubernetes
+      # scrape relabel does not overwrite it with the k8s namespace name.
+      honorLabels: true
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor

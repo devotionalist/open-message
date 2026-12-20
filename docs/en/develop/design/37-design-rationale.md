@@ -217,6 +217,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: One histogram observe per Meta call; series grow with `op`×`code` but stay low cardinality.  
 5. **Acceptance**: Broker `/metrics` lists `om_meta_ops_total{op="cas"}` and `om_meta_up`; the Oxia dashboard uses histogram p99 rather than treating histogram names as instants.
 
+### 8.8 Tenant / namespace / topic monitoring
+
+1. **Problem**: Process-level RED cannot show which tenant or topic is shaking; putting topic on the default `/metrics` scrape explodes cardinality.  
+2. **Choice**: Default `/metrics` stays low cardinality. A separate `GET /metrics/topics` uses only `tenant` / `namespace` / `topic` labels. Admin adds `topics stats`, `namespaces stats`, and `tenants stats` (throughput counters, unacked, `backlogMessages`, cursor marks, quota backlog). Authority: [32 §7.2](./32-operations.md).  
+3. **Rejected**: Topic labels on the default scrape; `ledgerId` / `subscription` as Prometheus labels; per-topic histograms.  
+4. **Cost**: One more scrape path; series grow with topics seen on that Broker.  
+5. **Acceptance**: `:9091/metrics` still has no `om_topic_*`; `:9091/metrics/topics` lists `om_topic_produce_ok_total{tenant,namespace,topic}`; `omctl tenants stats public` returns a namespace rollup.
+
 ---
 
 ## 9. Related docs

@@ -25,6 +25,62 @@ pub mod labels {
     pub const REASON: &str = "reason";
     /// OM wire `Header.type` (`Send`, `Ack`, `Subscribe`, …). Low cardinality.
     pub const OP: &str = "op";
+    /// Tenant name. Used only on `/metrics/topics`, never on default `/metrics`.
+    pub const TENANT: &str = "tenant";
+    /// Namespace name. Used only on `/metrics/topics`.
+    pub const NAMESPACE: &str = "namespace";
+    /// Topic leaf name. Used only on `/metrics/topics`.
+    pub const TOPIC: &str = "topic";
+}
+
+/// Broker `/metrics/topics` series. Labels: `tenant`, `namespace`, `topic`.
+pub mod topic {
+    pub const PRODUCE_OK: &str = "om_topic_produce_ok_total";
+    pub const PRODUCE_ERR: &str = "om_topic_produce_err_total";
+    pub const PRODUCE_BYTES: &str = "om_topic_produce_bytes_total";
+    pub const CONSUME_MESSAGES: &str = "om_topic_consume_messages_total";
+    pub const CONSUME_BYTES: &str = "om_topic_consume_bytes_total";
+    pub const ACKS: &str = "om_topic_ack_total";
+    pub const NACKS: &str = "om_topic_nack_total";
+    pub const REDELIVER: &str = "om_topic_redeliver_total";
+    pub const IDEMPOTENT_HIT: &str = "om_topic_idempotent_hit_total";
+    pub const QUOTA_EXCEEDED: &str = "om_topic_quota_exceeded_total";
+    pub const LOADED: &str = "om_topic_loaded";
+    pub const READY: &str = "om_topic_ready";
+    pub const SUBSCRIPTIONS: &str = "om_topic_subscriptions";
+    pub const UNACKED: &str = "om_topic_unacked";
+    pub const PREFETCH: &str = "om_topic_prefetch";
+    /// Max subscription lag (entries after mark-delete) on this topic.
+    pub const BACKLOG_MESSAGES: &str = "om_topic_backlog_messages";
+}
+
+/// Broker `/metrics/topics` namespace series. Labels: `tenant`, `namespace`.
+pub mod ns {
+    pub const TOPICS: &str = "om_ns_topics";
+    pub const BACKLOG_BYTES: &str = "om_ns_backlog_bytes";
+    pub const BACKLOG_LIMIT: &str = "om_ns_backlog_limit_bytes";
+    pub const PRODUCE_OK: &str = "om_ns_produce_ok_total";
+    pub const PRODUCE_ERR: &str = "om_ns_produce_err_total";
+    pub const PRODUCE_BYTES: &str = "om_ns_produce_bytes_total";
+    pub const CONSUME_MESSAGES: &str = "om_ns_consume_messages_total";
+    pub const CONSUME_BYTES: &str = "om_ns_consume_bytes_total";
+    pub const UNACKED: &str = "om_ns_unacked";
+    /// Sum of per-topic max subscription lag in this namespace.
+    pub const BACKLOG_MESSAGES: &str = "om_ns_backlog_messages";
+}
+
+/// Broker `/metrics/topics` tenant series. Label: `tenant`.
+pub mod tenant {
+    pub const NAMESPACES: &str = "om_tenant_namespaces";
+    pub const TOPICS: &str = "om_tenant_topics";
+    pub const PRODUCE_OK: &str = "om_tenant_produce_ok_total";
+    pub const PRODUCE_ERR: &str = "om_tenant_produce_err_total";
+    pub const PRODUCE_BYTES: &str = "om_tenant_produce_bytes_total";
+    pub const CONSUME_MESSAGES: &str = "om_tenant_consume_messages_total";
+    pub const CONSUME_BYTES: &str = "om_tenant_consume_bytes_total";
+    pub const UNACKED: &str = "om_tenant_unacked";
+    /// Sum of per-topic max subscription lag for this tenant.
+    pub const BACKLOG_MESSAGES: &str = "om_tenant_backlog_messages";
 }
 
 /// Reason label values.
@@ -156,6 +212,7 @@ mod tests {
     fn scrape_names_use_om_prefix() {
         assert!(broker::PRODUCE_REQUESTS.starts_with("om_"));
         assert!(proxy::CONNECTIONS.starts_with("om_"));
+        assert!(topic::PRODUCE_OK.starts_with("om_topic_"));
         assert_eq!(TEXT_CONTENT_TYPE, "text/plain; version=0.0.4");
     }
 }

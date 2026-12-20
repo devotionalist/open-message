@@ -15,6 +15,9 @@ cargo run -p omctl -- --admin http://127.0.0.1:8080 --token "$AUTH_TOKEN" health
 cargo run -p omctl -- brokers
 cargo run -p omctl -- namespaces create public default --min-bookies 3
 cargo run -p omctl -- --metrics http://127.0.0.1:9091 metrics
+cargo run -p omctl -- tenants stats public
+cargo run -p omctl -- namespaces stats public default
+cargo run -p omctl -- topics stats public/default/orders
 # --output json is the default; non-2xx exits non-zero
 
 # K8s: port-forward Broker Admin / metrics, then run omctl
@@ -42,7 +45,7 @@ Suggested paths: `docs/zh/usage/ops/runbooks/<name>.md`.
 | [runbooks/trim-offload.md](./runbooks/trim-offload.md) | Skeleton | Trim / Offload |
 | [runbooks/backup-restore.md](./runbooks/backup-restore.md) | Skeleton | Backup/restore |
 | [runbooks/rolling-upgrade.md](./runbooks/rolling-upgrade.md) | Skeleton | Rolling upgrade |
-| [observability.md](./observability.md) | Scrape landed | Prometheus `/metrics` and alert catalog |
+| [observability.md](./observability.md) | Scrape landed | Full `/metrics` series, Grafana dashboards, and alert catalog |
 
 Raw drill output default: `tmp/ops-records/` (gitignored, not in the docs tree). Harden conclusions into the matching runbook / [observability](./observability.md).
 

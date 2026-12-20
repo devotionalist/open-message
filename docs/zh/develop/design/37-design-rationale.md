@@ -218,6 +218,14 @@
 4. **代价**：每次 Meta 调用多一次直方图观察；系列随 `op`×`code` 增加但仍低基数。  
 5. **验收**：Broker `/metrics` 列出 `om_meta_ops_total{op="cas"}` 与 `om_meta_up`；Oxia 看板用 histogram p99，而不是把 histogram 名当瞬时值。
 
+### 8.8 租户 / namespace / topic 维度监控
+
+1. **问题**：进程级 RED 看不出是哪个租户或 topic 在抖；把 topic 做成默认 `/metrics` label 会把 scrape 基数打爆。  
+2. **选型**：默认 `/metrics` 仍低基数。另开 `GET /metrics/topics`，label 只用 `tenant` / `namespace` / `topic`。Admin 补 `topics stats`、`namespaces stats`、`tenants stats`（含吞吐计数、unacked、`backlogMessages`、cursor mark、配额 backlog）。权威在 [32 §7.2](./32-operations.md)。  
+3. **放弃**：默认 scrape 带 topic；把 `ledgerId` / `subscription` 做成 Prometheus label；每 topic 直方图。  
+4. **代价**：多一个 scrape path；系列数随本机 topic 数涨。  
+5. **验收**：`:9091/metrics` 仍无 `om_topic_*`；`:9091/metrics/topics` 列出 `om_topic_produce_ok_total{tenant,namespace,topic}`；`omctl tenants stats public` 返回 namespace 汇总。
+
 ---
 
 ## 9. 相关文档

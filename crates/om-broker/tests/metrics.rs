@@ -73,6 +73,27 @@ async fn metrics_http_lists_broker_series_and_admin_hides_metrics() {
         text.contains(om_admin::prom_broker::PRODUCE_REQUESTS),
         "{text}"
     );
+    assert!(
+        !text.contains(om_admin::prom_topic::PRODUCE_OK),
+        "default /metrics must not list topic series: {text}"
+    );
+
+    let topics_url = format!("http://{metrics_addr}{}", om_admin::paths::METRICS_TOPICS);
+    let topics_body = reqwest::get(&topics_url).await.unwrap();
+    assert_eq!(topics_body.status(), reqwest::StatusCode::OK);
+    let topics_text = topics_body.text().await.unwrap();
+    assert!(
+        topics_text.contains(om_admin::prom_topic::PRODUCE_OK),
+        "{topics_text}"
+    );
+    assert!(
+        topics_text.contains(om_admin::prom_topic::BACKLOG_MESSAGES),
+        "{topics_text}"
+    );
+    assert!(
+        topics_text.contains(om_admin::prom_ns::CONSUME_BYTES),
+        "{topics_text}"
+    );
 
     let health = format!("http://{admin}{}", om_admin::paths::HEALTH);
     let mut admin_ready = false;

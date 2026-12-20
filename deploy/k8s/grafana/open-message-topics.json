@@ -1,0 +1,322 @@
+{
+  "uid": "open-message-topics",
+  "title": "open-message topics",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "tenant",
+        "type": "query",
+        "datasource": { "type": "prometheus" },
+        "query": "label_values(om_tenant_produce_ok_total, tenant)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "namespace",
+        "type": "query",
+        "datasource": { "type": "prometheus" },
+        "query": "label_values(om_ns_produce_ok_total{tenant=~\"$tenant\"}, namespace)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "topic",
+        "type": "query",
+        "datasource": { "type": "prometheus" },
+        "query": "label_values(om_topic_produce_ok_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}, topic)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 20,
+      "type": "stat",
+      "title": "Tenant produce QPS",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(om_tenant_produce_ok_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "produce", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "Tenant consume QPS",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(om_tenant_consume_messages_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "consume", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "Tenant backlog messages",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(max by (tenant) (om_tenant_backlog_messages{tenant=~\"$tenant\"}))", "legendFormat": "backlog", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Tenant unacked",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(om_tenant_unacked{tenant=~\"$tenant\"})", "legendFormat": "unacked", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 24,
+      "type": "table",
+      "title": "Tenant snapshot",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant) (om_tenant_produce_ok_total{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "A" },
+        { "expr": "sum by (tenant) (om_tenant_consume_messages_total{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "B" },
+        { "expr": "sum by (tenant) (om_tenant_produce_bytes_total{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "C" },
+        { "expr": "sum by (tenant) (om_tenant_consume_bytes_total{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "D" },
+        { "expr": "max by (tenant) (om_tenant_backlog_messages{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "E" },
+        { "expr": "sum by (tenant) (om_tenant_unacked{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "F" },
+        { "expr": "max by (tenant) (om_tenant_namespaces{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "G" },
+        { "expr": "max by (tenant) (om_tenant_topics{tenant=~\"$tenant\"})", "format": "table", "instant": true, "refId": "H" }
+      ],
+      "transformations": [
+        { "id": "merge", "options": {} },
+        { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
+          "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "produceBytes",
+          "Value #D": "consumeBytes", "Value #E": "backlogMessages", "Value #F": "unacked",
+          "Value #G": "namespaces", "Value #H": "topics"
+        } } }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 25,
+      "type": "table",
+      "title": "Namespace snapshot",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace) (om_ns_produce_ok_total{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "A" },
+        { "expr": "sum by (tenant, namespace) (om_ns_consume_messages_total{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "B" },
+        { "expr": "sum by (tenant, namespace) (om_ns_produce_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "C" },
+        { "expr": "sum by (tenant, namespace) (om_ns_consume_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "D" },
+        { "expr": "max by (tenant, namespace) (om_ns_backlog_messages{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "E" },
+        { "expr": "sum by (tenant, namespace) (om_ns_backlog_bytes{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "F" },
+        { "expr": "sum by (tenant, namespace) (om_ns_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "G" },
+        { "expr": "max by (tenant, namespace) (om_ns_topics{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "H" }
+      ],
+      "transformations": [
+        { "id": "merge", "options": {} },
+        { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
+          "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "produceBytes",
+          "Value #D": "consumeBytes", "Value #E": "backlogMessages", "Value #F": "backlogBytes",
+          "Value #G": "unacked", "Value #H": "topics"
+        } } }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 26,
+      "type": "table",
+      "title": "Topic snapshot",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_produce_ok_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_consume_messages_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "B" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_ack_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "C" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_produce_err_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "D" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_backlog_messages{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "E" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "F" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_subscriptions{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "G" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_loaded{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "H" },
+        { "expr": "min by (tenant, namespace, topic) (om_topic_ready{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "format": "table", "instant": true, "refId": "I" }
+      ],
+      "transformations": [
+        { "id": "merge", "options": {} },
+        { "id": "organize", "options": { "excludeByName": { "Time": true }, "renameByName": {
+          "Value #A": "produceOk", "Value #B": "consumeMessages", "Value #C": "ack",
+          "Value #D": "produceErr", "Value #E": "backlogMessages", "Value #F": "unacked",
+          "Value #G": "subscriptions", "Value #H": "loaded", "Value #I": "ready"
+        } } }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Tenant produce / consume QPS",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant) (rate(om_tenant_produce_ok_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "{{tenant}} produce", "refId": "A" },
+        { "expr": "sum by (tenant) (rate(om_tenant_consume_messages_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "{{tenant}} consume", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Tenant produce errors / unacked / backlog",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 30 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant) (rate(om_tenant_produce_err_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "{{tenant}} err", "refId": "A" },
+        { "expr": "sum by (tenant) (om_tenant_unacked{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}} unacked", "refId": "B" },
+        { "expr": "max by (tenant) (om_tenant_backlog_messages{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}} backlog", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Tenant produce / consume bytes / inventory",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant) (rate(om_tenant_produce_bytes_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "{{tenant}} produce B/s", "refId": "A" },
+        { "expr": "sum by (tenant) (rate(om_tenant_consume_bytes_total{tenant=~\"$tenant\"}[1m]))", "legendFormat": "{{tenant}} consume B/s", "refId": "B" },
+        { "expr": "max by (tenant) (om_tenant_namespaces{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}} namespaces", "refId": "C" },
+        { "expr": "max by (tenant) (om_tenant_topics{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}} topics", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Namespace produce / consume QPS",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace) (rate(om_ns_produce_ok_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}} produce", "refId": "A" },
+        { "expr": "sum by (tenant, namespace) (rate(om_ns_consume_messages_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}} consume", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Namespace unacked / produce errors / backlog messages",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 46 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace) (om_ns_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "legendFormat": "{{tenant}}/{{namespace}} unacked", "refId": "A" },
+        { "expr": "sum by (tenant, namespace) (rate(om_ns_produce_err_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}} err", "refId": "B" },
+        { "expr": "max by (tenant, namespace) (om_ns_backlog_messages{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "legendFormat": "{{tenant}}/{{namespace}} backlog msgs", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Namespace backlog bytes / quota / topics / consume bytes",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 46 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace) (om_ns_backlog_bytes{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "legendFormat": "{{tenant}}/{{namespace}} backlog bytes", "refId": "A" },
+        { "expr": "max by (tenant, namespace) (om_ns_backlog_limit_bytes{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "legendFormat": "{{tenant}}/{{namespace}} limit", "refId": "B" },
+        { "expr": "max by (tenant, namespace) (om_ns_topics{tenant=~\"$tenant\",namespace=~\"$namespace\"})", "legendFormat": "{{tenant}}/{{namespace}} topics", "refId": "C" },
+        { "expr": "sum by (tenant, namespace) (rate(om_ns_produce_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}} produce B/s", "refId": "D" },
+        { "expr": "sum by (tenant, namespace) (rate(om_ns_consume_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}} consume B/s", "refId": "E" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Topic produce / consume QPS",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 54 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_produce_ok_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}}/{{topic}} produce", "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_consume_messages_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{tenant}}/{{namespace}}/{{topic}} consume", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Topic errors / quota / redeliver / backlog",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 54 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_produce_err_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} produce err", "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_quota_exceeded_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} quota", "refId": "B" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_redeliver_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} redeliver", "refId": "C" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_backlog_messages{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} backlog", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Topic ack / nack / idempotent",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 62 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_ack_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} ack", "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_nack_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} nack", "refId": "B" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_idempotent_hit_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} idempotent", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Topic unacked / subscriptions / ready",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 62 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_unacked{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} unacked", "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_subscriptions{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} subs", "refId": "B" },
+        { "expr": "min by (tenant, namespace, topic) (om_topic_ready{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} ready", "refId": "C" },
+        { "expr": "max by (tenant, namespace, topic) (om_topic_loaded{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} loaded", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Topic produce / consume bytes",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 70 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_produce_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} produce B/s", "refId": "A" },
+        { "expr": "sum by (tenant, namespace, topic) (rate(om_topic_consume_bytes_total{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"}[1m]))", "legendFormat": "{{topic}} consume B/s", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Topic prefetch",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 70 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum by (tenant, namespace, topic) (om_topic_prefetch{tenant=~\"$tenant\",namespace=~\"$namespace\",topic=~\"$topic\"})", "legendFormat": "{{topic}} prefetch", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": {}, "overrides": [] }
+    }
+  ]
+}

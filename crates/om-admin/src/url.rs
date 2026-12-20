@@ -28,6 +28,16 @@ pub fn namespace(tenant: &str, ns: &str) -> String {
     fill_ns(paths::NAMESPACE, tenant, ns, "")
 }
 
+/// `/admin/v1/tenants/{tenant}/stats`.
+pub fn tenant_stats(tenant: &str) -> String {
+    paths::TENANT_STATS.replace("{tenant}", tenant)
+}
+
+/// `/admin/v1/namespaces/{tenant}/{ns}/stats`.
+pub fn namespace_stats(tenant: &str, ns: &str) -> String {
+    fill_ns(paths::NAMESPACE_STATS, tenant, ns, "")
+}
+
 /// `/admin/v1/namespaces/{tenant}/{ns}/policies`.
 pub fn namespace_policies(tenant: &str, ns: &str) -> String {
     fill_ns(paths::POLICIES, tenant, ns, "")
@@ -120,6 +130,11 @@ mod tests {
         assert_eq!(
             topic_partitions("public/default/orders"),
             "/admin/v1/topics/public/default/orders/partitions"
+        );
+        assert_eq!(tenant_stats("public"), "/admin/v1/tenants/public/stats");
+        assert_eq!(
+            namespace_stats("public", "default"),
+            "/admin/v1/namespaces/public/default/stats"
         );
         assert_eq!(
             bundle_unload("public", "default", "00000000-ffffffff"),

@@ -19,6 +19,7 @@ mod metrics;
 mod quota;
 mod server;
 mod topic;
+mod topic_meters;
 mod trim;
 
 pub use e1_policy::E1LossPolicy;

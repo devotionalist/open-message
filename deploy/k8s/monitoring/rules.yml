@@ -14,6 +14,16 @@ groups:
           summary: "Broker metrics scrape down"
           description: "Prometheus cannot scrape {{ $labels.pod }} :9091/metrics."
           runbook: "docs/zh/usage/ops/runbooks/install-deploy.md"
+      - alert: OpenMessageBrokerTopicsScrapeDown
+        expr: up{job="open-message-broker-topics"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Broker topic-dimension scrape down"
+          description: "Prometheus cannot scrape {{ $labels.pod }} :9091/metrics/topics."
+          runbook: "docs/zh/usage/ops/runbooks/install-deploy.md"
       - alert: OpenMessageBrokerNotReady
         expr: om_broker_ready == 0
         for: 2m

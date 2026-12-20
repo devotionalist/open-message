@@ -55,6 +55,12 @@ pub mod paths {
     pub const LOAD_ALERTS: &str = "/admin/v1/load/alerts";
     /// Prometheus text on the process metrics listen (`OM_METRICS_ADDR`), not Admin.
     pub const METRICS: &str = "/metrics";
+    /// Per-tenant / namespace / topic Prometheus text on the metrics listen.
+    pub const METRICS_TOPICS: &str = "/metrics/topics";
+    /// Tenant operational stats (local or cluster-merged).
+    pub const TENANT_STATS: &str = "/admin/v1/tenants/{tenant}/stats";
+    /// Namespace operational stats (local or cluster-merged).
+    pub const NAMESPACE_STATS: &str = "/admin/v1/namespaces/{tenant}/{ns}/stats";
     /// Topic admin path suffix for partition ensure.
     pub const TOPIC_PARTITIONS_SUFFIX: &str = "/partitions";
     /// Topic admin path suffix for orphan reconcile.
@@ -87,6 +93,7 @@ pub mod topic_stats {
     pub const LAST_CONFIRMED_ENTRY: &str = "lastConfirmedEntry";
     pub const LEDGERS: &str = "ledgers";
     pub const LEDGER_ID: &str = "ledgerId";
+    pub const ENTRY_ID: &str = "entryId";
     pub const ENTRIES: &str = "entries";
     pub const SIZE: &str = "size";
     pub const OFFLOADED: &str = "offloaded";
@@ -95,6 +102,40 @@ pub mod topic_stats {
     pub const STATE_LEDGER_OPENED: &str = "LedgerOpened";
     /// `state` when no open ledger.
     pub const STATE_NO_OPEN: &str = "NoOpen";
+    pub const TENANT: &str = "tenant";
+    pub const NAMESPACE: &str = "namespace";
+    pub const PRODUCE_OK: &str = "produceOk";
+    pub const PRODUCE_ERR: &str = "produceErr";
+    pub const PRODUCE_BYTES: &str = "produceBytes";
+    pub const CONSUME_MESSAGES: &str = "consumeMessages";
+    pub const CONSUME_BYTES: &str = "consumeBytes";
+    pub const ACK: &str = "ack";
+    pub const NACK: &str = "nack";
+    pub const REDELIVER: &str = "redeliver";
+    pub const IDEMPOTENT_HIT: &str = "idempotentHit";
+    pub const QUOTA_EXCEEDED: &str = "quotaExceeded";
+    pub const SUBSCRIPTIONS: &str = "subscriptions";
+    pub const UNACKED: &str = "unacked";
+    pub const PREFETCH: &str = "prefetch";
+    /// Max subscription lag in entries (Admin stats; subscription names stay nested).
+    pub const BACKLOG_MESSAGES: &str = "backlogMessages";
+    pub const MARK_DELETE: &str = "markDelete";
+    pub const INDIVIDUAL_ACKS: &str = "individualAcks";
+    pub const TOPICS: &str = "topics";
+    pub const NAMESPACES: &str = "namespaces";
+    /// Logical topic partition count on topic stats.
+    pub const PARTITIONS: &str = "partitions";
+    /// Per-physical-shard stats nested under a logical topic.
+    pub const PARTITION_STATS: &str = "partitionStats";
+    pub const TOPIC_COUNT: &str = "topicCount";
+    pub const NAMESPACE_COUNT: &str = "namespaceCount";
+    pub const BACKLOG_BYTES: &str = "backlogBytes";
+    pub const BACKLOG_LIMIT: &str = "backlogLimitBytes";
+    pub const PUBLISH_RATE_MSG: &str = "publishRateMsg";
+    pub const SCOPE: &str = "scope";
+    pub const SCOPE_LOCAL: &str = "local";
+    pub const SCOPE_CLUSTER: &str = "cluster";
+    pub const BROKERS: &str = "brokers";
 }
 
 /// Admin HTTP JSON / header / query keys (non-wire).
@@ -132,6 +173,8 @@ pub mod admin {
     pub const QUERY_AFTER: &str = "after";
     /// Query value that enables cascade delete (`?force=true`).
     pub const QUERY_TRUE: &str = "true";
+    /// `?local=true` returns only this Broker's counters (cluster fan-out hop).
+    pub const QUERY_LOCAL: &str = "local";
     /// Required confirm value for force ledger delete (design/22).
     pub const CONFIRM_DELETE: &str = "delete";
     pub const LOADED: &str = "loaded";
