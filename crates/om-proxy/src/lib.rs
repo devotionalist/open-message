@@ -140,6 +140,11 @@ impl LookupCache {
             n.notify_waiters();
         }
     }
+
+    /// Number of cached topic → Owner entries (may include expired rows until next get).
+    fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
 }
 
 type SharedWrite = Arc<Mutex<OwnedWriteHalf>>;
@@ -298,10 +303,17 @@ impl Proxy {
 
     /// Purpose: Encode Prometheus text for `GET /metrics`.
     ///
-    /// Steps: snapshot live client sessions → [`ProxyMetrics::encode`].
+    /// Steps: snapshot live client sessions / roster / lookup cache → [`ProxyMetrics::encode`].
     pub fn metrics_text(&self) -> anyhow::Result<String> {
+        let (producers, consumers) = self.metrics.live_clients();
         self.metrics
-            .encode(self.active.load(Ordering::Relaxed) as i64)
+            .encode(crate::metrics::ProxyGaugeSnapshot {
+                connections: self.active.load(Ordering::Relaxed) as i64,
+                producers,
+                consumers,
+                roster: self.roster.snapshot().len() as i64,
+                lookup_cache: self.lookup.len() as i64,
+            })
             .map_err(|e| anyhow::anyhow!(e))
     }
 
@@ -531,7 +543,9 @@ impl Proxy {
         let session = async {
             loop {
                 let fr = read_raw_frame(&mut cr).await?;
-                match fr.header.type_.as_str() {
+                let op = fr.header.type_.clone();
+                let started = Instant::now();
+                match op.as_str() {
                     types::LOOKUP => self.handle_lookup(&fr, &boot_w, &client_w).await?,
                     types::PRODUCER => {
                         self.handle_producer(&fr, &connect_body, &client_w, &owners, &maps)
@@ -579,9 +593,17 @@ impl Proxy {
                     }
                     _ => write_locked(&boot_w, &fr.raw).await?,
                 }
+                self.metrics.observe_request(&op, started.elapsed());
             }
         };
         let out = session.await;
+        {
+            let m = maps.lock().await;
+            let producers = (m.logical_producers.len() + m.producers.len()) as i64;
+            let consumers = (m.logical_consumers.len() + m.consumers.len()) as i64;
+            self.metrics.producer_close_n(producers);
+            self.metrics.consumer_close_n(consumers);
+        }
         // Drop Owner TCP promptly so Exclusive consumers release before client reconnects.
         owners.lock().await.clear();
         out
@@ -667,6 +689,7 @@ impl Proxy {
         });
         if client_pid != 0 {
             maps.lock().await.logical_producers.insert(client_pid, lp);
+            self.metrics.producer_open();
         }
 
         let mut ok_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
@@ -749,6 +772,7 @@ impl Proxy {
                 .await
                 .logical_consumers
                 .insert(client_cid, Arc::clone(&lc));
+            self.metrics.consumer_open();
         }
 
         let mut ok_body = fr.header.body.clone().unwrap_or_else(|| json!({}));
@@ -791,6 +815,9 @@ impl Proxy {
             let physical_url = m.producers.remove(&pid);
             (logical, physical_url)
         };
+        if logical.is_some() || physical_url.is_some() {
+            self.metrics.producer_close_n(1);
+        }
         if let Some(lp) = logical {
             let parts: Vec<(String, u64)> = lp
                 .partitions
@@ -849,6 +876,9 @@ impl Proxy {
             let physical_url = m.consumers.remove(&cid);
             (logical, physical_url)
         };
+        if logical.is_some() || physical_url.is_some() {
+            self.metrics.consumer_close_n(1);
+        }
         if let Some(lc) = logical {
             let parts: Vec<(String, u64)> = lc
                 .partitions
@@ -1415,11 +1445,13 @@ impl Proxy {
                     types::PRODUCER_SUCCESS => {
                         if let Some(pid) = body_u64(&fr.header.body, fields::PRODUCER_ID) {
                             maps_c.lock().await.producers.insert(pid, url_owned.clone());
+                            proxy.metrics.producer_open();
                         }
                     }
                     types::SUBSCRIBE_SUCCESS => {
                         if let Some(cid) = body_u64(&fr.header.body, fields::CONSUMER_ID) {
                             maps_c.lock().await.consumers.insert(cid, url_owned.clone());
+                            proxy.metrics.consumer_open();
                         }
                     }
                     types::MESSAGE => {

@@ -17,7 +17,7 @@ Series names follow the Prometheus constants in `crates/om-admin`.
 
 `omctl stats` still reads `/admin/v1/stats` JSON. `omctl metrics` prints Broker `/metrics` text from `--metrics` / `OM_METRICS_URL` (default `http://127.0.0.1:9091`). Admin `:8080` does not serve `/metrics`.
 
-K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:9091` / `:9090` and the existing OL bookie `:3182` and AR `:3183`.
+K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Operator applies `kubectl apply -k deploy/k8s/monitoring` to scrape OM `:9091` / `:9090` and the existing OL bookie `:3182` and AR `:3183`. Grafana dashboard JSON lives in `deploy/k8s/grafana/` (overview, Broker, Proxy, open-ledger, Oxia).
 
 ## 2. Metrics (minimum set)
 
@@ -39,7 +39,15 @@ K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations. Prometheus Op
 | `om_create_refused_total` | counter | yes | bookie-down |
 | `om_proxy_connections` | gauge | capacity | scale-out |
 | `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | yes | owner-crash |
+| `om_proxy_requests_total{op=}` / `om_proxy_request_latency_seconds{op=}` | counter / histogram | p99 | — |
+| `om_proxy_producers` / `om_proxy_consumers` / `om_proxy_roster_brokers` | gauge | — | — |
+| `om_broker_connections` / `om_broker_producers` / `om_broker_consumers` | gauge | capacity | scale-out |
+| `om_wire_requests_total{op=}` | counter | — | — |
+| `om_ack_total` / `om_nack_total` / `om_redeliver_total` | counter | redelivery | — |
+| `om_produce_bytes_total` / `om_consume_bytes_total` | counter | — | — |
 | `openledger_ar_underreplicated_seen` | gauge | yes (`max()`) | bookie-down |
+| `openledger_bookie_rpc_total{method,result}` / `openledger_bookie_rpc_duration_seconds` | counter / histogram | p99 | bookie-down |
+| `openledger_ar_tasks_*` / `openledger_ar_copy_*` | counter | repair stuck | bookie-down |
 
 Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`.
 

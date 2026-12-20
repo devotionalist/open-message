@@ -2173,6 +2173,7 @@ impl Broker {
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
+        self.metrics.produce_bytes(stored.len() as u64);
         Ok((lid, eid))
     }
 
@@ -2289,6 +2290,8 @@ impl Broker {
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
+        self.metrics.produce_bytes(packed.len() as u64);
+        self.metrics.batch_send();
         Ok((lid, eid))
     }
 
@@ -2414,6 +2417,7 @@ impl Broker {
     pub fn metrics_text(&self) -> anyhow::Result<String> {
         let status = self.status.lock().clone();
         let pool = self.ol.bookie_pool_stats();
+        let (connections, producers, consumers) = self.metrics.live_sessions();
         self.metrics
             .sync_orphan_marked(self.orphan_marked.load(Ordering::Relaxed));
         self.metrics.sync_trim_roll(
@@ -2423,8 +2427,13 @@ impl Broker {
         self.metrics
             .encode(GaugeSnapshot {
                 ready: status == status::SERVING,
+                draining: status == status::DRAINING,
                 owned: self.owned.lock().len() as i64,
                 topics: self.topics.lock().len() as i64,
+                connections,
+                producers,
+                consumers,
+                inflight_produce: self.inflight.load(Ordering::Relaxed),
                 bookie_known: pool.known as i64,
                 bookie_writable: pool.writable as i64,
                 bookie_highwater: pool.writable_highwater as i64,
@@ -2485,6 +2494,7 @@ impl Broker {
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
         let mut sess = ConnSession::new(w);
+        self.metrics.conn_open();
         let result = async {
             loop {
                 let fr = read_frame(&mut r).await?;
@@ -2492,7 +2502,12 @@ impl Broker {
             }
         }
         .await;
+        let leftover_producers = sess.producers.len() as i64;
+        let leftover_consumers = sess.consumers.len() as i64;
         self.detach_conn_consumers(&mut sess);
+        self.metrics.producer_close_n(leftover_producers);
+        self.metrics.consumer_close_n(leftover_consumers);
+        self.metrics.conn_close();
         result
     }
 
@@ -2504,6 +2519,7 @@ impl Broker {
         sess: &mut ConnSession,
         fr: Frame,
     ) -> anyhow::Result<()> {
+        self.metrics.wire_request(&fr.header.type_);
         match fr.header.type_.as_str() {
             types::CONNECT => self.on_connect(sess, &fr).await,
             types::PING => self.on_ping(sess, &fr).await,
@@ -2639,6 +2655,7 @@ impl Broker {
                     .insert(pid, (topic.into(), name.into(), idem));
                 // Record the producer id.
                 sess.note_producer_id(pid);
+                self.metrics.producer_open();
             }
         }
 
@@ -2897,6 +2914,7 @@ impl Broker {
                     .insert(cid, (topic.into(), sub.to_string(), Arc::clone(&cs)));
                 // Record the consumer id.
                 sess.note_consumer_id(cid);
+                self.metrics.consumer_open();
                 let write = Arc::clone(&sess.write);
                 let metrics_broker = Arc::clone(self);
                 // Start writing messages to the consumer.
@@ -2917,7 +2935,9 @@ impl Broker {
                         let header = wire_reply(types::MESSAGE, 0, None, Some(body));
                         let mut w = write.lock().await;
                         if write_frame(&mut *w, &header, &d.payload).await.is_ok() {
-                            metrics_broker.metrics.consume_message();
+                            metrics_broker
+                                .metrics
+                                .consume_message(d.payload.len() as u64, d.redelivery);
                         }
                     }
                 });
@@ -2967,6 +2987,7 @@ impl Broker {
     /// Overflow is **not** written to a DLQ topic; an enabled client SDK does that using
     /// `Message.redelivery`.
     async fn on_nack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        self.metrics.nack();
         let body = frame_body(fr);
         let cid = body_u64(&body, fields::CONSUMER_ID);
         let Some((topic, sub, _cs)) = sess.consumers.get(&cid).cloned() else {
@@ -3017,6 +3038,7 @@ impl Broker {
     /// 4. Reply `AckResponse` only when `request_id != 0` (fire-and-forget acks skip the reply
     ///    so the client does not decode a useless twin frame per message).
     async fn on_ack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
+        self.metrics.ack();
         let body = frame_body(fr);
         let cid = body_u64(&body, fields::CONSUMER_ID);
 
@@ -3076,7 +3098,9 @@ impl Broker {
         fr: &Frame,
     ) -> anyhow::Result<()> {
         let pid = body_u64(&frame_body(fr), fields::PRODUCER_ID);
-        sess.producers.remove(&pid);
+        if sess.producers.remove(&pid).is_some() {
+            self.metrics.producer_close_n(1);
+        }
         sess.write_header(&wire_reply(
             types::CLOSE_PRODUCER_SUCCESS,
             fr.header.request_id,
@@ -3102,6 +3126,7 @@ impl Broker {
     ) -> anyhow::Result<()> {
         let cid = body_u64(&frame_body(fr), fields::CONSUMER_ID);
         if let Some((topic, sub, cs)) = sess.consumers.remove(&cid) {
+            self.metrics.consumer_close_n(1);
             if let Ok(tn) = TopicName::parse(&topic) {
                 let key = tn.as_str();
                 if let Some(rt) = self.topics.lock().get(&key).cloned() {

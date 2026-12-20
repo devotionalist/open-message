@@ -23,6 +23,8 @@ pub mod labels {
     pub const CODE: &str = "code";
     /// Why a bundle/topic load ran (`load`).
     pub const REASON: &str = "reason";
+    /// OM wire `Header.type` (`Send`, `Ack`, `Subscribe`, …). Low cardinality.
+    pub const OP: &str = "op";
 }
 
 /// Reason label values.
@@ -61,6 +63,18 @@ pub mod broker {
     pub const CURSOR_PENDING: &str = "om_cursor_flush_pending";
     pub const CURSOR_CAS_CONFLICT: &str = "om_cursor_cas_conflict_total";
     pub const LOAD_DENSITY_ALERT: &str = "om_load_density_alert";
+    pub const CONNECTIONS: &str = "om_broker_connections";
+    pub const PRODUCERS: &str = "om_broker_producers";
+    pub const CONSUMERS: &str = "om_broker_consumers";
+    pub const INFLIGHT_PRODUCE: &str = "om_broker_inflight_produce";
+    pub const DRAINING: &str = "om_broker_draining";
+    pub const WIRE_REQUESTS: &str = "om_wire_requests_total";
+    pub const PRODUCE_BYTES: &str = "om_produce_bytes_total";
+    pub const CONSUME_BYTES: &str = "om_consume_bytes_total";
+    pub const ACKS: &str = "om_ack_total";
+    pub const NACKS: &str = "om_nack_total";
+    pub const REDELIVER: &str = "om_redeliver_total";
+    pub const BATCH_SEND: &str = "om_batch_send_total";
 }
 
 /// Proxy `/metrics` series (design/32 §7.2).
@@ -73,6 +87,12 @@ pub mod proxy {
     pub const ROSTER_REFRESH_FAIL: &str = "om_proxy_roster_refresh_fail_total";
     pub const PARTITION_PROBE_FAIL: &str = "om_proxy_partition_probe_fail_total";
     pub const FORWARD_LATENCY: &str = "om_proxy_forward_latency_seconds";
+    pub const REQUESTS: &str = "om_proxy_requests_total";
+    pub const REQUEST_LATENCY: &str = "om_proxy_request_latency_seconds";
+    pub const PRODUCERS: &str = "om_proxy_producers";
+    pub const CONSUMERS: &str = "om_proxy_consumers";
+    pub const ROSTER: &str = "om_proxy_roster_brokers";
+    pub const LOOKUP_CACHE: &str = "om_proxy_lookup_cache_entries";
 }
 
 #[cfg(test)]

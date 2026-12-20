@@ -5,11 +5,12 @@
 
 use om_admin::prom_broker as names;
 use om_admin::{labels, reason};
-use om_wire::err;
+use om_wire::{err, types};
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
     TextEncoder,
 };
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Latency buckets covering sub-millisecond produce through multi-second failover.
@@ -17,11 +18,32 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Wire ops pre-touched so a scrape lists them at 0.
+const WIRE_OPS: &[&str] = &[
+    types::CONNECT,
+    types::PING,
+    types::LOOKUP,
+    types::PRODUCER,
+    types::SEND,
+    types::BATCH_SEND,
+    types::SUBSCRIBE,
+    types::FLOW,
+    types::ACK,
+    types::NACK,
+    types::CLOSE_PRODUCER,
+    types::CLOSE_CONSUMER,
+];
+
 /// Live gauges sampled once per scrape.
 pub struct GaugeSnapshot {
     pub ready: bool,
+    pub draining: bool,
     pub owned: i64,
     pub topics: i64,
+    pub connections: i64,
+    pub producers: i64,
+    pub consumers: i64,
+    pub inflight_produce: i64,
     pub bookie_known: i64,
     pub bookie_writable: i64,
     pub bookie_highwater: i64,
@@ -39,12 +61,24 @@ pub struct BrokerMetrics {
     registry: Registry,
     up: IntGauge,
     ready: IntGauge,
+    draining: IntGauge,
     owned: IntGauge,
     topics: IntGauge,
+    connections: IntGauge,
+    producers: IntGauge,
+    consumers: IntGauge,
+    inflight_produce: IntGauge,
     produce_requests: IntCounter,
     produce_errors: IntCounterVec,
     produce_latency: Histogram,
+    produce_bytes: IntCounter,
     consume_messages: IntCounter,
+    consume_bytes: IntCounter,
+    acks: IntCounter,
+    nacks: IntCounter,
+    redeliver: IntCounter,
+    batch_send: IntCounter,
+    wire_requests: IntCounterVec,
     not_owner: IntCounter,
     fenced: IntCounter,
     quota_exceeded: IntCounter,
@@ -65,10 +99,13 @@ pub struct BrokerMetrics {
     cursor_pending: IntGauge,
     cursor_cas_conflict: IntCounter,
     density_alert: IntGauge,
-    last_create_refused: std::sync::atomic::AtomicU64,
-    last_fenced: std::sync::atomic::AtomicU64,
-    last_ol_append_errors: std::sync::atomic::AtomicU64,
-    last_cursor_cas: std::sync::atomic::AtomicU64,
+    live_connections: AtomicI64,
+    live_producers: AtomicI64,
+    live_consumers: AtomicI64,
+    last_create_refused: AtomicU64,
+    last_fenced: AtomicU64,
+    last_ol_append_errors: AtomicU64,
+    last_cursor_cas: AtomicU64,
 }
 
 impl BrokerMetrics {
@@ -76,7 +113,7 @@ impl BrokerMetrics {
     ///
     /// Steps:
     /// 1. Create counters, gauges, and latency histograms with `om_*` names.
-    /// 2. Pre-touch known produce error `code` labels so a scrape lists them at 0.
+    /// 2. Pre-touch known produce error `code` labels and wire `op` labels at 0.
     /// 3. Register every collector; panic only if the process registers a duplicate name.
     pub fn new() -> Self {
         let registry = Registry::new();
@@ -100,13 +137,37 @@ impl BrokerMetrics {
         )
         .expect("failover");
         failover.with_label_values(&[reason::LOAD]);
+        let wire_requests = IntCounterVec::new(
+            Opts::new(
+                names::WIRE_REQUESTS,
+                "OM wire frames received by Header.type",
+            ),
+            &[labels::OP],
+        )
+        .expect("wire_requests");
+        for op in WIRE_OPS {
+            wire_requests.with_label_values(&[op]);
+        }
 
         let m = Self {
             registry: registry.clone(),
             up: IntGauge::new(names::UP, "1 while the Broker process serves /metrics").expect("up"),
             ready: IntGauge::new(names::READY, "1 when Broker status is Serving").expect("ready"),
+            draining: IntGauge::new(names::DRAINING, "1 when Broker status is Draining")
+                .expect("draining"),
             owned: IntGauge::new(names::OWNED_BUNDLES, "Owned namespace bundles").expect("owned"),
             topics: IntGauge::new(names::TOPICS, "Locally loaded topics").expect("topics"),
+            connections: IntGauge::new(names::CONNECTIONS, "Live data-plane TCP sessions")
+                .expect("connections"),
+            producers: IntGauge::new(names::PRODUCERS, "Open producers on this Broker")
+                .expect("producers"),
+            consumers: IntGauge::new(names::CONSUMERS, "Open consumers on this Broker")
+                .expect("consumers"),
+            inflight_produce: IntGauge::new(
+                names::INFLIGHT_PRODUCE,
+                "Produce calls currently in flight",
+            )
+            .expect("inflight"),
             produce_requests: IntCounter::new(
                 names::PRODUCE_REQUESTS,
                 "Produce attempts that reached the owner path",
@@ -118,11 +179,31 @@ impl BrokerMetrics {
                     .buckets(LATENCY_BUCKETS.to_vec()),
             )
             .expect("produce_latency"),
+            produce_bytes: IntCounter::new(names::PRODUCE_BYTES, "Produce payload bytes accepted")
+                .expect("produce_bytes"),
             consume_messages: IntCounter::new(
                 names::CONSUME_MESSAGES,
                 "Message frames written to consumers",
             )
             .expect("consume"),
+            consume_bytes: IntCounter::new(
+                names::CONSUME_BYTES,
+                "Message payload bytes written to consumers",
+            )
+            .expect("consume_bytes"),
+            acks: IntCounter::new(names::ACKS, "Ack frames handled").expect("acks"),
+            nacks: IntCounter::new(names::NACKS, "Nack frames handled").expect("nacks"),
+            redeliver: IntCounter::new(
+                names::REDELIVER,
+                "Message frames delivered with redelivery>0",
+            )
+            .expect("redeliver"),
+            batch_send: IntCounter::new(
+                names::BATCH_SEND,
+                "BatchSend frames accepted onto produce",
+            )
+            .expect("batch"),
+            wire_requests,
             not_owner: IntCounter::new(names::NOT_OWNER, "Ensure-owner NotOwner outcomes")
                 .expect("not_owner"),
             fenced: IntCounter::new(names::FENCED, "OL Fenced observations").expect("fenced"),
@@ -191,20 +272,72 @@ impl BrokerMetrics {
                 "1 when this Broker has recorded a density alert",
             )
             .expect("density"),
-            last_create_refused: std::sync::atomic::AtomicU64::new(0),
-            last_fenced: std::sync::atomic::AtomicU64::new(0),
-            last_ol_append_errors: std::sync::atomic::AtomicU64::new(0),
-            last_cursor_cas: std::sync::atomic::AtomicU64::new(0),
+            live_connections: AtomicI64::new(0),
+            live_producers: AtomicI64::new(0),
+            live_consumers: AtomicI64::new(0),
+            last_create_refused: AtomicU64::new(0),
+            last_fenced: AtomicU64::new(0),
+            last_ol_append_errors: AtomicU64::new(0),
+            last_cursor_cas: AtomicU64::new(0),
         };
         m.up.set(1);
         register(&registry, &m);
         m
     }
 
-    /// Record a successful produce and its latency.
+    /// Count one accepted data-plane TCP session.
+    pub fn conn_open(&self) {
+        self.live_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one ended data-plane TCP session.
+    pub fn conn_close(&self) {
+        self.live_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Count one newly opened producer.
+    pub fn producer_open(&self) {
+        self.live_producers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drop `n` producers from the live gauge (close or disconnect).
+    pub fn producer_close_n(&self, n: i64) {
+        if n > 0 {
+            self.live_producers.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one newly opened consumer.
+    pub fn consumer_open(&self) {
+        self.live_consumers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drop `n` consumers from the live gauge (close or disconnect).
+    pub fn consumer_close_n(&self, n: i64) {
+        if n > 0 {
+            self.live_consumers.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one received wire frame by `Header.type`.
+    pub fn wire_request(&self, op: &str) {
+        self.wire_requests.with_label_values(&[op]).inc();
+    }
+
+    /// Record a successful produce and its latency / payload bytes.
     pub fn produce_ok(&self, elapsed: Duration) {
         self.produce_requests.inc();
         self.produce_latency.observe(elapsed.as_secs_f64());
+    }
+
+    /// Add accepted produce payload bytes.
+    pub fn produce_bytes(&self, n: u64) {
+        self.produce_bytes.inc_by(n);
+    }
+
+    /// Count one BatchSend that entered the produce path.
+    pub fn batch_send(&self) {
+        self.batch_send.inc();
     }
 
     /// Record a failed produce, its wire code, and latency.
@@ -219,9 +352,25 @@ impl BrokerMetrics {
         }
     }
 
-    /// Count one Message frame written to a consumer.
-    pub fn consume_message(&self) {
+    /// Count one Message frame written to a consumer, plus payload bytes.
+    ///
+    /// `redelivery > 0` also increments `om_redeliver_total`.
+    pub fn consume_message(&self, bytes: u64, redelivery: u32) {
         self.consume_messages.inc();
+        self.consume_bytes.inc_by(bytes);
+        if redelivery > 0 {
+            self.redeliver.inc();
+        }
+    }
+
+    /// Count one Ack frame.
+    pub fn ack(&self) {
+        self.acks.inc();
+    }
+
+    /// Count one Nack frame that reached a live consumer.
+    pub fn nack(&self) {
+        self.nacks.inc();
     }
 
     /// Count an ensure-owner NotOwner outcome.
@@ -255,15 +404,20 @@ impl BrokerMetrics {
     /// Purpose: Refresh gauges from a live snapshot and encode Prometheus text.
     ///
     /// Steps:
-    /// 1. Set up/ready/owned/topics/bookie/cursor/density gauges from `snap`.
+    /// 1. Set up/ready/owned/topics/session/bookie/cursor/density gauges from `snap`.
     /// 2. Advance Create-refused / Fenced / OL-append-error counters by the delta
     ///    since the previous scrape so OL atomics stay the source of truth.
     /// 3. Encode `registry.gather()` with the Prometheus text encoder.
     pub fn encode(&self, snap: GaugeSnapshot) -> Result<String, prometheus::Error> {
         self.up.set(1);
         self.ready.set(if snap.ready { 1 } else { 0 });
+        self.draining.set(if snap.draining { 1 } else { 0 });
         self.owned.set(snap.owned);
         self.topics.set(snap.topics);
+        self.connections.set(snap.connections);
+        self.producers.set(snap.producers);
+        self.consumers.set(snap.consumers);
+        self.inflight_produce.set(snap.inflight_produce);
         self.bookie_known.set(snap.bookie_known);
         self.bookie_writable.set(snap.bookie_writable);
         self.bookie_highwater.set(snap.bookie_highwater);
@@ -291,11 +445,20 @@ impl BrokerMetrics {
         TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
+
+    /// Live connection / producer / consumer counts for scrape.
+    pub fn live_sessions(&self) -> (i64, i64, i64) {
+        (
+            self.live_connections.load(Ordering::Relaxed),
+            self.live_producers.load(Ordering::Relaxed),
+            self.live_consumers.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// Advance `counter` by `now - last` when the source total grew.
-fn bump_counter(counter: &IntCounter, last: &std::sync::atomic::AtomicU64, now: u64) {
-    let prev = last.swap(now, std::sync::atomic::Ordering::Relaxed);
+fn bump_counter(counter: &IntCounter, last: &AtomicU64, now: u64) {
+    let prev = last.swap(now, Ordering::Relaxed);
     if now > prev {
         counter.inc_by(now - prev);
     }
@@ -308,10 +471,25 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .register(Box::new(m.ready.clone()))
         .expect("register");
     registry
+        .register(Box::new(m.draining.clone()))
+        .expect("register");
+    registry
         .register(Box::new(m.owned.clone()))
         .expect("register");
     registry
         .register(Box::new(m.topics.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.connections.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.producers.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.consumers.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.inflight_produce.clone()))
         .expect("register");
     registry
         .register(Box::new(m.produce_requests.clone()))
@@ -323,7 +501,28 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .register(Box::new(m.produce_latency.clone()))
         .expect("register");
     registry
+        .register(Box::new(m.produce_bytes.clone()))
+        .expect("register");
+    registry
         .register(Box::new(m.consume_messages.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.consume_bytes.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.acks.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.nacks.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.redeliver.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.batch_send.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.wire_requests.clone()))
         .expect("register");
     registry
         .register(Box::new(m.not_owner.clone()))
@@ -418,8 +617,13 @@ mod tests {
     fn empty_snap() -> GaugeSnapshot {
         GaugeSnapshot {
             ready: true,
+            draining: false,
             owned: 0,
             topics: 0,
+            connections: 0,
+            producers: 0,
+            consumers: 0,
+            inflight_produce: 0,
             bookie_known: 0,
             bookie_writable: 0,
             bookie_highwater: 0,
@@ -440,11 +644,15 @@ mod tests {
         m.produce_err(err::QUOTA_EXCEEDED, Duration::from_millis(1));
         m.observe_load(Duration::from_millis(12));
         m.lease_renew_fail();
+        m.wire_request(types::SEND);
+        m.ack();
         let text = m.encode(empty_snap()).expect("encode");
         assert!(text.contains(names::PRODUCE_REQUESTS));
         assert!(text.contains(names::PRODUCE_LATENCY));
         assert!(text.contains(names::FAILOVER_DURATION));
         assert!(text.contains(names::LEASE_RENEW_FAIL));
+        assert!(text.contains(names::WIRE_REQUESTS));
+        assert!(text.contains(names::ACKS));
         assert!(text.contains(&format!(
             "{}{{{}=\"{}\"}}",
             names::PRODUCE_ERRORS,

@@ -1,0 +1,370 @@
+{
+  "uid": "openledger",
+  "title": "open-ledger",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Alive / writable / under-replicated",
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "count(openledger_ar_registry_registered == 1)",
+          "legendFormat": "alive",
+          "refId": "A"
+        },
+        {
+          "expr": "count(openledger_ar_bookie_writable == 1)",
+          "legendFormat": "writable",
+          "refId": "B"
+        },
+        {
+          "expr": "max(openledger_ar_underreplicated_seen)",
+          "legendFormat": "underreplicated",
+          "refId": "C"
+        },
+        {
+          "expr": "max(openledger_ar_auditor_leader)",
+          "legendFormat": "auditor leader",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Bookie RPC QPS by method",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (pod, method) (rate(openledger_bookie_rpc_total[1m]))",
+          "legendFormat": "{{pod}} {{method}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Bookie RPC p99 by method",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, method) (rate(openledger_bookie_rpc_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{method}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Bookie RPC errors",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (method, error_kind) (rate(openledger_bookie_rpc_errors_total[1m]))",
+          "legendFormat": "{{method}} {{error_kind}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (method, result) (rate(openledger_bookie_rpc_total{result!=\"ok\"}[1m]))",
+          "legendFormat": "{{method}} {{result}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "RPC bytes / s",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (pod, method, direction) (rate(openledger_bookie_rpc_bytes_total[1m]))",
+          "legendFormat": "{{pod}} {{method}} {{direction}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Journal / disk / ledgers / fenced",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "openledger_bookie_journal_bytes",
+          "legendFormat": "{{pod}} journal",
+          "refId": "A"
+        },
+        {
+          "expr": "openledger_bookie_checkpoint_disk_bytes",
+          "legendFormat": "{{pod}} checkpoint disk",
+          "refId": "B"
+        },
+        {
+          "expr": "openledger_bookie_ledgers",
+          "legendFormat": "{{pod}} ledgers",
+          "refId": "C"
+        },
+        {
+          "expr": "openledger_bookie_fenced_ledgers",
+          "legendFormat": "{{pod}} fenced",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Force / hydrate / checkpoint writes",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "rate(openledger_bookie_journal_force_total[1m])",
+          "legendFormat": "{{pod}} journal force",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(openledger_bookie_entries_force_total[1m])",
+          "legendFormat": "{{pod}} entries force",
+          "refId": "B"
+        },
+        {
+          "expr": "openledger_bookie_journal_force_waiters_sum",
+          "legendFormat": "{{pod}} journal waiters",
+          "refId": "C"
+        },
+        {
+          "expr": "openledger_bookie_entries_force_waiters_sum",
+          "legendFormat": "{{pod}} entries waiters",
+          "refId": "D"
+        },
+        {
+          "expr": "rate(openledger_bookie_hydrate_total[1m])",
+          "legendFormat": "{{pod}} hydrate",
+          "refId": "E"
+        },
+        {
+          "expr": "rate(openledger_bookie_checkpoint_writes_total[1m])",
+          "legendFormat": "{{pod}} ckpt writes",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "AR worker / copy",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(openledger_ar_copy_entries_total[1m]))",
+          "legendFormat": "copy entries",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_copy_bytes_total[1m]))",
+          "legendFormat": "copy bytes",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_tasks_enqueued_total[1m]))",
+          "legendFormat": "enqueued",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_worker_ready_tasks_total[1m]))",
+          "legendFormat": "ready",
+          "refId": "D"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_tasks_completed_total[1m]))",
+          "legendFormat": "completed",
+          "refId": "E"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_tasks_failed_total[1m]))",
+          "legendFormat": "failed",
+          "refId": "F"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_tasks_incomplete_total[1m]))",
+          "legendFormat": "incomplete",
+          "refId": "G"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "AR contention / heartbeat",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (pod, result) (rate(openledger_ar_registry_heartbeat_total[1m]))",
+          "legendFormat": "{{pod}} hb {{result}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_worker_lock_busy_total[1m]))",
+          "legendFormat": "lock busy",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_budget_hits_total[1m]))",
+          "legendFormat": "budget hits",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_cas_conflicts_total[1m]))",
+          "legendFormat": "cas conflict",
+          "refId": "D"
+        },
+        {
+          "expr": "sum(rate(openledger_ar_worker_waiting_not_before_total[1m]))",
+          "legendFormat": "wait not_before",
+          "refId": "E"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(openledger_ar_task_duration_seconds_bucket[5m])))",
+          "legendFormat": "task p99",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    }
+  ]
+}

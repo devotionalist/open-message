@@ -1,0 +1,167 @@
+{
+  "uid": "open-message-proxy",
+  "title": "open-message proxy",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Up / connections / roster",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "om_proxy_up",
+          "legendFormat": "{{pod}} up",
+          "refId": "A"
+        },
+        {
+          "expr": "om_proxy_connections",
+          "legendFormat": "{{pod}} conn",
+          "refId": "B"
+        },
+        {
+          "expr": "om_proxy_producers",
+          "legendFormat": "{{pod}} prod",
+          "refId": "C"
+        },
+        {
+          "expr": "om_proxy_consumers",
+          "legendFormat": "{{pod}} cons",
+          "refId": "D"
+        },
+        {
+          "expr": "om_proxy_roster_brokers",
+          "legendFormat": "{{pod}} roster",
+          "refId": "E"
+        },
+        {
+          "expr": "om_proxy_lookup_cache_entries",
+          "legendFormat": "{{pod}} lookup cache",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Client QPS by op",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (op) (rate(om_proxy_requests_total[1m]))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Client p99 by op",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, op) (rate(om_proxy_request_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Forward p99 / errors",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(om_proxy_forward_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{pod}} forward",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_proxy_lookup_refresh_total[1m]))",
+          "legendFormat": "lookup refresh",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_proxy_lookup_fail_total[1m]))",
+          "legendFormat": "lookup fail",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_proxy_upstream_errors_total[1m]))",
+          "legendFormat": "upstream",
+          "refId": "D"
+        },
+        {
+          "expr": "sum(rate(om_proxy_roster_refresh_fail_total[1m]))",
+          "legendFormat": "roster fail",
+          "refId": "E"
+        },
+        {
+          "expr": "sum(rate(om_proxy_partition_probe_fail_total[1m]))",
+          "legendFormat": "partition probe",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    }
+  ]
+}

@@ -202,6 +202,14 @@
 4. **代价**：Broker 多一个端口、Service 口与 NetworkPolicy；`omctl metrics` 改打 `--metrics` / `OM_METRICS_URL`。
 5. **验收**：`:9091` 的 `/metrics` 列出 Broker 系列；Admin `:8080/metrics` 为 404；`OM_METRICS_ADDR` 为空则关闭监听。
 
+### 8.6 按线协议 `op` 拆监控点
+
+1. **问题**：只看 produce QPS / Lookup 失败时，值班分不清是 Send、Ack、Subscribe 还是 Flow 在抖，Proxy 与 Broker 也对不齐。  
+2. **选型**：Broker `om_wire_requests_total{op}`、Proxy `om_proxy_requests_total{op}` 与按 `op` 的延迟；`op` 取值仅限线协议 `Header.type`。会话 gauge 报连接 / producer / consumer。权威在 [32 §7.2](./32-operations.md)。  
+3. **放弃**：把 `topic` / `subscription` 做成默认 label；只保留 produce 总量。  
+4. **代价**：系列数随协议操作增加，但仍是低基数。  
+5. **验收**：Broker `/metrics` 列出 `om_wire_requests_total{op="Send"}` 等；Proxy 列出 `om_proxy_requests_total`；Grafana 分 Broker / Proxy / open-ledger 看板。
+
 ---
 
 ## 9. 相关文档

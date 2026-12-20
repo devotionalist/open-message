@@ -17,7 +17,7 @@
 
 `omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 从 `--metrics` / `OM_METRICS_URL`（默认 `http://127.0.0.1:9091`）打印 Broker `/metrics` 文本。Admin `:8080` 不提供 `/metrics`。
 
-K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:9091` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。
+K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:9091` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。Grafana 看板 JSON 在 `deploy/k8s/grafana/`（总览、Broker、Proxy、open-ledger、Oxia）。
 
 ## 2. 指标（最低集）
 
@@ -39,7 +39,15 @@ K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator
 | `om_create_refused_total` | counter | 是 | bookie-down |
 | `om_proxy_connections` | gauge | 容量 | scale-out |
 | `om_proxy_lookup_refresh_total` / `om_proxy_upstream_errors_total` | counter | 是 | owner-crash |
+| `om_proxy_requests_total{op=}` / `om_proxy_request_latency_seconds{op=}` | counter / histogram | p99 | — |
+| `om_proxy_producers` / `om_proxy_consumers` / `om_proxy_roster_brokers` | gauge | — | — |
+| `om_broker_connections` / `om_broker_producers` / `om_broker_consumers` | gauge | 容量 | scale-out |
+| `om_wire_requests_total{op=}` | counter | — | — |
+| `om_ack_total` / `om_nack_total` / `om_redeliver_total` | counter | 重投 | — |
+| `om_produce_bytes_total` / `om_consume_bytes_total` | counter | — | — |
 | `openledger_ar_underreplicated_seen` | gauge | 是（`max()`） | bookie-down |
+| `openledger_bookie_rpc_total{method,result}` / `openledger_bookie_rpc_duration_seconds` | counter / histogram | p99 | bookie-down |
+| `openledger_ar_tasks_*` / `openledger_ar_copy_*` | counter | 修复卡住 | bookie-down |
 
 对账任务落地前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。
 

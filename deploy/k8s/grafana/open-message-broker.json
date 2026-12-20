@@ -1,0 +1,351 @@
+{
+  "uid": "open-message-broker",
+  "title": "open-message broker",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Ready / draining",
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "om_broker_ready",
+          "legendFormat": "{{pod}} ready",
+          "refId": "A"
+        },
+        {
+          "expr": "om_broker_draining",
+          "legendFormat": "{{pod}} draining",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Sessions",
+      "gridPos": {
+        "h": 6,
+        "w": 16,
+        "x": 8,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "om_broker_connections",
+          "legendFormat": "{{pod}} conn",
+          "refId": "A"
+        },
+        {
+          "expr": "om_broker_producers",
+          "legendFormat": "{{pod}} prod",
+          "refId": "B"
+        },
+        {
+          "expr": "om_broker_consumers",
+          "legendFormat": "{{pod}} cons",
+          "refId": "C"
+        },
+        {
+          "expr": "om_owned_bundles",
+          "legendFormat": "{{pod}} bundles",
+          "refId": "D"
+        },
+        {
+          "expr": "om_topics",
+          "legendFormat": "{{pod}} topics",
+          "refId": "E"
+        },
+        {
+          "expr": "om_broker_inflight_produce",
+          "legendFormat": "{{pod}} inflight",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Wire QPS by op",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (op) (rate(om_wire_requests_total[1m]))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Produce QPS / errors by code",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(om_produce_requests_total[1m]))",
+          "legendFormat": "produce",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (code) (rate(om_produce_errors_total[1m]))",
+          "legendFormat": "{{code}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_quota_exceeded_total[1m]))",
+          "legendFormat": "quota",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_idempotent_hit_total[1m]))",
+          "legendFormat": "idempotent",
+          "refId": "D"
+        },
+        {
+          "expr": "sum(rate(om_batch_send_total[1m]))",
+          "legendFormat": "batch",
+          "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Consume / ack / nack / redeliver",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(om_consume_messages_total[1m]))",
+          "legendFormat": "consume",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_ack_total[1m]))",
+          "legendFormat": "ack",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_nack_total[1m]))",
+          "legendFormat": "nack",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_redeliver_total[1m]))",
+          "legendFormat": "redeliver",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Produce vs append p99",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(om_produce_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{pod}} produce",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(om_ol_append_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{pod}} append",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(om_failover_duration_seconds_bucket[5m])))",
+          "legendFormat": "load/failover",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Ownership / cursor / fence",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(om_not_owner_total[1m]))",
+          "legendFormat": "not owner",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_lease_renew_fail_total[1m]))",
+          "legendFormat": "renew fail",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_fenced_total[1m]))",
+          "legendFormat": "fenced",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_cursor_cas_conflict_total[1m]))",
+          "legendFormat": "cursor cas",
+          "refId": "D"
+        },
+        {
+          "expr": "om_cursor_flush_pending",
+          "legendFormat": "{{pod}} cursor pending",
+          "refId": "E"
+        },
+        {
+          "expr": "sum(rate(om_failover_total[1m]))",
+          "legendFormat": "load",
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Ledger lifecycle / create admission",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(om_ledger_rolls_total[1m]))",
+          "legendFormat": "rolls",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(om_trim_deleted_total[1m]))",
+          "legendFormat": "trim",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_orphan_marked_total[1m]))",
+          "legendFormat": "orphan marked",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(om_create_refused_total[1m]))",
+          "legendFormat": "create refused",
+          "refId": "D"
+        },
+        {
+          "expr": "max(om_bookie_writable)",
+          "legendFormat": "writable",
+          "refId": "E"
+        },
+        {
+          "expr": "max(om_bookie_create_floor)",
+          "legendFormat": "floor",
+          "refId": "F"
+        },
+        {
+          "expr": "om_load_density_alert",
+          "legendFormat": "{{pod}} density",
+          "refId": "G"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    }
+  ]
+}

@@ -148,7 +148,8 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Meta | Cas QPS, ErrShardMoving, probe failures |
 | OL/Bookie | Append latency, Fenced, underreplicated |
 | Reconciliation | `index_ledger_missing_ol`, `orphan_pending`/`orphan_deleted` |
-| Proxy | Lookup refresh, upstream failures, conn count |
+| Proxy | Lookup refresh, upstream failures, conn count, per-`op` request/latency, producers/consumers, roster |
+| Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS, Ack/Nack/redeliver, produce/consume bytes |
 | Load | bundles/broker, over-density alerts |
 
 ### 7.2.1 Prometheus scrape (decided)
@@ -164,7 +165,7 @@ Broker Admin stays on `ADMIN_ADDR` (`:8080`). Metrics listen on the same Broker 
 
 Why this scrape face: scrape load and Admin Bearer stay off the same socket, so Prometheus and `omctl` can be firewalled independently. Rejected: OL-style sidecar scrape (OM counters live in Broker memory; an extra process adds a hop with no new authority); keeping `/metrics` on Admin `:8080`. Cost: one more Broker listen and NetworkPolicy port. Acceptance: Broker `/metrics` on `:9091` lists `om_broker_*`; Admin `:8080/metrics` is 404.
 
-Default labels are only `code` and `reason`. Do **not** use `topic` / `ledgerId` / `subscription` as default labels. Topic stats / internalStats / orphan lists stay on-demand Admin.
+Default labels are only `code`, `reason`, and `op` (`op` = wire `Header.type`, low cardinality). Do **not** use `topic` / `ledgerId` / `subscription` as default labels. Topic stats / internalStats / orphan lists stay on-demand Admin.
 
 Reconciliation gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) are published by the reconcile job after it lands; Broker **must not** emit `0` as a stand-in. underreplicated is scraped from OL; Broker does not duplicate it.
 

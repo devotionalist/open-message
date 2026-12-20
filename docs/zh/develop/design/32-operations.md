@@ -148,7 +148,8 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | Meta | Cas QPS、ErrShardMoving、探活失败 |
 | OL/Bookie | Append 延迟、Fenced、underreplicated |
 | 对账 | `index_ledger_missing_ol`、`orphan_pending`/`orphan_deleted` |
-| Proxy | Lookup 刷新、上游失败、连接数 |
+| Proxy | Lookup 刷新、上游失败、连接数、按 `op` 的请求/延迟、producer/consumer、roster |
+| Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS、Ack/Nack/redeliver、produce/consume bytes |
 | Load | bundles/broker、超密度告警 |
 
 ### 7.2.1 Prometheus 抓取（已定）
@@ -164,7 +165,7 @@ Broker Admin 仍在 `ADMIN_ADDR`（`:8080`）。指标口与 Admin 同进程、�
 
 为何这样抓取：scrape 流量与 Admin Bearer 不共用同一 socket，Prometheus 与 `omctl` 可分别设防火墙。放弃：仿 OL sidecar 再起进程（OM 计数在 Broker 内存，多一跳无新权威）；继续把 `/metrics` 挂在 Admin `:8080`。代价：Broker 多一个监听口与 NetworkPolicy 端口。验收：Broker `/metrics` 在 `:9091` 列出 `om_broker_*`；Admin `:8080/metrics` 为 404。
 
-标签默认只用 `code`、`reason`。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。Topic stats / internalStats / orphans 列表仍走 Admin 按需查询。
+标签默认只用 `code`、`reason`、`op`（`op` = 线协议 `Header.type`，低基数）。**禁止**把 `topic` / `ledgerId` / `subscription` 当默认 label。Topic stats / internalStats / orphans 列表仍走 Admin 按需查询。
 
 对账 gauge（`om_index_ledger_missing_ol`、`om_orphan_pending`）等对账任务落地后再由该任务暴露；Broker **不得**用 0 冒充。underreplicated 刮 OL，不在 Broker 重做一套。
 
