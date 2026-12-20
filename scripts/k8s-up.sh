@@ -29,6 +29,12 @@ if [[ -d "$PARENT/open-ledger/deploy/overlays/open-message" ]]; then
   kubectl apply -k "$PARENT/open-ledger/deploy/overlays/open-message"
   kubectl -n open-message rollout status statefulset/oxia --timeout=180s
   kubectl -n open-message rollout status statefulset/bookie --timeout=240s
+  # Older OM deploys kept Oxia/Bookie in open-ledger. Overlay apply does not
+  # delete that live namespace, so drop it after workloads run in open-message.
+  if kubectl get ns open-ledger >/dev/null 2>&1; then
+    echo "==> delete leftover namespace open-ledger"
+    kubectl delete ns open-ledger --wait=true --timeout=180s
+  fi
 else
   echo "skip OL overlay: $PARENT/open-ledger/deploy/overlays/open-message missing" >&2
 fi
