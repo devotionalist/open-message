@@ -14,7 +14,7 @@ mod url;
 pub use client::{AdminClient, AdminResponse, Error};
 pub use contract::{admin, env, paths, policy, stats, topic_stats};
 pub use metrics::{broker as prom_broker, proxy as prom_proxy};
-pub use metrics::{labels, reason, rss_bytes, TEXT_CONTENT_TYPE};
+pub use metrics::{labels, meta_code, meta_op, reason, rss_bytes, TEXT_CONTENT_TYPE};
 pub use metrics::{
     DEFAULT_BROKER_METRICS_ADDR, DEFAULT_BROKER_METRICS_URL, DEFAULT_PROXY_METRICS_ADDR,
 };

@@ -220,12 +220,24 @@ impl RawStore for OxiaStore {
 
 /// Map Oxia client errors onto metadata [`Error`].
 ///
-/// Steps: `KeyNotFound` → `NotFound`; `UnexpectedVersionId` → `VersionConflict`; else `Other`.
+/// Steps: `KeyNotFound` → `NotFound`; `UnexpectedVersionId` → `VersionConflict`;
+/// `ShardMoved` → `ShardMoving`; else `Other`.
 fn map_err(err: OxiaError) -> Error {
     match err {
         OxiaError::KeyNotFound => Error::NotFound,
         OxiaError::UnexpectedVersionId => Error::VersionConflict,
+        OxiaError::ShardMoved => Error::ShardMoving,
         other => Error::Other(anyhow::anyhow!("oxia: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_moved_maps_to_shard_moving() {
+        assert!(matches!(map_err(OxiaError::ShardMoved), Error::ShardMoving));
     }
 }
 

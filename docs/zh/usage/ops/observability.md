@@ -17,7 +17,7 @@
 
 `omctl stats` 仍读 `/admin/v1/stats` JSON。`omctl metrics` 从 `--metrics` / `OM_METRICS_URL`（默认 `http://127.0.0.1:9091`）打印 Broker `/metrics` 文本。Admin `:8080` 不提供 `/metrics`。
 
-K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:9091` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。Grafana 看板 JSON 在 `deploy/k8s/grafana/`（总览、Broker、Proxy、open-ledger、Oxia）。
+K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator 用 `kubectl apply -k deploy/k8s/monitoring` 抓 OM `:9091` / `:9090` 以及既有 OL bookie `:3182`、AR `:3183`。Grafana 看板 JSON 在 `deploy/k8s/grafana/`（总览、Broker、Proxy、open-ledger、Oxia）。告警规则源文件是 `deploy/k8s/monitoring/rules.yml`，装到独立 `monitoring` 命名空间的 Prometheus，不要把 Prometheus 装进 `open-message`。
 
 ## 2. 指标（最低集）
 
@@ -49,6 +49,8 @@ K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator
 | `om_ack_total` / `om_nack_total` / `om_redeliver_total` | counter | 重投 | — |
 | `om_produce_bytes_total` / `om_consume_bytes_total` | counter | — | — |
 | `om_broker_rss_bytes` / `om_proxy_rss_bytes` | gauge | 容量 | scale-out |
+| `om_meta_ops_total{op=}` / `om_meta_latency_seconds{op=}` / `om_meta_errors_total{op=,code=}` | counter / histogram | Cas QPS / p99 | om-meta-outage |
+| `om_meta_up` / `om_meta_probe_fail_total` | gauge / counter | 探活失败 | om-meta-outage |
 | `openledger_ar_underreplicated_seen` | gauge | 是（`max()`） | bookie-down |
 | `openledger_bookie_rpc_total{method,result}` / `openledger_bookie_rpc_duration_seconds` | counter / histogram | p99 | bookie-down |
 | `openledger_bookie_disk_free_bytes` / `openledger_bookie_disk_total_bytes` | gauge | 磁盘满 | bookie-down |
@@ -61,9 +63,10 @@ K8s：Broker / Proxy Pod 带 `prometheus.io/scrape` 注解。Prometheus Operator
 | 告警 | 条件（示例） | 级别 | Runbook |
 |---|---|---|---|
 | OwnerFailoverSlow | failover p99 > 阈值 | P1 | owner-crash |
-| MetaDown | meta 探活失败 | P0 | om-meta-outage |
+| MetaDown | `om_meta_up == 0` 或探活失败 | P0 | om-meta-outage |
 | Underreplicated | >0 持续 N 分钟 | P1 | bookie-down |
-| BundleDensityHigh | bundles/broker > max | P0 | scale-out |
+| BundleDensityHigh | `om_load_density_alert == 1` | P0 | scale-out |
+| BookieDiskLow | `disk_free / disk_total < 10%` | P1 | bookie-down |
 
 ## 4. 日志 / 追踪
 

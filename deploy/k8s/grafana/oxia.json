@@ -69,7 +69,7 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "DB get / list / write latency ms",
+      "title": "DB get / list / write p99 ms",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -81,18 +81,18 @@
       },
       "targets": [
         {
-          "expr": "oxia_server_db_get_latency_milliseconds",
-          "legendFormat": "get",
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(oxia_server_db_get_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "{{pod}} get",
           "refId": "A"
         },
         {
-          "expr": "oxia_server_db_list_latency_milliseconds",
-          "legendFormat": "list",
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(oxia_server_db_list_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "{{pod}} list",
           "refId": "B"
         },
         {
-          "expr": "oxia_server_db_batch_write_latency_milliseconds",
-          "legendFormat": "batch write",
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(oxia_server_db_batch_write_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "{{pod}} batch write",
           "refId": "C"
         }
       ],
@@ -131,6 +131,11 @@
           "expr": "rate(oxia_server_db_deletes_count_total[1m])",
           "legendFormat": "deletes",
           "refId": "C"
+        },
+        {
+          "expr": "rate(oxia_server_db_puts_count_total[1m])",
+          "legendFormat": "puts",
+          "refId": "D"
         }
       ],
       "fieldConfig": {
@@ -209,6 +214,86 @@
         {
           "expr": "oxia_server_kv_pebble_block_cache_hits_count / (oxia_server_kv_pebble_block_cache_hits_count + oxia_server_kv_pebble_block_cache_misses_count)",
           "legendFormat": "cache hit ratio",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "WAL read p99 / process RSS",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(oxia_server_wal_read_latency_milliseconds_bucket[5m])))",
+          "legendFormat": "{{pod}} wal read",
+          "refId": "A"
+        },
+        {
+          "expr": "process_resident_memory_bytes{job=\"oxia\"}",
+          "legendFormat": "{{pod}} rss",
+          "refId": "B"
+        },
+        {
+          "expr": "oxia_server_kv_pebble_memtable_size_bytes",
+          "legendFormat": "{{pod}} memtable",
+          "refId": "C"
+        },
+        {
+          "expr": "oxia_server_kv_pebble_compaction_debt_bytes",
+          "legendFormat": "{{pod}} compaction debt",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Sessions created / expired / active clients",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "oxia_server_session_active_count",
+          "legendFormat": "{{pod}} active",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(oxia_server_sessions_created_count_total[1m])",
+          "legendFormat": "{{pod}} created",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(oxia_server_sessions_expired_count_total[1m])",
+          "legendFormat": "{{pod}} expired",
+          "refId": "C"
+        },
+        {
+          "expr": "oxia_server_shards_assignments_active_clients_count",
+          "legendFormat": "{{pod}} clients",
           "refId": "D"
         }
       ],

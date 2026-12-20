@@ -56,6 +56,9 @@ pub enum Error {
     /// Logical reject (e.g. not owner, standby not ready) distinct from KV version mismatch.
     #[error("cas rejected")]
     CasRejected,
+    /// Oxia shard split/merge while the call was in flight (`ErrShardMoving`).
+    #[error("shard moving")]
+    ShardMoving,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

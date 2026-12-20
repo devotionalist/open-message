@@ -210,6 +210,14 @@
 4. **代价**：系列数随协议操作与错误码增加，但仍是低基数。  
 5. **验收**：Broker `/metrics` 列出 `om_wire_errors_total{op="Send"}` 与 `om_consume_latency_seconds`；Proxy 列出 `om_proxy_errors_total`；Bookie 列出 `openledger_bookie_disk_free_bytes`。
 
+### 8.7 Meta 客户端监控点
+
+1. **问题**：值班只能从 Oxia 服务端看 QPS，Broker 侧 Cas 失败、`ErrShardMoving`、心跳探活失败对不上 runbook 的 `om_meta_*`。  
+2. **选型**：Broker 在 RawStore 外包一层计量：`om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}`；NodeStore 心跳成功/失败写 `om_meta_up` 与 `om_meta_probe_fail_total`。Oxia `ShardMoved` 映射为 metadata `ShardMoving`。权威在 [32 §7.2](./32-operations.md)。  
+3. **放弃**：给每个 typed API 单独打点；把 Meta key / topic 做成 label；把 `NotFound` 算作 Meta 故障。  
+4. **代价**：每次 Meta 调用多一次直方图观察；系列随 `op`×`code` 增加但仍低基数。  
+5. **验收**：Broker `/metrics` 列出 `om_meta_ops_total{op="cas"}` 与 `om_meta_up`；Oxia 看板用 histogram p99，而不是把 histogram 名当瞬时值。
+
 ---
 
 ## 9. 相关文档

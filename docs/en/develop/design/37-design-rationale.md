@@ -209,6 +209,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: More series from ops and error codes, still low cardinality.  
 5. **Acceptance**: Broker `/metrics` lists `om_wire_errors_total{op="Send"}` and `om_consume_latency_seconds`; Proxy lists `om_proxy_errors_total`; Bookie lists `openledger_bookie_disk_free_bytes`.
 
+### 8.7 Meta client monitoring
+
+1. **Problem**: On-call could only see Oxia server QPS; Broker Cas failures, `ErrShardMoving`, and heartbeat probe failures did not match the `om_meta_*` names in the runbook.  
+2. **Choice**: Broker wraps RawStore: `om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}`; NodeStore heartbeat success/fail writes `om_meta_up` and `om_meta_probe_fail_total`. Oxia `ShardMoved` maps to metadata `ShardMoving`. Authority: [32 §7.2](./32-operations.md).  
+3. **Rejected**: Per typed-API counters; Meta key / topic labels; treating `NotFound` as a Meta outage.  
+4. **Cost**: One histogram observe per Meta call; series grow with `op`×`code` but stay low cardinality.  
+5. **Acceptance**: Broker `/metrics` lists `om_meta_ops_total{op="cas"}` and `om_meta_up`; the Oxia dashboard uses histogram p99 rather than treating histogram names as instants.
+
 ---
 
 ## 9. Related docs

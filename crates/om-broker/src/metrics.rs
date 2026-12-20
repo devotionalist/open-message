@@ -4,7 +4,7 @@
 //! from live Broker / OL snapshots. `/admin/v1/stats` stays a separate JSON face.
 
 use om_admin::prom_broker as names;
-use om_admin::{labels, reason};
+use om_admin::{labels, meta_code, meta_op, reason};
 use om_wire::{err, types};
 use prometheus::{
     Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
@@ -127,6 +127,11 @@ pub struct BrokerMetrics {
     cursor_pending: IntGauge,
     cursor_cas_conflict: IntCounter,
     density_alert: IntGauge,
+    meta_ops: IntCounterVec,
+    meta_errors: IntCounterVec,
+    meta_latency: HistogramVec,
+    meta_up: IntGauge,
+    meta_probe_fail: IntCounter,
     live_connections: AtomicI64,
     live_producers: AtomicI64,
     live_consumers: AtomicI64,
@@ -188,6 +193,39 @@ impl BrokerMetrics {
             wire_latency.with_label_values(&[op]);
             for code in WIRE_ERROR_CODES {
                 wire_errors.with_label_values(&[op, code]);
+            }
+        }
+        const META_OPS: &[&str] = &[meta_op::GET, meta_op::CAS, meta_op::DELETE, meta_op::LIST];
+        const META_CODES: &[&str] = &[
+            meta_code::VERSION_CONFLICT,
+            meta_code::CAS_REJECTED,
+            meta_code::SHARD_MOVING,
+            meta_code::UNAVAILABLE,
+        ];
+        let meta_ops = IntCounterVec::new(
+            Opts::new(names::META_OPS, "Metadata RawStore calls by op"),
+            &[labels::OP],
+        )
+        .expect("meta_ops");
+        let meta_errors = IntCounterVec::new(
+            Opts::new(
+                names::META_ERRORS,
+                "Metadata RawStore failures by op and code",
+            ),
+            &[labels::OP, labels::CODE],
+        )
+        .expect("meta_errors");
+        let meta_latency = HistogramVec::new(
+            HistogramOpts::new(names::META_LATENCY, "Metadata RawStore latency seconds")
+                .buckets(LATENCY_BUCKETS.to_vec()),
+            &[labels::OP],
+        )
+        .expect("meta_latency");
+        for op in META_OPS {
+            meta_ops.with_label_values(&[op]);
+            meta_latency.with_label_values(&[op]);
+            for code in META_CODES {
+                meta_errors.with_label_values(&[op, code]);
             }
         }
 
@@ -346,6 +384,19 @@ impl BrokerMetrics {
                 "1 when this Broker has recorded a density alert",
             )
             .expect("density"),
+            meta_ops,
+            meta_errors,
+            meta_latency,
+            meta_up: IntGauge::new(
+                names::META_UP,
+                "1 when the last Meta heartbeat probe succeeded",
+            )
+            .expect("meta_up"),
+            meta_probe_fail: IntCounter::new(
+                names::META_PROBE_FAIL,
+                "Meta NodeStore heartbeat probe failures",
+            )
+            .expect("meta_probe_fail"),
             live_connections: AtomicI64::new(0),
             live_producers: AtomicI64::new(0),
             live_consumers: AtomicI64::new(0),
@@ -488,6 +539,40 @@ impl BrokerMetrics {
     /// Count a lease renew failure.
     pub fn lease_renew_fail(&self) {
         self.lease_renew_fail.inc();
+    }
+
+    /// Record one metadata RawStore call.
+    ///
+    /// Steps:
+    /// 1. Increment `om_meta_ops_total{op}` and observe `om_meta_latency_seconds{op}`.
+    /// 2. If `err` is present and is not `NotFound`, increment `om_meta_errors_total{op,code}`.
+    ///
+    /// Inputs: `op` is `get` / `cas` / `delete` / `list`. `err` is the RawStore result error.
+    pub fn observe_meta(&self, op: &str, elapsed: Duration, err: Option<&om_metadata::Error>) {
+        self.meta_ops.with_label_values(&[op]).inc();
+        self.meta_latency
+            .with_label_values(&[op])
+            .observe(elapsed.as_secs_f64());
+        if let Some(err) = err {
+            if let Some(code) = crate::meta_store::meta_error_code(err) {
+                self.meta_errors.with_label_values(&[op, code]).inc();
+            }
+        }
+    }
+
+    /// Mark the last Meta heartbeat probe as successful.
+    ///
+    /// Steps: set `om_meta_up` to 1.
+    pub fn meta_probe_ok(&self) {
+        self.meta_up.set(1);
+    }
+
+    /// Mark the last Meta heartbeat probe as failed.
+    ///
+    /// Steps: increment `om_meta_probe_fail_total` and set `om_meta_up` to 0.
+    pub fn meta_probe_fail(&self) {
+        self.meta_probe_fail.inc();
+        self.meta_up.set(0);
     }
 
     /// Record managed-ledger append latency.
@@ -708,6 +793,21 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
     registry
         .register(Box::new(m.density_alert.clone()))
         .expect("register");
+    registry
+        .register(Box::new(m.meta_ops.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.meta_errors.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.meta_latency.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.meta_up.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.meta_probe_fail.clone()))
+        .expect("register");
 }
 
 /// Purpose: Keep JSON `stats` counters and Prometheus series in lockstep for
@@ -777,6 +877,13 @@ mod tests {
         m.observe_wire(types::SEND, Duration::from_millis(2));
         m.observe_consume_read(Duration::from_millis(1));
         m.ack();
+        m.observe_meta(meta_op::CAS, Duration::from_millis(2), None);
+        m.observe_meta(
+            meta_op::CAS,
+            Duration::from_millis(1),
+            Some(&om_metadata::Error::ShardMoving),
+        );
+        m.meta_probe_fail();
         let text = m.encode(empty_snap()).expect("encode");
         assert!(text.contains(names::PRODUCE_REQUESTS));
         assert!(text.contains(names::PRODUCE_LATENCY));
@@ -787,6 +894,13 @@ mod tests {
         assert!(text.contains(names::WIRE_LATENCY));
         assert!(text.contains(names::CONSUME_LATENCY));
         assert!(text.contains(names::ACKS));
+        assert!(text.contains(names::META_OPS));
+        assert!(text.contains(names::META_LATENCY));
+        assert!(text.contains(names::META_UP));
+        assert!(text.contains(names::META_PROBE_FAIL));
+        assert!(text.contains(names::META_ERRORS), "{text}");
+        assert!(text.contains(meta_code::SHARD_MOVING), "{text}");
+        assert!(text.contains(meta_op::CAS), "{text}");
         assert!(text.contains(&format!(
             "{}{{{}=\"{}\"}}",
             names::PRODUCE_ERRORS,
@@ -810,5 +924,36 @@ mod tests {
         assert!(first.contains(&format!("{} 1", names::FENCED)));
         assert!(first.contains(&format!("{} 4", names::OL_APPEND_ERRORS)));
         assert!(first.contains(&format!("{} 3", names::CURSOR_CAS_CONFLICT)));
+    }
+}
+
+#[cfg(test)]
+impl BrokerMetrics {
+    /// Zeroed scrape snapshot for unit tests that only assert counter text.
+    pub(crate) fn empty_snap_for_test() -> GaugeSnapshot {
+        GaugeSnapshot {
+            ready: true,
+            draining: false,
+            owned: 0,
+            topics: 0,
+            connections: 0,
+            producers: 0,
+            consumers: 0,
+            inflight_produce: 0,
+            subscriptions: 0,
+            unacked: 0,
+            prefetch: 0,
+            rss_bytes: 0,
+            bookie_known: 0,
+            bookie_writable: 0,
+            bookie_highwater: 0,
+            bookie_create_floor: 0,
+            cursor_pending: 0,
+            cursor_cas_conflicts: 0,
+            density_alert: false,
+            create_refused: 0,
+            fenced: 0,
+            ol_append_errors: 0,
+        }
     }
 }

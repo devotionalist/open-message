@@ -1,0 +1,160 @@
+# Prometheus alert rules for the independent monitoring namespace.
+# Apply onto ConfigMap monitoring/prometheus-config key rules.yml.
+# Every alert has severity, duration, runbook, and on-call owner (design/32 §7.3).
+groups:
+  - name: open-message.scrape
+    rules:
+      - alert: OpenMessageBrokerScrapeDown
+        expr: up{job="open-message-broker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Broker metrics scrape down"
+          description: "Prometheus cannot scrape {{ $labels.pod }} :9091/metrics."
+          runbook: "docs/zh/usage/ops/runbooks/install-deploy.md"
+      - alert: OpenMessageBrokerNotReady
+        expr: om_broker_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Broker not Serving"
+          description: "{{ $labels.pod }} om_broker_ready=0."
+          runbook: "docs/zh/usage/ops/runbooks/owner-crash.md"
+      - alert: OpenMessageProxyScrapeDown
+        expr: up{job="open-message-proxy"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Proxy metrics scrape down"
+          description: "Prometheus cannot scrape {{ $labels.pod }} :9090/metrics."
+          runbook: "docs/zh/usage/ops/runbooks/install-deploy.md"
+      - alert: OwnerFailoverSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(om_failover_duration_seconds_bucket[5m]))
+          ) > 5
+        for: 5m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Managed-ledger load / failover p99 > 5s"
+          runbook: "docs/zh/usage/ops/runbooks/owner-crash.md"
+      - alert: MetaDown
+        expr: om_meta_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Broker Meta heartbeat probe failed"
+          description: "{{ $labels.pod }} om_meta_up=0."
+          runbook: "docs/zh/usage/ops/runbooks/om-meta-outage.md"
+      - alert: BundleDensityHigh
+        expr: om_load_density_alert == 1
+        for: 2m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Broker bundle density alert"
+          description: "{{ $labels.pod }} om_load_density_alert=1."
+          runbook: "docs/zh/usage/ops/runbooks/scale-out.md"
+      - alert: LeaseRenewFail
+        expr: increase(om_lease_renew_fail_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Owned-bundle lease renew failed"
+          runbook: "docs/zh/usage/ops/runbooks/owner-crash.md"
+  - name: openledger.bookie
+    rules:
+      - alert: OpenLedgerBookieNotReady
+        expr: up{job="openledger-bookie", endpoint="http"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Bookie metrics scrape down"
+          description: "Prometheus cannot scrape bookie /metrics for {{ $labels.instance }}."
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+      - alert: OpenLedgerBookieRpcErrors
+        expr: |
+          sum by (method) (rate(openledger_bookie_rpc_errors_total[5m]))
+            /
+          clamp_min(sum by (method) (rate(openledger_bookie_rpc_total[5m])), 1e-9)
+            > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Bookie RPC error rate high ({{ $labels.method }})"
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+      - alert: OpenLedgerBookieRpcLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, method) (rate(openledger_bookie_rpc_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 10m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Bookie RPC p99 > 1s ({{ $labels.method }})"
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+      - alert: BookieDiskLow
+        expr: |
+          openledger_bookie_disk_free_bytes
+            /
+          clamp_min(openledger_bookie_disk_total_bytes, 1)
+            < 0.10
+        for: 5m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Bookie disk free below 10%"
+          description: "{{ $labels.pod }} disk free/total < 10%."
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+  - name: openledger.cluster
+    rules:
+      - alert: OpenLedgerAliveBookiesLow
+        expr: (count(openledger_ar_registry_registered == 1) or vector(0)) < 3
+        for: 3m
+        labels:
+          severity: critical
+          oncall: om-ops
+        annotations:
+          summary: "Alive bookies below quorum floor"
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+      - alert: Underreplicated
+        expr: max(openledger_ar_underreplicated_seen) > 0
+        for: 5m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Under-replicated ledgers remain"
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"
+      - alert: OpenLedgerUnderreplicatedStuck
+        expr: |
+          max(openledger_ar_underreplicated_seen) > 0
+          and
+          sum(increase(openledger_ar_tasks_completed_total[15m])) == 0
+        for: 15m
+        labels:
+          severity: warning
+          oncall: om-ops
+        annotations:
+          summary: "Under-replicated queue not draining"
+          runbook: "docs/zh/usage/ops/runbooks/bookie-down.md"

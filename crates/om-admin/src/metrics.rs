@@ -33,6 +33,22 @@ pub mod reason {
     pub const LOAD: &str = "load";
 }
 
+/// Metadata RawStore `op` label values (low cardinality; not topic names).
+pub mod meta_op {
+    pub const GET: &str = "get";
+    pub const CAS: &str = "cas";
+    pub const DELETE: &str = "delete";
+    pub const LIST: &str = "list";
+}
+
+/// Metadata error `code` label values. `NotFound` is omitted: misses are normal.
+pub mod meta_code {
+    pub const VERSION_CONFLICT: &str = "VersionConflict";
+    pub const CAS_REJECTED: &str = "CasRejected";
+    pub const SHARD_MOVING: &str = "ShardMoving";
+    pub const UNAVAILABLE: &str = "Unavailable";
+}
+
 /// Broker `/metrics` series (design/32 §7.2).
 pub mod broker {
     pub const UP: &str = "om_broker_up";
@@ -83,6 +99,11 @@ pub mod broker {
     pub const UNACKED: &str = "om_broker_unacked";
     pub const PREFETCH: &str = "om_broker_prefetch";
     pub const RSS: &str = "om_broker_rss_bytes";
+    pub const META_OPS: &str = "om_meta_ops_total";
+    pub const META_ERRORS: &str = "om_meta_errors_total";
+    pub const META_LATENCY: &str = "om_meta_latency_seconds";
+    pub const META_UP: &str = "om_meta_up";
+    pub const META_PROBE_FAIL: &str = "om_meta_probe_fail_total";
 }
 
 /// Proxy `/metrics` series (design/32 §7.2).

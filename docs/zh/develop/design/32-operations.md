@@ -145,7 +145,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 数据面 | produce/consume QPS、错误率（按 ErrorCode）、p99 |
 | 切主 | `failover_duration_seconds`、`not_owner_total`、`lease_renew_fail` |
 | Cursor | 刷盘滞后、Cas 冲突 |
-| Meta | Cas QPS、ErrShardMoving、探活失败 |
+| Meta | Cas QPS、ErrShardMoving、探活失败（实现名 `om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}` / `om_meta_up` / `om_meta_probe_fail_total`；`op` 为 `get`/`cas`/`delete`/`list`；`NotFound` 不计错误） |
 | OL/Bookie | Append 延迟、Fenced、underreplicated |
 | 对账 | `index_ledger_missing_ol`、`orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup 刷新/命中/延迟、上游失败、连接数、Owner 连接、按 `op` 的请求/延迟、reply `code` 错误、producer/consumer、roster、RSS |
@@ -176,7 +176,7 @@ K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`（Broker scrape 口 `9091
 ### 7.3 告警
 
 每条告警必须：**级别、阈值、持续时长、链接 runbook、升级人**。  
-无 runbook 的告警不得进生产值班表。
+无 runbook 的告警不得进生产值班表。示例规则与目录见 [observability.md](../../usage/ops/observability.md) §3；本地集群把规则放在独立 `monitoring` 命名空间的 Prometheus ConfigMap，不把 Prometheus 装进 `open-message`。
 
 ---
 

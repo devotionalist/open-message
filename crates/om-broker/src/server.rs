@@ -370,14 +370,23 @@ impl Broker {
     /// Purpose: Construct a broker handle with empty ownership/topic maps and a live cursor flusher.
     ///
     /// Steps:
-    /// 1. Create a [`CursorFlusher`] bound to the injected metadata store.
+    /// 1. Wrap the injected metadata [`om_metadata::RawStore`] so every get/cas/delete/list
+    ///    updates `om_meta_*` series, then create a [`CursorFlusher`] bound to that store.
     /// 2. Start the bounded produce worker pool sized to ≥ `pipeline × conn_budget`
     ///    (`OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` / `OM_SEND_PIPELINE`).
     /// 3. Initialize status to `"Serving"`, `accepting=true`, and zero counters.
     /// 4. Install default quota limiter and load manager (density cap 100).
     /// 5. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
-        let flush = CursorFlusher::new(Arc::clone(&deps.meta));
+        let metrics = Arc::new(BrokerMetrics::new());
+        let meta = Arc::new(Store::new(
+            Arc::new(crate::meta_store::MeteredRawStore::new(
+                Arc::clone(&deps.meta.raw),
+                Arc::clone(&metrics),
+            )),
+            Arc::clone(&deps.meta.clock),
+        ));
+        let flush = CursorFlusher::new(Arc::clone(&meta));
         let rebalance_cooldown = cfg.rebalance_cooldown;
         let (workers, queue) = produce_pool_sizing();
         let produce_pool = AsyncPool::spawn(workers, queue, ProduceWork::run);
@@ -385,7 +394,7 @@ impl Broker {
             .configure_create_admission(cfg.min_bookies, cfg.create_ratio_pct);
         Arc::new(Self {
             cfg,
-            meta: deps.meta,
+            meta,
             ol: deps.ol,
             status: Mutex::new(status::SERVING.into()),
             owned: Mutex::new(HashMap::new()),
@@ -400,7 +409,7 @@ impl Broker {
             orphan_marked: Arc::new(AtomicU64::new(0)),
             trim_deleted: AtomicU64::new(0),
             ledger_rolls: AtomicU64::new(0),
-            metrics: Arc::new(BrokerMetrics::new()),
+            metrics,
             metrics_bound: Mutex::new(None),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
@@ -462,7 +471,12 @@ impl Broker {
         self.reload_ns_policies_for_trim().await;
         self.meta
             .put_node(&self.cfg.broker_id, &self.node_record(status::SERVING))
-            .await?;
+            .await
+            .map_err(|e| {
+                self.metrics.meta_probe_fail();
+                e
+            })?;
+        self.metrics.meta_probe_ok();
 
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
         let local: SocketAddr = listener.local_addr()?;
@@ -664,7 +678,8 @@ impl Broker {
     /// Steps:
     /// 1. Tick on `cfg.renew_every`.
     /// 2. Exit when status is `"Stopped"`; continue renewing while Serving or Draining so unload can finish safely.
-    /// 3. Heartbeat `put_node` with the current status string.
+    /// 3. Heartbeat `put_node` with the current status string; success sets `om_meta_up=1`,
+    ///    failure increments `om_meta_probe_fail_total` and sets `om_meta_up=0`.
     /// 4. Snapshot owned `(namespace, bundle_id, epoch)` tuples.
     /// 5. For each, CAS-renew the lease; on failure, unload that bundle (fence topics, release ownership).
     ///
@@ -682,10 +697,16 @@ impl Broker {
             if status == status::STOPPED {
                 break;
             }
-            let _ = self
+            if let Err(e) = self
                 .meta
                 .put_node(&self.cfg.broker_id, &self.node_record(&status))
-                .await;
+                .await
+            {
+                tracing::warn!(error=%e, "meta heartbeat probe failed");
+                self.metrics.meta_probe_fail();
+            } else {
+                self.metrics.meta_probe_ok();
+            }
             let owned: Vec<_> = self
                 .owned
                 .lock()

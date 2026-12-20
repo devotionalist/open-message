@@ -145,7 +145,7 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Data plane | produce/consume QPS, error rate (by ErrorCode), p99 |
 | Failover | `failover_duration_seconds`, `not_owner_total`, `lease_renew_fail` |
 | Cursor | Flush lag, Cas conflicts |
-| Meta | Cas QPS, ErrShardMoving, probe failures |
+| Meta | Cas QPS, ErrShardMoving, probe failures (series `om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}` / `om_meta_up` / `om_meta_probe_fail_total`; `op` is `get`/`cas`/`delete`/`list`; `NotFound` is not an error) |
 | OL/Bookie | Append latency, Fenced, underreplicated |
 | Reconciliation | `index_ledger_missing_ol`, `orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
@@ -176,7 +176,7 @@ K8s: Broker / Proxy pods carry `prometheus.io/scrape` annotations (Broker scrape
 ### 7.3 Alerts
 
 Every alert must have: **severity, threshold, duration, runbook link, escalation owner**.  
-Alerts without a runbook must not enter the production on-call table.
+Alerts without a runbook must not enter the production on-call table. Example rules and the catalog live in [observability.md](../../usage/ops/observability.md) §3; the local cluster keeps those rules on the Prometheus ConfigMap in the independent `monitoring` namespace and does not install Prometheus into `open-message`.
 
 ---
 

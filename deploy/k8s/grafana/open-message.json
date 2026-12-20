@@ -527,6 +527,77 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "Meta up",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 36
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "min(om_meta_up)",
+          "legendFormat": "meta up",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Meta QPS / errors",
+      "gridPos": {
+        "h": 8,
+        "w": 20,
+        "x": 4,
+        "y": 36
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (op) (rate(om_meta_ops_total[1m]))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (code) (rate(om_meta_errors_total[1m]))",
+          "legendFormat": "{{code}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(om_meta_probe_fail_total[1m]))",
+          "legendFormat": "probe fail",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
     }
   ]
 }
