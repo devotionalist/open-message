@@ -2386,8 +2386,9 @@ impl Broker {
         })?;
         self.metrics.observe_append(append_started.elapsed(), false);
 
-        // Account backlog for the published bytes.
-        self.quota.add_backlog(&tn.ns_id(), stored.len() as i64);
+        // Account backlog for the published bytes until the first Ack of this entry.
+        self.quota
+            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, stored.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
             self.record_idem(&tn, producer_name, sequence_id, lid, eid)
@@ -2504,7 +2505,8 @@ impl Broker {
             e
         })?;
         self.metrics.observe_append(append_started.elapsed(), false);
-        self.quota.add_backlog(&tn.ns_id(), packed.len() as i64);
+        self.quota
+            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, packed.len() as i64);
 
         if idempotent && !producer_name.is_empty() {
             for &sequence_id in seqs {
@@ -2838,13 +2840,22 @@ impl Broker {
         let mut merged = local_body;
         for peer in self.peer_admin_bases().await? {
             if let Ok(v) = self
-                .fetch_peer_json(&peer, &format!("{}?{}={}", om_admin::tenant_stats(tenant), admin::QUERY_LOCAL, admin::QUERY_TRUE))
+                .fetch_peer_json(
+                    &peer,
+                    &format!(
+                        "{}?{}={}",
+                        om_admin::tenant_stats(tenant),
+                        admin::QUERY_LOCAL,
+                        admin::QUERY_TRUE
+                    ),
+                )
                 .await
             {
                 merge_counter_fields(&mut merged, &v);
             }
         }
         merged[ts::SCOPE] = json!(ts::SCOPE_CLUSTER);
+        stamp_cluster_scope(&mut merged);
         Ok(merged.to_string())
     }
 
@@ -2875,6 +2886,7 @@ impl Broker {
             }
         }
         merged[ts::SCOPE] = json!(ts::SCOPE_CLUSTER);
+        stamp_cluster_scope(&mut merged);
         Ok(merged.to_string())
     }
 
@@ -3049,6 +3061,10 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Snapshot ready/owned/topics/bookie pool/cursor pending/density from live state.
+    ///    Owned and topic counts are copied off their mutexes *before* building
+    ///    [`GaugeSnapshot`]: a `parking_lot` guard in a struct-literal field lives until
+    ///    the whole literal finishes, so a second `topics.lock()` in `density_alert`
+    ///    would self-deadlock the scrape worker.
     /// 2. Copy OL Create-refused / Fenced / append-error totals and cursor CAS failures.
     /// 3. Mirror orphan/trim/roll atomics, then [`BrokerMetrics::encode`].
     ///
@@ -3058,6 +3074,8 @@ impl Broker {
         let pool = self.ol.bookie_pool_stats();
         let (connections, producers, consumers) = self.metrics.live_sessions();
         let (subscriptions, unacked, prefetch) = self.dispatch_backlog();
+        let owned = self.owned.lock().len() as i64;
+        let topics = self.topics.lock().len() as i64;
         self.metrics
             .sync_orphan_marked(self.orphan_marked.load(Ordering::Relaxed));
         self.metrics.sync_trim_roll(
@@ -3068,8 +3086,8 @@ impl Broker {
             .encode(GaugeSnapshot {
                 ready: status == status::SERVING,
                 draining: status == status::DRAINING,
-                owned: self.owned.lock().len() as i64,
-                topics: self.topics.lock().len() as i64,
+                owned,
+                topics,
                 connections,
                 producers,
                 consumers,
@@ -3087,7 +3105,7 @@ impl Broker {
                     as i64,
                 cursor_pending: self.flush.pending_events() as i64,
                 cursor_cas_conflicts: self.flush.cas_conflicts(),
-                density_alert: !self.load.alerts().is_empty(),
+                density_alert: self.load.over_density(topics as i32),
                 create_refused: self.ol.create_refused_total(),
                 fenced: self.ol.fenced_total(),
                 ol_append_errors: self.ol.append_errors_total(),
@@ -3708,8 +3726,10 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Resolve consumer / topic / subscription when present (missing state skips enqueue).
-    /// 2. Cumulative: enqueue cursor advance; clear Shared/Key_Shared pending ≤ that position.
-    /// 3. Individual: clear each pending entry and enqueue individual cursor updates.
+    /// 2. Cumulative: enqueue cursor advance; clear Shared/Key_Shared pending ≤ that position;
+    ///    release recorded namespace backlog bytes for entries ≤ that position (once).
+    /// 3. Individual: clear each pending entry, release that entry's backlog bytes once, and
+    ///    enqueue individual cursor updates.
     /// 4. Reply `AckResponse` only when `request_id != 0` (fire-and-forget acks skip the reply
     ///    so the client does not decode a useless twin frame per message).
     async fn on_ack(self: &Arc<Self>, sess: &mut ConnSession, fr: &Frame) -> anyhow::Result<()> {
@@ -3727,6 +3747,11 @@ impl Broker {
                         if let Some(sr) = &sr {
                             sr.disp.ack_cumulative_pending(pos.clone());
                         }
+                        self.quota.release_acked_cumulative(
+                            &tn.as_str(),
+                            pos.ledger_id,
+                            pos.entry_id,
+                        );
                         self.flush
                             .enqueue(&tn.tenant, &tn.namespace, &tn.topic, &sub, pos);
                     }
@@ -3736,6 +3761,11 @@ impl Broker {
                             if let Some(sr) = &sr {
                                 sr.disp.ack_individual_pending(pos.clone());
                             }
+                            self.quota.release_acked_entry(
+                                &tn.as_str(),
+                                pos.ledger_id,
+                                pos.entry_id,
+                            );
                             self.flush.enqueue_individual(
                                 &tn.tenant,
                                 &tn.namespace,
@@ -3851,6 +3881,29 @@ impl Broker {
     }
 }
 
+/// Purpose: After cluster merge, mark nested namespace/topic objects `scope=cluster`.
+///
+/// Steps: walk `namespaces[]` and `topics[]`; rewrite `scope` when the object already has it.
+fn stamp_cluster_scope(v: &mut serde_json::Value) {
+    use crate::keys::topic_stats as ts;
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key(ts::SCOPE) {
+        obj.insert(ts::SCOPE.to_string(), json!(ts::SCOPE_CLUSTER));
+    }
+    if let Some(Value::Array(arr)) = obj.get_mut(ts::NAMESPACES) {
+        for item in arr {
+            stamp_cluster_scope(item);
+        }
+    }
+    if let Some(Value::Array(arr)) = obj.get_mut(ts::TOPICS) {
+        for item in arr {
+            stamp_cluster_scope(item);
+        }
+    }
+}
+
 /// Purpose: Sum RED counters from a peer stats JSON into `dst`.
 ///
 /// Steps:
@@ -3881,8 +3934,14 @@ fn merge_counter_fields(dst: &mut serde_json::Value, src: &serde_json::Value) {
         dst[ts::UNACKED] = json!(a + b);
     }
     if dst.get(ts::SUBSCRIPTIONS).is_some() || src.get(ts::SUBSCRIPTIONS).is_some() {
-        let a = dst.get(ts::SUBSCRIPTIONS).and_then(|v| v.as_i64()).unwrap_or(0);
-        let b = src.get(ts::SUBSCRIPTIONS).and_then(|v| v.as_i64()).unwrap_or(0);
+        let a = dst
+            .get(ts::SUBSCRIPTIONS)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let b = src
+            .get(ts::SUBSCRIPTIONS)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         dst[ts::SUBSCRIPTIONS] = json!(a + b);
     }
     if dst.get(ts::PREFETCH).is_some() || src.get(ts::PREFETCH).is_some() {

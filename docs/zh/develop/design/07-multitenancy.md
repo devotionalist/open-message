@@ -29,7 +29,7 @@ Tenant
 
 | 策略 | 度量 | 超额 |
 |---|---|---|
-| backlog quota (size/time) | 订阅积压 | hold / exception / 丢最旧 backlog（谨慎） |
+| backlog quota (size/time) | 订阅积压（produce 计入字节；该物理 entry 首次 Ack 扣回，重复 Ack 不双扣） | hold / exception / 丢最旧 backlog（谨慎） |
 | publish rate | msg/s, byte/s | 拒 Send 或延迟 |
 | dispatch rate | 分发速率 | 减慢 Dispatcher |
 | retention | 已确认保留 | 到期可 trim ledger |

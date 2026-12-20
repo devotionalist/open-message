@@ -90,7 +90,7 @@ sequenceDiagram
 | 扇出 | **一个 Client 会话** → Proxy 内 **N 条 Owner 上游** |
 | 加分区 | 运维 `PUT .../partitions?n=N`；Proxy 感知后开新上游；**应用无感** |
 | 缩分区 | v1 禁止 |
-| 消费 | Subscribe 逻辑名；Proxy 订 N 路、合并推送、**Flow 许可按路上游各记一份**（非 ÷N，避免抽干被最慢分片串行化）、按来源 Ack |
+| 消费 | Subscribe 逻辑名；Proxy 订 N 路、合并推送、**Flow 许可按路上游各记一份**（非 ÷N，避免抽干被最慢分片串行化）、按来源 Ack / Nack（`ledgerId` 可来自顶层、`cumulative` 或 `individual[]`；跨分区的 individual 批按 Owner 拆开） |
 | Close | Client `CloseProducer` / `CloseConsumer`：Proxy 按会话表对每个上游 id 转发 Close，再回 Success；缺 id 仍 Success |
 | 用户直连 Broker | **禁止**（数据面） |
 

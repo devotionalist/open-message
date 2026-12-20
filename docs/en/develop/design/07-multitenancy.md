@@ -29,7 +29,7 @@ Policy resolution: topic-unset fields → inherit Namespace → cluster default.
 
 | Policy | Metric | Over quota |
 |---|---|---|
-| backlog quota (size/time) | subscription backlog | hold / exception / drop oldest backlog (careful) |
+| backlog quota (size/time) | subscription backlog (produce adds bytes; the first Ack of that physical entry subtracts them; later Acks do not double-subtract) | hold / exception / drop oldest backlog (careful) |
 | publish rate | msg/s, byte/s | reject Send or delay |
 | dispatch rate | dispatch rate | slow Dispatcher |
 | retention | retain after confirm | trim ledger when due |

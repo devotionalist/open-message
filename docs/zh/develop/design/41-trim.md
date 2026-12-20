@@ -29,7 +29,7 @@
 一本 ledger 可 trim，当且仅当：
 
 1. 它是 Index 链上 **OPEN 之前** 的前缀成员；
-2. OL LedgerMeta 为 **CLOSED**（权威；不用 Index hint）；
+2. OL LedgerMeta 为 **CLOSED**（权威；不用 Index hint；须能解码当前与旧版 Oxia JSON，见 [19](./19-open-ledger-integration.md)）；
 3. 该 topic **至少有一个** durable cursor，且 **每一个** `markDelete` 已越过该本（链序比较；空 CLOSED 的 `lastEntryId=-1` 时 mark 落在该本且 `entryId>=-1` 视为越过）；
 4. namespace `retention_ms<=0`（未设：确认后即可删），或 `now >= fullyAckedAt + retention_ms`。
 

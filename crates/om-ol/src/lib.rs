@@ -16,7 +16,7 @@ mod remote;
 pub use bookie_pool::BookiePoolStats;
 pub use constants::{
     bookie_reg, defaults as ol_defaults, env as ol_env, err_tag, identity as ol_identity,
-    kv as ol_kv, meta_state,
+    kv as ol_kv, meta_state, meta_state_legacy,
 };
 pub use create_guard::{admit_create, create_writable_floor, DEFAULT_CREATE_RATIO_PCT};
 pub use remote::RemoteOl;

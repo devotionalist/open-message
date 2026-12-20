@@ -28,9 +28,10 @@ cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done;
 trap cleanup EXIT
 
 # Host omscenario cannot resolve *.svc.cluster.local; rewrite Lookup owners via port-forwards.
+# Proxy Lookup returns the Proxy DNS name, so host clients must map `proxy=` as well.
 # Include broker-2 when the StatefulSet has scaled past 2 replicas.
 owner_map_env() {
-  local map="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}"
+  local map="proxy=127.0.0.1:${PROXY_PORT},broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}"
   if kubectl -n "$NS_OM" get pod broker-2 >/dev/null 2>&1; then
     map="${map},broker-2=127.0.0.1:${B2_PORT}"
   fi

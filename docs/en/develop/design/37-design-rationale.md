@@ -223,7 +223,15 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 2. **Choice**: Default `/metrics` stays low cardinality. A separate `GET /metrics/topics` uses only `tenant` / `namespace` / `topic` labels. Admin adds `topics stats`, `namespaces stats`, and `tenants stats` (throughput counters, unacked, `backlogMessages`, cursor marks, quota backlog). Authority: [32 §7.2](./32-operations.md).  
 3. **Rejected**: Topic labels on the default scrape; `ledgerId` / `subscription` as Prometheus labels; per-topic histograms.  
 4. **Cost**: One more scrape path; series grow with topics seen on that Broker.  
-5. **Acceptance**: `:9091/metrics` still has no `om_topic_*`; `:9091/metrics/topics` lists `om_topic_produce_ok_total{tenant,namespace,topic}`; `omctl tenants stats public` returns a namespace rollup.
+5. **Acceptance**: `:9091/metrics` still has no `om_topic_*`; `:9091/metrics/topics` lists `om_topic_produce_ok_total{tenant,namespace,topic}`; `omctl tenants stats public` returns a namespace rollup, and after cluster merge nested `namespaces[].scope` is `cluster`.
+
+### 8.9 Proxy forwards Nack on the consume path
+
+1. **Problem**: Customers connect only through Proxy. If Nack lands on bootstrap without rewriting the upstream `consumerId`, the Broker finds no consumer and a Shared hole cannot be redelivered (`M-S4` fails on the Proxy path).  
+2. **Choice**: Proxy routes `Nack` with the same ledger→Owner map as Ack; `ledgerId` is taken from the top-level field, `cumulative`, or `individual[]`; mixed individual batches are split by Owner. Authority: [14](./14-proxy.md).  
+3. **Rejected**: Broadcast Nack to every partition (hits unrelated Owners); require clients to dial Broker.  
+4. **Cost**: Proxy keeps a Message ledger→Owner map.  
+5. **Acceptance**: Shared Nack via Proxy increments `om_topic_nack_total` on the physical partition, and `M-S4` passes.
 
 ---
 

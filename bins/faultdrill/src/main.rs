@@ -307,7 +307,10 @@ async fn spawn_http(drill: Arc<Drill>, addr: &str) -> anyhow::Result<tokio::task
 ///
 /// Steps: load receipt/unique sizes → `Window::snapshot` → JSON.
 async fn stats_handler(State(d): State<Arc<Drill>>) -> Json<Value> {
-    Json(d.window.snapshot(d.receipts.len() as u64, d.consumed.len() as u64))
+    Json(
+        d.window
+            .snapshot(d.receipts.len() as u64, d.consumed.len() as u64),
+    )
 }
 
 #[derive(Deserialize)]
@@ -669,9 +672,7 @@ async fn consume_session(d: &Drill) -> anyhow::Result<()> {
                 if (behind && idle_timeouts >= IDLE_BEHIND) || idle_timeouts >= IDLE_ALWAYS {
                     stop_consume.store(true, Ordering::Relaxed);
                     flow.abort();
-                    bail!(
-                        "idle reconnect after {idle_timeouts} timeouts (behind={behind})"
-                    );
+                    bail!("idle reconnect after {idle_timeouts} timeouts (behind={behind})");
                 }
             }
         }

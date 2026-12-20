@@ -381,7 +381,7 @@ impl BrokerMetrics {
             .expect("cursor_cas"),
             density_alert: IntGauge::new(
                 names::LOAD_DENSITY_ALERT,
-                "1 when this Broker has recorded a density alert",
+                "1 when this Broker currently holds more topics than the density cap",
             )
             .expect("density"),
             meta_ops,

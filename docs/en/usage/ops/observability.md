@@ -69,7 +69,7 @@ Meta `code`: `VersionConflict` `CasRejected` `ShardMoving` `Unavailable`. `NotFo
 | `om_broker_unacked` | gauge | — | Shared/Key_Shared unacked pending |
 | `om_broker_prefetch` | gauge | — | prefetched ledger entries waiting for dispatch |
 | `om_broker_rss_bytes` | gauge | — | process RSS; `0` off Linux |
-| `om_load_density_alert` | gauge | — | 1 when this Broker recorded a density alert |
+| `om_load_density_alert` | gauge | — | 1 when this Broker currently holds more topics than the density cap; returns to 0 after unload/rebalance if the count is back under the cap. Historical alerts remain on Admin `/load/alerts` |
 | `om_produce_requests_total` | counter | — | produce attempts that reached the owner path |
 | `om_produce_errors_total` | counter | `code` | produce failures |
 | `om_produce_latency_seconds` | histogram | — | produce latency |
@@ -133,7 +133,7 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `om_topic_prefetch` | gauge | same | prefetched entries waiting for dispatch |
 | `om_topic_backlog_messages` | gauge | same | slowest-subscription lag vs LAC in entries; Grafana uses `max by` |
 | `om_ns_topics` | gauge | `tenant`,`namespace` | local topic count in this namespace |
-| `om_ns_backlog_bytes` | gauge | same | local namespace produce quota backlog bytes |
+| `om_ns_backlog_bytes` | gauge | same | local namespace quota backlog bytes (produce adds; the first Ack of that physical entry subtracts) |
 | `om_ns_backlog_limit_bytes` | gauge | same | backlog quota; 0 means unlimited |
 | `om_ns_backlog_messages` | gauge | same | topic lag entries summed in the namespace |
 | `om_ns_produce_ok_total` | counter | same | produce successes summed in the namespace |

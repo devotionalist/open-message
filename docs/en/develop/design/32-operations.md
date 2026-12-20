@@ -150,7 +150,7 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Reconciliation | `index_ledger_missing_ol`, `orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
 | Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS/latency/errors, Ack/Nack/redeliver, produce/consume bytes, consume ReadEntry p99, unacked/prefetch, RSS |
-| Load | bundles/broker, over-density alerts |
+| Load | bundles/broker, over-density alerts (`om_load_density_alert` is current over-cap state, not historical alert presence) |
 | Tenant / namespace / topic | Separate `GET /metrics/topics`: `om_topic_*` / `om_ns_*` / `om_tenant_*`; Admin `GET .../topics/{t}/stats`, `GET .../namespaces/{tenant}/{ns}/stats`, `GET .../tenants/{t}/stats`. Default `/metrics` still has none of these labels |
 
 ### 7.2.1 Prometheus scrape (decided)

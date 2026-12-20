@@ -73,7 +73,7 @@ run_portforward() {
   done
   local REPORT="$OUT_DIR/$REPORT_NAME"
   OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-  OM_OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
+  OM_OWNER_MAP="proxy=127.0.0.1:${PROXY_PORT},broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}" \
   OM_TOPIC="$TOPIC" \
   OM_AUTH_TOKEN="$AUTH" \
   OM_MSG_COUNT="$MSG_COUNT" \

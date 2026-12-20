@@ -4,7 +4,7 @@
 //! - bootstraps against a hot-refreshed Broker roster (design/14 §6.1)
 //! - caches Lookup → Owner URLs internally; client-facing Lookup returns **this Proxy**
 //! - opens per-partition Owner upstreams for logical Producer/Subscribe (M2.1 / M2.2)
-//! - routes Send by `partitionKey` / sticky RR; copies message headers; merges consume Message; splits Flow; routes Ack
+//! - routes Send by `partitionKey` / sticky RR; copies message headers; merges consume Message; splits Flow; routes Ack and Nack
 //! - invalidates Owner cache on `NotOwner`
 
 mod metrics;
@@ -590,7 +590,7 @@ impl Proxy {
                         )
                         .await?;
                     }
-                    types::ACK | types::ACK_CUMULATIVE => {
+                    types::ACK | types::ACK_CUMULATIVE | types::NACK => {
                         self.route_ack(&fr, &boot_addr, &owners, &boot_w, &maps)
                             .await?;
                     }
@@ -1024,7 +1024,17 @@ impl Proxy {
         write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw, &self.metrics).await
     }
 
-    /// Route Ack by ledger_id → Owner learned from Message frames; else broadcast.
+    /// Route Ack / Nack by `ledgerId` → Owner learned from Message frames; else broadcast.
+    ///
+    /// Steps:
+    /// 1. Resolve the client `consumerId`.
+    /// 2. Logical consumer: extract ledger ids from top-level `ledgerId`, `cumulative`,
+    ///    and `individual[]`; rewrite the upstream consumer id; split mixed individual
+    ///    acks by owner when ledgers map to different partitions.
+    /// 3. Physical consumer: forward to the bound Owner (or bootstrap).
+    ///
+    /// Unknown ledgers broadcast the frame to every logical partition so N=1 still works
+    /// before the Message mirror fills `ledger_owner`.
     async fn route_ack(
         &self,
         fr: &RawFrame,
@@ -1034,38 +1044,97 @@ impl Proxy {
         maps: &Arc<Mutex<SessionMaps>>,
     ) -> anyhow::Result<()> {
         let cid = body_u64(&fr.header.body, fields::CONSUMER_ID).unwrap_or(0);
-        let ledger = body_u64(&fr.header.body, fields::LEDGER_ID).or_else(|| {
-            fr.header.body.as_ref().and_then(|b| {
-                b.get(fields::CUMULATIVE)
-                    .and_then(|c| c.get(fields::LEDGER_ID))
-                    .and_then(|v| v.as_u64())
-            })
-        });
         let m = maps.lock().await;
         if let Some(lc) = m.logical_consumers.get(&cid).cloned() {
             drop(m);
-            if let Some(lid) = ledger {
-                let mapped = lc.ledger_owner.lock().get(&lid).cloned();
-                if let Some((url, upstream_id)) = mapped {
-                    let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
-                    return forward_to(owners, &url, &raw, &self.metrics).await;
-                }
-            }
-            let parts: Vec<(String, u64)> = lc
-                .partitions
-                .lock()
-                .iter()
-                .map(|p| (p.owner_url.clone(), p.upstream_id))
-                .collect();
-            for (url, upstream_id) in parts {
-                let raw = rewrite_u64_field(fr, fields::CONSUMER_ID, upstream_id)?;
-                let _ = forward_to(owners, &url, &raw, &self.metrics).await;
-            }
-            return Ok(());
+            return self.route_logical_ack(fr, &lc, owners).await;
         }
         let url = m.route_url(m.consumers.get(&cid), boot_addr);
         drop(m);
         write_to_owner_or_boot(owners, boot_w, &url, boot_addr, &fr.raw, &self.metrics).await
+    }
+
+    /// Purpose: Forward one logical Ack/Nack to the Owner(s) that delivered the ledger(s).
+    ///
+    /// Steps:
+    /// 1. When `individual[]` is non-empty, route `cumulative` (if any) by its ledger, then
+    ///    group individual entries by `ledgerId` and forward each group to that owner.
+    /// 2. Otherwise take top-level `ledgerId` or `cumulative.ledgerId`.
+    /// 3. Mapped ledger → one Owner with rewritten `consumerId`; unmapped → broadcast.
+    async fn route_logical_ack(
+        &self,
+        fr: &RawFrame,
+        lc: &LogicalConsumer,
+        owners: &OwnerConns,
+    ) -> anyhow::Result<()> {
+        let inds = fr
+            .header
+            .body
+            .as_ref()
+            .and_then(|b| b.get(fields::INDIVIDUAL))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !inds.is_empty() {
+            if let Some(cum) = fr
+                .header
+                .body
+                .as_ref()
+                .and_then(|b| b.get(fields::CUMULATIVE))
+                .cloned()
+            {
+                let lid = cum.get(fields::LEDGER_ID).and_then(|v| v.as_u64());
+                self.forward_ack_to_ledger(fr, lc, owners, lid, Some(&[]), true)
+                    .await?;
+            }
+            let mut groups: HashMap<Option<u64>, Vec<Value>> = HashMap::new();
+            for ind in inds {
+                let lid = ind.get(fields::LEDGER_ID).and_then(|v| v.as_u64());
+                groups.entry(lid).or_default().push(ind);
+            }
+            for (lid, entries) in groups {
+                self.forward_ack_to_ledger(fr, lc, owners, lid, Some(&entries), false)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let ledger = ack_route_ledger(&fr.header.body);
+        self.forward_ack_to_ledger(fr, lc, owners, ledger, None, true)
+            .await
+    }
+
+    /// Purpose: Send one rewritten Ack/Nack to the Owner of `lid`, or broadcast when unmapped.
+    ///
+    /// Steps:
+    /// 1. Look up `ledger_owner[lid]` when `lid` is present.
+    /// 2. On hit, rewrite `consumerId` (and optional individual/cumulative subset) and forward.
+    /// 3. On miss, rewrite per partition upstream and forward to every Owner; ignore per-Owner
+    ///    write errors so one dead upstream does not fail the client session.
+    async fn forward_ack_to_ledger(
+        &self,
+        fr: &RawFrame,
+        lc: &LogicalConsumer,
+        owners: &OwnerConns,
+        lid: Option<u64>,
+        individual: Option<&[Value]>,
+        keep_cumulative: bool,
+    ) -> anyhow::Result<()> {
+        let mapped = lid.and_then(|id| lc.ledger_owner.lock().get(&id).cloned());
+        if let Some((url, upstream_id)) = mapped {
+            let raw = rewrite_ack_route(fr, upstream_id, individual, keep_cumulative)?;
+            return forward_to(owners, &url, &raw, &self.metrics).await;
+        }
+        let parts: Vec<(String, u64)> = lc
+            .partitions
+            .lock()
+            .iter()
+            .map(|p| (p.owner_url.clone(), p.upstream_id))
+            .collect();
+        for (url, upstream_id) in parts {
+            let raw = rewrite_ack_route(fr, upstream_id, individual, keep_cumulative)?;
+            let _ = forward_to(owners, &url, &raw, &self.metrics).await;
+        }
+        Ok(())
     }
 
     /// Admin GET partitions for logical topic (cached briefly; default 1 on failure).
@@ -1722,6 +1791,63 @@ fn control_ok(fr: &RawFrame, expect_type: &str) -> bool {
         Some("") | Some(err::OK) => true,
         Some(_) => false,
     }
+}
+
+/// Purpose: Pick the ledger used to route Ack/Nack when the body is not a mixed individual batch.
+///
+/// Steps:
+/// 1. Prefer top-level `ledgerId` (Nack / some Ack shapes).
+/// 2. Else `cumulative.ledgerId`.
+/// 3. Else the first `individual[].ledgerId`.
+fn ack_route_ledger(body: &Option<Value>) -> Option<u64> {
+    if let Some(id) = body_u64(body, fields::LEDGER_ID) {
+        return Some(id);
+    }
+    if let Some(id) = body.as_ref().and_then(|b| {
+        b.get(fields::CUMULATIVE)
+            .and_then(|c| c.get(fields::LEDGER_ID))
+            .and_then(|v| v.as_u64())
+    }) {
+        return Some(id);
+    }
+    body.as_ref()
+        .and_then(|b| b.get(fields::INDIVIDUAL))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|ind| ind.get(fields::LEDGER_ID))
+        .and_then(|v| v.as_u64())
+}
+
+/// Re-encode Ack/Nack with the upstream `consumerId`.
+///
+/// Steps:
+/// 1. Clone the header and replace `consumerId`.
+/// 2. When `individual` is `Some`, replace `individual[]` with that subset (empty drops the key).
+/// 3. When `keep_cumulative` is false, drop `cumulative` so a split individual group
+///    does not replay the cumulative mark on the wrong partition.
+fn rewrite_ack_route(
+    fr: &RawFrame,
+    upstream_id: u64,
+    individual: Option<&[Value]>,
+    keep_cumulative: bool,
+) -> anyhow::Result<Vec<u8>> {
+    let mut h = fr.header.clone();
+    let mut body = h.body.clone().unwrap_or_else(|| json!({}));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(fields::CONSUMER_ID.to_string(), json!(upstream_id));
+        if let Some(inds) = individual {
+            if inds.is_empty() {
+                obj.remove(fields::INDIVIDUAL);
+            } else {
+                obj.insert(fields::INDIVIDUAL.to_string(), json!(inds));
+            }
+        }
+        if !keep_cumulative {
+            obj.remove(fields::CUMULATIVE);
+        }
+    }
+    h.body = Some(body);
+    Ok(encode(&h, &fr.payload)?)
 }
 
 /// Re-encode a frame with one u64 body field replaced (producer/consumer id remap).

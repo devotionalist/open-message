@@ -224,7 +224,15 @@
 2. **选型**：默认 `/metrics` 仍低基数。另开 `GET /metrics/topics`，label 只用 `tenant` / `namespace` / `topic`。Admin 补 `topics stats`、`namespaces stats`、`tenants stats`（含吞吐计数、unacked、`backlogMessages`、cursor mark、配额 backlog）。权威在 [32 §7.2](./32-operations.md)。  
 3. **放弃**：默认 scrape 带 topic；把 `ledgerId` / `subscription` 做成 Prometheus label；每 topic 直方图。  
 4. **代价**：多一个 scrape path；系列数随本机 topic 数涨。  
-5. **验收**：`:9091/metrics` 仍无 `om_topic_*`；`:9091/metrics/topics` 列出 `om_topic_produce_ok_total{tenant,namespace,topic}`；`omctl tenants stats public` 返回 namespace 汇总。
+5. **验收**：`:9091/metrics` 仍无 `om_topic_*`；`:9091/metrics/topics` 列出 `om_topic_produce_ok_total{tenant,namespace,topic}`；`omctl tenants stats public` 返回 namespace 汇总，且集群合并后嵌套 `namespaces[].scope` 为 `cluster`。
+
+### 8.9 Proxy 消费路径转发 Nack
+
+1. **问题**：客户只连 Proxy。Nack 若落到 bootstrap 且不改写上游 `consumerId`，Broker 找不到 consumer，Shared 洞位无法重投（`M-S4` 在 Proxy 路径失败）。  
+2. **选型**：Proxy 把 `Nack` 与 `Ack` 走同一 ledger→Owner 路由；`ledgerId` 从顶层、`cumulative`、`individual[]` 提取；跨分区 individual 批按 Owner 拆开。权威在 [14](./14-proxy.md)。  
+3. **放弃**：Nack 广播到所有分区（会打到无关 Owner）；要求客户端直连 Broker。  
+4. **代价**：Proxy 多记 Message 的 ledger→Owner 映射。  
+5. **验收**：经 Proxy 的 Shared Nack 使对应物理分区 `om_topic_nack_total` 增加，且 `M-S4` 通过。
 
 ---
 

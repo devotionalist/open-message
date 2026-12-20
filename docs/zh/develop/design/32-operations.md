@@ -150,7 +150,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 对账 | `index_ledger_missing_ol`、`orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup 刷新/命中/延迟、上游失败、连接数、Owner 连接、按 `op` 的请求/延迟、reply `code` 错误、producer/consumer、roster、RSS |
 | Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS/延迟/错误、Ack/Nack/redeliver、produce/consume bytes、consume ReadEntry p99、unacked/prefetch、RSS |
-| Load | bundles/broker、超密度告警 |
+| Load | bundles/broker、超密度告警（`om_load_density_alert` 报当前是否超上限，不是历史是否记录过） |
 | 租户 / namespace / topic | 独立口 `GET /metrics/topics`：`om_topic_*` / `om_ns_*` / `om_tenant_*`；Admin `GET .../topics/{t}/stats`、`GET .../namespaces/{tenant}/{ns}/stats`、`GET .../tenants/{t}/stats`。默认 `/metrics` 仍不含这些 label |
 
 ### 7.2.1 Prometheus 抓取（已定）

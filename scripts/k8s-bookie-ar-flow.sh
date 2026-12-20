@@ -177,7 +177,7 @@ if [[ -z "$LEADER_BEFORE" ]]; then
   exit 1
 fi
 
-OWNER_MAP="broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}"
+OWNER_MAP="proxy=127.0.0.1:${PROXY_PORT},broker-0=127.0.0.1:${B0_PORT},broker-1=127.0.0.1:${B1_PORT}"
 
 section "1. Produce"
 set +e

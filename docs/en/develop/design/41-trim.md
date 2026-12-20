@@ -29,7 +29,7 @@ Rationale template: [37](./37-design-rationale.md).
 A ledger may be trimmed only when:
 
 1. It is a prefix member of the Index chain **before OPEN**;
-2. OL LedgerMeta is **CLOSED** (authoritative; Index hint is unused);
+2. OL LedgerMeta is **CLOSED** (authoritative; Index hint is unused; the blob must decode from current and legacy Oxia JSON, see [19](./19-open-ledger-integration.md));
 3. The topic has **at least one** durable cursor, and **every** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`);
 4. Namespace `retention_ms<=0` (unset: delete as soon as fully acked), or `now >= fullyAckedAt + retention_ms`.
 

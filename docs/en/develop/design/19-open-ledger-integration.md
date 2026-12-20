@@ -85,6 +85,8 @@ Consume:
 
 `LedgerIndex.openStateHint` is a cache hint only; **authoritative OPEN/CLOSED is open-ledger LedgerMeta**.
 
+Broker Oxia reads of LedgerMeta accept the older JSON shape: nested `quorum:{e,qw,qa}`, `state` as `Open`/`Closed`/`InRecovery`, and a byte-array `master_key`. New writes still use flat `e/qw/qa`, `OPEN`/`CLOSED`/`IN_RECOVERY`, and `master_key_b64`. A decode failure makes trim skip that ledger, so disk is not reclaimed.
+
 ## 5. Metadata backends may separate
 
 | Use | Suggestion |

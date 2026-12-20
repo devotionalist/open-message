@@ -4,7 +4,7 @@
 //! keys (`/om/`). Values are JSON [`WireMeta`] blobs with Oxia CAS versions
 //! mapped onto `LedgerMeta::meta_version`.
 
-use crate::{meta_state, ol_defaults, ol_kv};
+use crate::{meta_state, meta_state_legacy, ol_defaults, ol_kv};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use om_metadata::{Error as MetaError, OxiaKv};
 use open_ledger_client::{
@@ -34,6 +34,31 @@ struct WireMeta {
 struct WireFragment {
     first_entry_id: u64,
     ensemble: Vec<String>,
+}
+
+/// Nested quorum used by older LedgerMeta JSON (`"quorum":{"e":3,"qw":3,"qa":2}`).
+#[derive(Deserialize)]
+struct WireQuorum {
+    e: u32,
+    qw: u32,
+    qa: u32,
+}
+
+/// Decode-only LedgerMeta JSON: current flat `e/qw/qa` plus the legacy nested shape.
+#[derive(Deserialize)]
+struct WireMetaIn {
+    ledger_id: u64,
+    e: Option<u32>,
+    qw: Option<u32>,
+    qa: Option<u32>,
+    quorum: Option<WireQuorum>,
+    state: String,
+    last_entry_id: i64,
+    #[serde(default)]
+    fragments: Vec<WireFragment>,
+    master_key_b64: Option<String>,
+    master_key: Option<Vec<u8>>,
+    meta_version: u64,
 }
 
 /// [`LedgerMetaStore`] backed by Oxia KV under a configurable key prefix.
@@ -259,34 +284,22 @@ fn encode(meta: &LedgerMeta) -> OlResult<Vec<u8>> {
 /// Decode JSON; prefer the Oxia store version over the embedded `meta_version`.
 ///
 /// Steps:
-/// 1. `serde_json::from_slice` into [`WireMeta`].
-/// 2. Parse state string; base64-decode master key; rebuild fragments/quorum.
-/// 3. Set `meta_version = store_version.max(wire.meta_version)`.
+/// 1. `serde_json::from_slice` into [`WireMetaIn`] (current flat quorum or legacy nested `quorum`).
+/// 2. Parse `OPEN`/`CLOSED`/`IN_RECOVERY` and legacy `Open`/`Closed`/`InRecovery`.
+/// 3. Master key from `master_key_b64` or legacy byte-array `master_key`.
+/// 4. Set `meta_version = store_version.max(wire.meta_version)`.
 ///
-/// Failure: bad JSON, unknown state, invalid master-key base64.
+/// Failure: bad JSON, unknown state, missing quorum, missing/invalid master key.
+/// Encode still writes the current flat shape; a later CAS rewrites legacy blobs.
 fn decode(raw: &[u8], store_version: u64) -> OlResult<LedgerMeta> {
-    let wire: WireMeta =
+    let wire: WireMetaIn =
         serde_json::from_slice(raw).map_err(|e| OlError::Internal(format!("decode meta: {e}")))?;
-    let state = match wire.state.as_str() {
-        meta_state::OPEN => MetaState::Open,
-        meta_state::IN_RECOVERY => MetaState::InRecovery,
-        meta_state::CLOSED => MetaState::Closed,
-        other => {
-            return Err(OlError::InvalidArgument(format!(
-                "unknown meta state {other}"
-            )))
-        }
-    };
-    let master_key = B64
-        .decode(wire.master_key_b64)
-        .map_err(|e| OlError::Internal(format!("master key: {e}")))?;
+    let state = parse_meta_state(&wire.state)?;
+    let (e, qw, qa) = quorum_from_wire(&wire)?;
+    let master_key = master_key_from_wire(&wire)?;
     Ok(LedgerMeta {
         ledger_id: wire.ledger_id,
-        quorum: Quorum {
-            e: wire.e,
-            qw: wire.qw,
-            qa: wire.qa,
-        },
+        quorum: Quorum { e, qw, qa },
         state,
         last_entry_id: wire.last_entry_id,
         fragments: wire
@@ -300,6 +313,53 @@ fn decode(raw: &[u8], store_version: u64) -> OlResult<LedgerMeta> {
         master_key,
         meta_version: store_version.max(wire.meta_version),
     })
+}
+
+/// Purpose: Map current and legacy LedgerMeta `state` strings onto [`MetaState`].
+///
+/// Steps: match uppercase current tokens, then legacy mixed-case tokens; else `InvalidArgument`.
+fn parse_meta_state(state: &str) -> OlResult<MetaState> {
+    match state {
+        meta_state::OPEN | meta_state_legacy::OPEN => Ok(MetaState::Open),
+        meta_state::IN_RECOVERY | meta_state_legacy::IN_RECOVERY => Ok(MetaState::InRecovery),
+        meta_state::CLOSED | meta_state_legacy::CLOSED => Ok(MetaState::Closed),
+        other => Err(OlError::InvalidArgument(format!(
+            "unknown meta state {other}"
+        ))),
+    }
+}
+
+/// Purpose: Read E/Qw/Qa from flat fields or a nested legacy `quorum` object.
+///
+/// Steps: prefer `e`+`qw`+`qa` when all three are present; else use `quorum`; else error.
+fn quorum_from_wire(wire: &WireMetaIn) -> OlResult<(u32, u32, u32)> {
+    if let (Some(e), Some(qw), Some(qa)) = (wire.e, wire.qw, wire.qa) {
+        return Ok((e, qw, qa));
+    }
+    if let Some(q) = &wire.quorum {
+        return Ok((q.e, q.qw, q.qa));
+    }
+    Err(OlError::Internal(
+        "decode meta: missing quorum e/qw/qa".into(),
+    ))
+}
+
+/// Purpose: Decode the ledger master key from current base64 or a legacy byte array.
+///
+/// Steps:
+/// 1. Non-empty `master_key_b64` → standard base64 decode.
+/// 2. Else `master_key` byte array.
+/// 3. Missing both → error.
+fn master_key_from_wire(wire: &WireMetaIn) -> OlResult<Vec<u8>> {
+    if let Some(b64) = wire.master_key_b64.as_deref().filter(|s| !s.is_empty()) {
+        return B64
+            .decode(b64)
+            .map_err(|e| OlError::Internal(format!("master key: {e}")));
+    }
+    if let Some(bytes) = &wire.master_key {
+        return Ok(bytes.clone());
+    }
+    Err(OlError::Internal("decode meta: missing master key".into()))
 }
 
 impl LedgerMetaStore for OxiaLedgerMetaStore {
@@ -367,5 +427,71 @@ impl LedgerMetaStore for OxiaLedgerMetaStore {
             Err(OlError::VersionConflict(_)) => Err(OlError::VersionConflict(stored.ledger_id)),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_current_flat_meta() {
+        let raw = br#"{
+            "ledger_id":480,
+            "e":3,"qw":3,"qa":2,
+            "state":"CLOSED",
+            "last_entry_id":12,
+            "fragments":[{"first_entry_id":0,"ensemble":["b0","b1","b2"]}],
+            "master_key_b64":"b3Blbg==",
+            "meta_version":9
+        }"#;
+        let meta = decode(raw, 11).unwrap();
+        assert_eq!(meta.ledger_id, 480);
+        assert_eq!(meta.quorum.e, 3);
+        assert_eq!(meta.quorum.qa, 2);
+        assert_eq!(meta.state, MetaState::Closed);
+        assert_eq!(meta.last_entry_id, 12);
+        assert_eq!(meta.master_key, b"open");
+        assert_eq!(meta.meta_version, 11);
+        let encoded = encode(&meta).unwrap();
+        let again = decode(&encoded, 11).unwrap();
+        assert_eq!(again.state, MetaState::Closed);
+        assert_eq!(again.master_key, b"open");
+    }
+
+    #[test]
+    fn decode_legacy_nested_quorum_and_byte_master_key() {
+        let raw = br#"{
+            "ledger_id":127,
+            "quorum":{"e":3,"qw":3,"qa":2},
+            "state":"Closed",
+            "last_entry_id":-1,
+            "fragments":[{"first_entry_id":0,"ensemble":["bookie-0"]}],
+            "master_key":[111,112,101,110],
+            "meta_version":505270
+        }"#;
+        let meta = decode(raw, 505270).unwrap();
+        assert_eq!(meta.ledger_id, 127);
+        assert_eq!(meta.quorum.qw, 3);
+        assert_eq!(meta.state, MetaState::Closed);
+        assert_eq!(meta.last_entry_id, -1);
+        assert_eq!(meta.master_key, b"open");
+        assert_eq!(meta.fragments.len(), 1);
+    }
+
+    #[test]
+    fn decode_legacy_open_state() {
+        let raw = br#"{
+            "ledger_id":78,
+            "quorum":{"e":3,"qw":3,"qa":2},
+            "state":"Open",
+            "last_entry_id":4,
+            "fragments":[],
+            "master_key":[1,2,3],
+            "meta_version":2
+        }"#;
+        let meta = decode(raw, 2).unwrap();
+        assert_eq!(meta.state, MetaState::Open);
+        assert_eq!(meta.last_entry_id, 4);
     }
 }

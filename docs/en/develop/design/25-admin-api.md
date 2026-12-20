@@ -43,7 +43,7 @@ Changing a path or field name is an ops-contract break and must update `om-admin
 | `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`; or delete `{topic}-partition-{i}` directly |
 | `GET .../topics/{topic}/stats` | Throughput summary, `backlogMessages`, owner, chain length, cursor marks and per-subscription lag (no full ledger list). A logical name sums `{topic}-partition-{i}`; a physical leaf reports that shard only |
 | `GET /admin/v1/namespaces/{tenant}/{ns}/stats` | Topic list and RED rollup for the namespace, plus quota backlog; cluster-merge by default |
-| `GET /admin/v1/tenants/{tenant}/stats` | Namespace rollup for the tenant; cluster-merge by default |
+| `GET /admin/v1/tenants/{tenant}/stats` | Namespace rollup for the tenant; cluster-merge by default (nested `namespaces[].scope=cluster`) |
 | `GET .../topics/{topic}/internalStats` | Per-topic ordered `ledgers[]` (Pulsar stats-internal; on demand) |
 | `GET .../brokers` | NodeStore list |
 | `POST .../bundles/{id}/unload` | Graceful Unload |
@@ -91,7 +91,7 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
 | `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load + produce/consume counters + unacked + `backlogMessages` + cursor marks and per-subscription lag; a logical name sums `{topic}-partition-{i}`; not full throughput histograms; **no** full `ledgerIds`; hops to Owner Admin when this Broker is not owner and has not loaded the topic) |
 | `GET .../namespaces/{tenant}/{ns}/stats` | **Implemented** (topic list and RED; `?local=true` is this Broker only) |
-| `GET .../tenants/{tenant}/stats` | **Implemented** (namespace rollup; `?local=true` is this Broker only) |
+| `GET .../tenants/{tenant}/stats` | **Implemented** (namespace rollup; `?local=true` is this Broker only; after cluster merge, top-level and nested namespace `scope` are both `cluster`) |
 | `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; logical names expand physical partitions; entries/size pending OL) |
 | `GET .../brokers` | **Implemented** (NodeStore) |
 | `POST .../load` | **Implemented** (local Acquire); `?broker=` → **Admin HTTP forward** to peer local load (NodeStore `admin_http`; `X-OM-Load-Forwarded` anti-loop) |

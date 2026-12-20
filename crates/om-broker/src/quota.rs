@@ -136,16 +136,20 @@ struct NsState {
 pub struct Limiter {
     policies: Mutex<HashMap<String, Policy>>,
     state: Mutex<HashMap<String, NsState>>,
+    /// Produce sizes still counted until the first Ack of that physical entry.
+    /// Key: `(topic_fqn, ledger_id, entry_id)` → `(ns_id, bytes)`.
+    unacked: Mutex<HashMap<(String, u64, i64), (String, i64)>>,
 }
 
 impl Limiter {
     /// Empty limiter with no policies or namespace state yet.
     ///
-    /// Steps: allocate empty policy and state maps under mutexes.
+    /// Steps: allocate empty policy, state, and unacked-entry maps under mutexes.
     pub fn new() -> Self {
         Self {
             policies: Mutex::new(HashMap::new()),
             state: Mutex::new(HashMap::new()),
+            unacked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -213,11 +217,12 @@ impl Limiter {
         true
     }
 
-    /// Purpose: Adjust the soft backlog counter after a successful produce.
+    /// Purpose: Adjust the soft backlog counter after produce or Ack.
     ///
     /// Steps:
     /// 1. Ensure namespace state exists.
-    /// 2. Add `delta` (typically payload length) to `backlog`.
+    /// 2. Add `delta` (payload length, or negative on Ack release) to `backlog`.
+    /// 3. Floor the counter at 0 so a restart or double Ack cannot go negative.
     pub fn add_backlog(&self, ns: &str, delta: i64) {
         let mut st = self.state.lock();
         let slot = st.entry(ns.to_string()).or_insert(NsState {
@@ -225,7 +230,63 @@ impl Limiter {
             last: None,
             backlog: 0,
         });
-        slot.backlog += delta;
+        slot.backlog = (slot.backlog + delta).max(0);
+    }
+
+    /// Purpose: Count a newly appended entry toward namespace backlog bytes.
+    ///
+    /// Steps:
+    /// 1. Add `bytes` to the namespace backlog counter.
+    /// 2. Record `(topic, ledger, entry) → (ns, bytes)` so the first Ack can subtract once.
+    ///
+    /// Duplicate keys keep the first size (idempotent produce hits skip this path).
+    pub fn record_produce(&self, ns: &str, topic: &str, ledger_id: u64, entry_id: u64, bytes: i64) {
+        self.add_backlog(ns, bytes);
+        self.unacked
+            .lock()
+            .entry((topic.to_string(), ledger_id, entry_id as i64))
+            .or_insert((ns.to_string(), bytes));
+    }
+
+    /// Purpose: Subtract one physical entry from namespace backlog after it is acked.
+    ///
+    /// Steps:
+    /// 1. Remove the recorded produce size for `(topic, ledger, entry)`.
+    /// 2. Missing key is a no-op (already released, Broker restart, or never recorded).
+    /// 3. Subtract the stored bytes; [`Self::add_backlog`] floors the counter at 0.
+    ///
+    /// The first Ack of any subscription releases the entry so multi-sub Acks cannot
+    /// double-subtract.
+    pub fn release_acked_entry(&self, topic: &str, ledger_id: u64, entry_id: i64) {
+        let removed = self
+            .unacked
+            .lock()
+            .remove(&(topic.to_string(), ledger_id, entry_id));
+        if let Some((ns, bytes)) = removed {
+            self.add_backlog(&ns, -bytes);
+        }
+    }
+
+    /// Purpose: Subtract every recorded entry on `topic` at or before a cumulative Ack.
+    ///
+    /// Steps:
+    /// 1. Collect keys for `topic` whose `(ledger_id, entry_id)` is ≤ `(cum_ledger, cum_entry)`.
+    /// 2. Release each collected key once via [`Self::release_acked_entry`].
+    ///
+    /// Ledger ids are globally increasing, so lexicographic order matches chain order.
+    pub fn release_acked_cumulative(&self, topic: &str, cum_ledger: u64, cum_entry: i64) {
+        let keys: Vec<(String, u64, i64)> = self
+            .unacked
+            .lock()
+            .keys()
+            .filter(|(t, lid, eid)| {
+                t == topic && (*lid < cum_ledger || (*lid == cum_ledger && *eid <= cum_entry))
+            })
+            .cloned()
+            .collect();
+        for (_, lid, eid) in keys {
+            self.release_acked_entry(topic, lid, eid);
+        }
     }
 
     /// Purpose: True when backlog is under the policy ceiling (or unlimited).
@@ -249,11 +310,7 @@ impl Limiter {
     ///
     /// Steps: lock state → read `backlog` or return 0.
     pub fn backlog(&self, ns: &str) -> i64 {
-        self.state
-            .lock()
-            .get(ns)
-            .map(|s| s.backlog)
-            .unwrap_or(0)
+        self.state.lock().get(ns).map(|s| s.backlog).unwrap_or(0)
     }
 }
 
@@ -300,5 +357,33 @@ mod tests {
         p.persistence_qw = 3;
         p.persistence_qa = 2;
         assert!(p.validate_persistence().is_ok());
+    }
+
+    #[test]
+    fn backlog_releases_once_on_first_ack() {
+        let lim = Limiter::new();
+        lim.record_produce(
+            "public/default",
+            "public/default/orders-partition-0",
+            9,
+            0,
+            40,
+        );
+        lim.record_produce(
+            "public/default",
+            "public/default/orders-partition-0",
+            9,
+            1,
+            10,
+        );
+        assert_eq!(lim.backlog("public/default"), 50);
+        lim.release_acked_entry("public/default/orders-partition-0", 9, 0);
+        assert_eq!(lim.backlog("public/default"), 10);
+        lim.release_acked_entry("public/default/orders-partition-0", 9, 0);
+        assert_eq!(lim.backlog("public/default"), 10);
+        lim.release_acked_cumulative("public/default/orders-partition-0", 9, 1);
+        assert_eq!(lim.backlog("public/default"), 0);
+        lim.release_acked_cumulative("public/default/orders-partition-0", 9, 1);
+        assert_eq!(lim.backlog("public/default"), 0);
     }
 }

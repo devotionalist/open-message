@@ -280,7 +280,12 @@ pub fn encode_topics_text(
         let labels = topic_labels(&t.tenant, &t.namespace, &t.topic);
         write_sample(&mut out, prom_topic::PRODUCE_OK, &labels, t.produce_ok);
         write_sample(&mut out, prom_topic::PRODUCE_ERR, &labels, t.produce_err);
-        write_sample(&mut out, prom_topic::PRODUCE_BYTES, &labels, t.produce_bytes);
+        write_sample(
+            &mut out,
+            prom_topic::PRODUCE_BYTES,
+            &labels,
+            t.produce_bytes,
+        );
         write_sample(
             &mut out,
             prom_topic::CONSUME_MESSAGES,
@@ -667,12 +672,18 @@ mod tests {
         backlog.insert(("public".into(), "default".into()), (40, 1000));
         let (ns, tenants) = rollup(&[live.clone()], &backlog);
         let text = encode_topics_text(&[live], &ns, &tenants);
-        assert!(text.contains("om_topic_produce_ok_total{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 1"));
+        assert!(text.contains(
+            "om_topic_produce_ok_total{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 1"
+        ));
         assert!(text.contains("om_ns_backlog_bytes{tenant=\"public\",namespace=\"default\"} 40"));
         assert!(text.contains("om_tenant_produce_ok_total{tenant=\"public\"} 1"));
         assert!(text.contains("om_topic_redeliver_total"));
-        assert!(text.contains("om_topic_backlog_messages{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 4"));
-        assert!(text.contains("om_ns_consume_bytes_total{tenant=\"public\",namespace=\"default\"} 8"));
+        assert!(text.contains(
+            "om_topic_backlog_messages{tenant=\"public\",namespace=\"default\",topic=\"orders\"} 4"
+        ));
+        assert!(
+            text.contains("om_ns_consume_bytes_total{tenant=\"public\",namespace=\"default\"} 8")
+        );
         assert!(text.contains("om_tenant_backlog_messages{tenant=\"public\"} 4"));
     }
 

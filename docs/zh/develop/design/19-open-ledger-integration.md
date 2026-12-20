@@ -85,6 +85,8 @@ Produce:
 
 `LedgerIndex.openStateHint` 仅缓存提示；**权威 OPEN/CLOSED 以 open-ledger LedgerMeta 为准**。
 
+Broker 侧 Oxia 读 LedgerMeta 时兼容旧 JSON：嵌套 `quorum:{e,qw,qa}`、`state` 为 `Open`/`Closed`/`InRecovery`、`master_key` 字节数组；新写入仍用扁平 `e/qw/qa`、`OPEN`/`CLOSED`/`IN_RECOVERY`、`master_key_b64`。解码失败则 trim 跳过该本，盘无法回收。
+
 ## 5. Metadata 后端可分离
 
 | 用途 | 建议 |

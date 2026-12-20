@@ -69,9 +69,9 @@ async fn main() -> Result<()> {
     let want = std::env::var(ENV_SCENARIO).unwrap_or_else(|_| "all".into());
     let selected: Vec<String> = if want == "all" {
         [
-            "M-E1", "M-E2", "M-F1", "M-F2", "M-S1", "M-S2", "M-S3", "M-S4", "M-S5", "M-S6",
-            "M-S7", "M-K1", "M-K2", "M-K3", "M-X1", "M-X2", "M-A1", "M-A2", "M-A3", "M-A4",
-            "M-I1", "M-I2", "M-L1", "M-ST1", "M-ST2",
+            "M-E1", "M-E2", "M-F1", "M-F2", "M-S1", "M-S2", "M-S3", "M-S4", "M-S5", "M-S6", "M-S7",
+            "M-K1", "M-K2", "M-K3", "M-X1", "M-X2", "M-A1", "M-A2", "M-A3", "M-A4", "M-I1", "M-I2",
+            "M-L1", "M-ST1", "M-ST2",
         ]
         .into_iter()
         .map(str::to_string)
@@ -97,9 +97,8 @@ async fn main() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let topic = std::env::var(env::TOPIC).unwrap_or_else(|_| {
-            format!("public/default/sc-{id}-{stamp}")
-        });
+        let topic =
+            std::env::var(env::TOPIC).unwrap_or_else(|_| format!("public/default/sc-{id}-{stamp}"));
         // warm: ensure owner via lookup (retry Unavailable)
         let mut warm_ok = false;
         for attempt in 0..20 {
@@ -258,7 +257,8 @@ async fn run_p_only(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 /// C-ONLY: Exclusive Earliest consume exactly N (or fail).
 async fn run_c_only(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count;
-    let sub = std::env::var("OM_SUBSCRIPTION").unwrap_or_else(|_| format!("dur-sub-{}", std::process::id()));
+    let sub = std::env::var("OM_SUBSCRIPTION")
+        .unwrap_or_else(|_| format!("dur-sub-{}", std::process::id()));
     let got = consume_n(
         ctx,
         topic,
@@ -351,9 +351,29 @@ async fn run_m_e1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_e2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     produce_n(ctx, topic, "p-e2", 4, |i| format!("e2-{i}").into_bytes()).await?;
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-e2", modes::EXCLUSIVE, 1, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-e2",
+        modes::EXCLUSIVE,
+        1,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 100).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-e2", modes::EXCLUSIVE, 2, 0, None).await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-e2",
+        modes::EXCLUSIVE,
+        2,
+        0,
+        None,
+    )
+    .await?;
     let err_s = c2.subscribe_err.clone();
     let busy = err_s.as_deref() == Some(err::CONSUMER_BUSY);
     drop(c1);
@@ -374,10 +394,28 @@ async fn run_m_f1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count;
     let owner = resolve_owner(ctx, topic).await?;
     // priority 0 = active, 10 = standby
-    let active =
-        open_consumer(&owner, &ctx.auth, topic, "sub-f1", modes::FAILOVER, 1, 0, None).await?;
-    let standby =
-        open_consumer(&owner, &ctx.auth, topic, "sub-f1", modes::FAILOVER, 2, 10, None).await?;
+    let active = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-f1",
+        modes::FAILOVER,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let standby = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-f1",
+        modes::FAILOVER,
+        2,
+        10,
+        None,
+    )
+    .await?;
     if active.subscribe_err.is_some() || standby.subscribe_err.is_some() {
         bail!(
             "subscribe err active={:?} standby={:?}",
@@ -398,7 +436,11 @@ async fn run_m_f1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     Ok(Outcome {
         id: "M-F1",
         ok,
-        detail: format!("active={} standby={} (want active={n} standby=0)", ag.len(), sg.len()),
+        detail: format!(
+            "active={} standby={} (want active={n} standby=0)",
+            ag.len(),
+            sg.len()
+        ),
     })
 }
 
@@ -407,18 +449,42 @@ async fn run_m_f2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count;
     let half = n / 2;
     let owner = resolve_owner(ctx, topic).await?;
-    let active =
-        open_consumer(&owner, &ctx.auth, topic, "sub-f2", modes::FAILOVER, 1, 0, None).await?;
-    let standby =
-        open_consumer(&owner, &ctx.auth, topic, "sub-f2", modes::FAILOVER, 2, 10, None).await?;
+    let active = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-f2",
+        modes::FAILOVER,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let standby = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-f2",
+        modes::FAILOVER,
+        2,
+        10,
+        None,
+    )
+    .await?;
     flow(&active.w, 1, 10_000).await?;
     flow(&standby.w, 2, 10_000).await?;
-    produce_n(ctx, topic, "p-f2", half, |i| format!("f2a-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-f2", half, |i| {
+        format!("f2a-{i}").into_bytes()
+    })
+    .await?;
     let first = drain_until(&active, half, Duration::from_secs(45), true).await?;
     drop(active); // disconnect active → server detach + Failover pick_active
     sleep(Duration::from_secs(2)).await;
     flow(&standby.w, 2, 10_000).await?;
-    produce_n(ctx, topic, "p-f2b", n - half, |i| format!("f2b-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-f2b", n - half, |i| {
+        format!("f2b-{i}").into_bytes()
+    })
+    .await?;
     let second = drain_until(&standby, n - half, Duration::from_secs(60), true).await?;
     let ok = first.len() as u64 == half && second.len() as u64 == n - half;
     Ok(Outcome {
@@ -437,8 +503,28 @@ async fn run_m_f2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_s1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count;
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s1", modes::SHARED, 1, 0, None).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-s1", modes::SHARED, 2, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s1",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s1",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 10_000).await?;
     flow(&c2.w, 2, 10_000).await?;
     produce_n(ctx, topic, "p-s1", n, |i| format!("s1-{i}").into_bytes()).await?;
@@ -460,7 +546,17 @@ async fn run_m_s1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 /// M-S2: Shared Nack → redelivery (redelivery counter > 0).
 async fn run_m_s2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s2", modes::SHARED, 1, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s2",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 10).await?;
     produce_n(ctx, topic, "p-s2", 1, |_| b"nack-me".to_vec()).await?;
     let msg = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
@@ -484,8 +580,28 @@ async fn run_m_s2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_s3(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count;
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s3", modes::SHARED, 1, 0, None).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-s3", modes::SHARED, 2, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s3",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s3",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 10_000).await?;
     flow(&c2.w, 2, 10_000).await?;
     produce_n(ctx, topic, "p-s3", n, |i| format!("s3-{i}").into_bytes()).await?;
@@ -533,8 +649,10 @@ async fn run_m_k1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     flow(&c_lo.w, 1, 10_000).await?;
     flow(&c_hi.w, 2, 10_000).await?;
     // Produce varied payloads so hashes spread.
-    produce_n(ctx, topic, "p-k1", n, |i| format!("keyshared-payload-{i:04}").into_bytes())
-        .await?;
+    produce_n(ctx, topic, "p-k1", n, |i| {
+        format!("keyshared-payload-{i:04}").into_bytes()
+    })
+    .await?;
     let (lo, hi) = tokio::join!(
         drain_until(&c_lo, n, Duration::from_secs(60), false),
         drain_until(&c_hi, n, Duration::from_secs(60), false),
@@ -565,7 +683,10 @@ async fn run_m_k2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     )
     .await?;
     flow(&c1.w, 1, 10_000).await?;
-    produce_n(ctx, topic, "p-k2a", n / 2, |i| format!("k2a-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-k2a", n / 2, |i| {
+        format!("k2a-{i}").into_bytes()
+    })
+    .await?;
     let c2 = open_consumer(
         &owner,
         &ctx.auth,
@@ -578,7 +699,10 @@ async fn run_m_k2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     )
     .await?;
     flow(&c2.w, 2, 10_000).await?;
-    produce_n(ctx, topic, "p-k2b", n - n / 2, |i| format!("k2b-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-k2b", n - n / 2, |i| {
+        format!("k2b-{i}").into_bytes()
+    })
+    .await?;
     let (g1, g2) = tokio::join!(
         drain_until(&c1, n, Duration::from_secs(60), false),
         drain_until(&c2, n, Duration::from_secs(60), false),
@@ -606,13 +730,26 @@ async fn run_m_x1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
         None,
     )
     .await?;
-    let sh = open_consumer(&owner, &ctx.auth, topic, "sub-x1-sh", modes::SHARED, 2, 0, None)
-        .await?;
+    let sh = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-x1-sh",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
     flow(&ex.w, 1, 10_000).await?;
     flow(&sh.w, 2, 10_000).await?;
     let half = n / 2;
-    let p1 = produce_n(ctx, topic, "p-x1a", half, |i| format!("x1a-{i}").into_bytes());
-    let p2 = produce_n(ctx, topic, "p-x1b", n - half, |i| format!("x1b-{i}").into_bytes());
+    let p1 = produce_n(ctx, topic, "p-x1a", half, |i| {
+        format!("x1a-{i}").into_bytes()
+    });
+    let p2 = produce_n(ctx, topic, "p-x1b", n - half, |i| {
+        format!("x1b-{i}").into_bytes()
+    });
     let (r1, r2) = tokio::join!(p1, p2);
     r1?;
     r2?;
@@ -626,7 +763,11 @@ async fn run_m_x1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     Ok(Outcome {
         id: "M-X1",
         ok,
-        detail: format!("exclusive={} shared={} (independent cursors)", e.len(), s.len()),
+        detail: format!(
+            "exclusive={} shared={} (independent cursors)",
+            e.len(),
+            s.len()
+        ),
     })
 }
 
@@ -777,7 +918,10 @@ async fn run_m_a3(ctx: &Ctx, topic: &str) -> Result<Outcome> {
         detail: if ok {
             "IncompatibleSubscriptionMode".into()
         } else {
-            format!("expected IncompatibleSubscriptionMode got {:?}", sh.subscribe_err)
+            format!(
+                "expected IncompatibleSubscriptionMode got {:?}",
+                sh.subscribe_err
+            )
         },
     })
 }
@@ -786,7 +930,10 @@ async fn run_m_a3(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_a4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count.max(8);
     let half = n / 2;
-    produce_n(ctx, topic, "p-a4a", half, |i| format!("a4-old-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-a4a", half, |i| {
+        format!("a4-old-{i}").into_bytes()
+    })
+    .await?;
     let owner = resolve_owner(ctx, topic).await?;
     let latest = open_consumer_with_initial(
         &owner,
@@ -806,7 +953,10 @@ async fn run_m_a4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     flow(&latest.w, 1, 10_000).await?;
     // Should not drain the backlog immediately.
     let sneak = drain_until(&latest, half, Duration::from_secs(2), true).await?;
-    produce_n(ctx, topic, "p-a4b", half, |i| format!("a4-new-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-a4b", half, |i| {
+        format!("a4-new-{i}").into_bytes()
+    })
+    .await?;
     let after = drain_until(&latest, half, Duration::from_secs(45), true).await?;
     let earliest = open_consumer_with_initial(
         &owner,
@@ -848,7 +998,17 @@ async fn run_c_ap_pre(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let kill_pod = broker_pod_from_url(&raw_owner);
     let owner = rewrite_owner(&raw_owner, &ctx.owner_map);
     produce_n(ctx, topic, "p-ap", n, |i| format!("ap-{i}").into_bytes()).await?;
-    let c = open_consumer(&owner, &ctx.auth, topic, "sub-ap", modes::EXCLUSIVE, 1, 0, None).await?;
+    let c = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-ap",
+        modes::EXCLUSIVE,
+        1,
+        0,
+        None,
+    )
+    .await?;
     if let Some(e) = &c.subscribe_err {
         bail!("C-AP-PRE subscribe failed: {e}");
     }
@@ -1086,8 +1246,28 @@ async fn run_m_i2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_s6(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count.max(8);
     let owner = resolve_owner(ctx, topic).await?;
-    let slow = open_consumer(&owner, &ctx.auth, topic, "sub-s6", modes::SHARED, 1, 0, None).await?;
-    let fast = open_consumer(&owner, &ctx.auth, topic, "sub-s6", modes::SHARED, 2, 0, None).await?;
+    let slow = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s6",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let fast = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s6",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
     // slow: never Flow; fast: large permits
     flow(&fast.w, 2, 10_000).await?;
     produce_n(ctx, topic, "p-s6", n, |i| format!("s6-{i}").into_bytes()).await?;
@@ -1108,7 +1288,17 @@ async fn run_m_s7(ctx: &Ctx, topic: &str) -> Result<Outcome> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8u64);
     let owner = resolve_owner(ctx, topic).await?;
-    let c = open_consumer(&owner, &ctx.auth, topic, "sub-s7", modes::SHARED, 1, 0, None).await?;
+    let c = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s7",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
     flow(&c.w, 1, 1).await?;
     produce_n(ctx, topic, "p-s7", 1, |_| b"ack-timeout".to_vec()).await?;
     let first = timeout(Duration::from_secs(30), read_message(&c.r)).await??;
@@ -1141,10 +1331,7 @@ async fn run_m_l1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     }
     let mut ok_n = 0usize;
     for h in handles {
-        if h.await
-            .map_err(|e| anyhow!("lookup join: {e}"))?
-            .is_ok()
-        {
+        if h.await.map_err(|e| anyhow!("lookup join: {e}"))?.is_ok() {
             ok_n += 1;
         }
     }
@@ -1160,8 +1347,28 @@ async fn run_m_l1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_st1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count.max(80);
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-st1", modes::SHARED, 1, 0, None).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-st1", modes::SHARED, 2, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-st1",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-st1",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 10_000).await?;
     flow(&c2.w, 2, 10_000).await?;
     produce_n(ctx, topic, "p-st1", n, |i| format!("st1-{i}").into_bytes()).await?;
@@ -1187,15 +1394,51 @@ async fn run_m_st1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_st2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count.max(40);
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 1, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-st2",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
     flow(&c1.w, 1, 10_000).await?;
     let half = n / 2;
-    produce_n(ctx, topic, "p-st2a", half, |i| format!("st2a-{i}").into_bytes()).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 2, 0, None).await?;
-    let c3 = open_consumer(&owner, &ctx.auth, topic, "sub-st2", modes::SHARED, 3, 0, None).await?;
+    produce_n(ctx, topic, "p-st2a", half, |i| {
+        format!("st2a-{i}").into_bytes()
+    })
+    .await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-st2",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
+    let c3 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-st2",
+        modes::SHARED,
+        3,
+        0,
+        None,
+    )
+    .await?;
     flow(&c2.w, 2, 10_000).await?;
     flow(&c3.w, 3, 10_000).await?;
-    produce_n(ctx, topic, "p-st2b", n - half, |i| format!("st2b-{i}").into_bytes()).await?;
+    produce_n(ctx, topic, "p-st2b", n - half, |i| {
+        format!("st2b-{i}").into_bytes()
+    })
+    .await?;
     let (a, b, c) = tokio::join!(
         drain_until(&c1, n, Duration::from_secs(90), false),
         drain_until(&c2, n, Duration::from_secs(90), false),
@@ -1220,7 +1463,17 @@ async fn run_m_st2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_s4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     produce_n(ctx, topic, "p-s4", 3, |i| format!("s4-{i}").into_bytes()).await?;
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s4", modes::SHARED, 1, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s4",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
     if let Some(e) = &c1.subscribe_err {
         bail!("subscribe failed: {e}");
     }
@@ -1256,9 +1509,39 @@ async fn run_m_s4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
 async fn run_m_s5(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     let n = ctx.msg_count.max(12);
     let owner = resolve_owner(ctx, topic).await?;
-    let c1 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 1, 0, None).await?;
-    let c2 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 2, 0, None).await?;
-    let c3 = open_consumer(&owner, &ctx.auth, topic, "sub-s5", modes::SHARED, 3, 0, None).await?;
+    let c1 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s5",
+        modes::SHARED,
+        1,
+        0,
+        None,
+    )
+    .await?;
+    let c2 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s5",
+        modes::SHARED,
+        2,
+        0,
+        None,
+    )
+    .await?;
+    let c3 = open_consumer(
+        &owner,
+        &ctx.auth,
+        topic,
+        "sub-s5",
+        modes::SHARED,
+        3,
+        0,
+        None,
+    )
+    .await?;
     for (c, id) in [(&c1, 1u64), (&c2, 2), (&c3, 3)] {
         if let Some(e) = &c.subscribe_err {
             bail!("subscribe {id} failed: {e}");
@@ -1625,8 +1908,14 @@ async fn produce_seq_once(
         );
     }
     let body = ack.header.body.unwrap_or(Value::Null);
-    let lid = body.get(fields::LEDGER_ID).and_then(|v| v.as_u64()).unwrap_or(0);
-    let eid = body.get(fields::ENTRY_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+    let lid = body
+        .get(fields::LEDGER_ID)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let eid = body
+        .get(fields::ENTRY_ID)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     Ok((lid, eid))
 }
 
@@ -1693,8 +1982,14 @@ async fn produce_seq_twice(
             );
         }
         let body = ack.header.body.unwrap_or(Value::Null);
-        let lid = body.get(fields::LEDGER_ID).and_then(|v| v.as_u64()).unwrap_or(0);
-        let eid = body.get(fields::ENTRY_ID).and_then(|v| v.as_u64()).unwrap_or(0);
+        let lid = body
+            .get(fields::LEDGER_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let eid = body
+            .get(fields::ENTRY_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         ids.push((lid, eid));
     }
     Ok((ids[0], ids[1]))
@@ -1764,7 +2059,11 @@ async fn open_consumer_with_initial(
     )
     .await?;
     let fr = read_frame(&mut r).await?;
-    let subscribe_err = fr.header.broker_err.clone().filter(|c| c != err::OK && !c.is_empty());
+    let subscribe_err = fr
+        .header
+        .broker_err
+        .clone()
+        .filter(|c| c != err::OK && !c.is_empty());
     Ok(ConsumerSession {
         w: Arc::new(Mutex::new(w)),
         r: Arc::new(Mutex::new(r)),
@@ -1872,8 +2171,14 @@ async fn read_message(r: &Arc<Mutex<ReadHalf>>) -> Result<DeliveredMsg> {
         }
         let body = fr.header.body.unwrap_or(Value::Null);
         return Ok(DeliveredMsg {
-            ledger_id: body.get(fields::LEDGER_ID).and_then(|v| v.as_u64()).unwrap_or(0),
-            entry_id: body.get(fields::ENTRY_ID).and_then(|v| v.as_u64()).unwrap_or(0),
+            ledger_id: body
+                .get(fields::LEDGER_ID)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            entry_id: body
+                .get(fields::ENTRY_ID)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
             redelivery: body
                 .get(fields::REDELIVERY)
                 .and_then(|v| v.as_u64())
@@ -1926,7 +2231,10 @@ async fn consume_n(
     max: Duration,
 ) -> Result<Vec<DeliveredMsg>> {
     let owner = resolve_owner(ctx, topic).await?;
-    let c = open_consumer(&owner, &ctx.auth, topic, sub, mode, cid, priority, key_ranges).await?;
+    let c = open_consumer(
+        &owner, &ctx.auth, topic, sub, mode, cid, priority, key_ranges,
+    )
+    .await?;
     if let Some(e) = &c.subscribe_err {
         bail!("subscribe failed: {e}");
     }

@@ -101,6 +101,14 @@ impl LoadManager {
         }
     }
 
+    /// Purpose: Whether `topic_count` is currently above the density cap.
+    ///
+    /// Steps: compare against `max_topics` (the same threshold [`Self::observe`] uses).
+    /// Historical [`Self::alerts`] stay available for Admin; this is live state only.
+    pub fn over_density(&self, topic_count: i32) -> bool {
+        topic_count > self.max_topics
+    }
+
     /// Purpose: Pick the least-loaded Serving broker (bundle count, then id).
     ///
     /// Steps:
@@ -189,5 +197,16 @@ mod tests {
             LoadManager::pick_least_loaded(tied).unwrap().broker_id,
             "broker-0"
         );
+    }
+
+    #[test]
+    fn over_density_tracks_live_count_not_alert_history() {
+        let load = LoadManager::new(2, Duration::from_secs(1));
+        load.observe("broker-0", 3);
+        load.observe_rebalance("broker-0", "public/default/b0", 1);
+        assert!(!load.alerts().is_empty());
+        assert!(load.over_density(3));
+        assert!(!load.over_density(2));
+        assert!(!load.over_density(1));
     }
 }

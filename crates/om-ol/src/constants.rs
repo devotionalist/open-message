@@ -37,6 +37,13 @@ pub mod meta_state {
     pub const CLOSED: &str = "CLOSED";
 }
 
+/// Older Oxia LedgerMeta `state` strings (`Open` / `Closed` / `InRecovery`).
+pub mod meta_state_legacy {
+    pub const OPEN: &str = "Open";
+    pub const IN_RECOVERY: &str = "InRecovery";
+    pub const CLOSED: &str = "Closed";
+}
+
 /// Substrings matched when mapping open-ledger-client errors to [`crate::Error`].
 pub mod err_tag {
     pub const FENCE: &str = "fence";

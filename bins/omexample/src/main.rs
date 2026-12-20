@@ -6,9 +6,7 @@
 //!   OM_AUTH_TOKEN             optional auth token
 //!   OM_SUBSCRIPTION           subscription name (default `demo-sub`)
 
-use om_wire::{
-    client_msg, env, err, fields, modes, read_frame, types, write_frame, Header,
-};
+use om_wire::{client_msg, env, err, fields, modes, read_frame, types, write_frame, Header};
 use serde_json::json;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
@@ -110,10 +108,7 @@ async fn main() -> anyhow::Result<()> {
     if receipt.header.type_ != types::SEND_RECEIPT {
         anyhow::bail!("expected SendReceipt, got {}", receipt.header.type_);
     }
-    println!(
-        "omexample: SendReceipt {:?}",
-        receipt.header.body
-    );
+    println!("omexample: SendReceipt {:?}", receipt.header.body);
 
     write_frame(
         &mut w,
@@ -182,9 +177,7 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     let got = String::from_utf8_lossy(&msg.payload);
-    println!(
-        "omexample: Message ledgerId={ledger_id} entryId={entry_id} payload={got:?}"
-    );
+    println!("omexample: Message ledgerId={ledger_id} entryId={entry_id} payload={got:?}");
     if msg.payload != payload {
         anyhow::bail!("payload mismatch: got {got:?}");
     }

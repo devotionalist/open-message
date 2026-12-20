@@ -69,7 +69,7 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_broker_unacked` | gauge | — | Shared/Key_Shared 未确认 pending |
 | `om_broker_prefetch` | gauge | — | 预取待派发 ledger entry |
 | `om_broker_rss_bytes` | gauge | — | 进程 RSS；非 Linux 为 0 |
-| `om_load_density_alert` | gauge | — | 本机记录过密度告警为 1 |
+| `om_load_density_alert` | gauge | — | 本机当前 load 的 topic 数超过密度上限为 1；卸负载/再均衡后若已低于上限则回 0。历史告警仍在 Admin `/load/alerts` |
 | `om_produce_requests_total` | counter | — | 进入 owner 路径的 produce |
 | `om_produce_errors_total` | counter | `code` | produce 失败 |
 | `om_produce_latency_seconds` | histogram | — | produce 延迟 |
@@ -133,7 +133,7 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_topic_prefetch` | gauge | 同上 | 预取待派发 |
 | `om_topic_backlog_messages` | gauge | 同上 | 该 topic 最慢订阅相对 LAC 的积压条数；Grafana 用 `max by` |
 | `om_ns_topics` | gauge | `tenant`,`namespace` | 本机该 ns 的 topic 数 |
-| `om_ns_backlog_bytes` | gauge | 同上 | 本机 namespace produce 配额积压字节 |
+| `om_ns_backlog_bytes` | gauge | 同上 | 本机 namespace 配额积压字节（produce 增加，该物理 entry 首次 Ack 扣回） |
 | `om_ns_backlog_limit_bytes` | gauge | 同上 | backlog 配额；0 表示不限 |
 | `om_ns_backlog_messages` | gauge | 同上 | ns 内 topic 积压条数合计 |
 | `om_ns_produce_ok_total` | counter | 同上 | ns 内 produce 成功合计 |

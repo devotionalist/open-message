@@ -90,7 +90,7 @@ To Client: **only Proxy + logical topic**; partitions, Owners, and failover are 
 | Fan-out | **one Client session** → **N Owner upstreams** inside Proxy |
 | Add partitions | ops `PUT .../partitions?n=N`; Proxy opens new upstreams; **app unaware** |
 | Shrink | forbidden in v1 |
-| Consume | Subscribe logical name; Proxy subscribes N ways, merges push, splits Flow, acks by source (same phase as produce or immediately after) |
+| Consume | Subscribe logical name; Proxy subscribes N ways, merges push, splits Flow, acks and nacks by source (`ledgerId` from the top-level field, `cumulative`, or `individual[]`; mixed individual batches are split by Owner) |
 | Close | Client `CloseProducer` / `CloseConsumer`: Proxy forwards Close to each upstream id from the session maps, then replies Success; missing id still Success |
 | User dialing Broker | **Forbidden** (data plane) |
 
