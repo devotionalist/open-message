@@ -40,7 +40,7 @@ Client 侧：对进行中的 Send 返回可重试错误；依赖 [23](./23-produ
 ## 4. Broker 侧其它只需知道
 
 1. Produce/Recover 走 open-ledger Client；under-replicated 由存储侧修。  
-2. 演练 O9 验证的是 **open-ledger AR**。  
+2. 演练 O9 验证的是 **open-ledger AR**。Worker 按本机已有 entry 续传；`E=1` 仅当回归 bookie 本机已有数据时由 inplace 收尾。细节见 open-ledger `docs/design.md` §9。  
 3. 实现计划 F3.1 = **集成验证**，本仓不重写 Auditor。
 
 ## 5. 扩容边界
