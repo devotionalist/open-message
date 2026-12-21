@@ -10,6 +10,9 @@
 //!   AUTH_TOKEN / OM_AUTH_TOKEN  Bearer for Admin NodeStore list
 //!   OM_METRICS_ADDR          Prometheus listen (default `:9090`; empty disables)
 //!   RUST_LOG                 tracing filter
+//!   OM_TOKIO_CONSOLE         `1` serves tokio-console (default off)
+//!   OM_TOKIO_CONSOLE_ADDR    tokio-console listen (default `127.0.0.1:6669`)
+//!   OTEL_EXPORTER_OTLP_ENDPOINT  optional OTLP span export
 
 use om_proxy::{Config, Proxy};
 use om_wire::env;
@@ -31,10 +34,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .json()
-        .init();
+    om_telemetry::init("om-proxy").map_err(|e| anyhow::anyhow!(e))?;
 
     let listen = std::env::var(env::LISTEN_ADDR).unwrap_or_else(|_| ":6650".into());
     let listen = if listen.starts_with(':') {

@@ -7,6 +7,8 @@ members = [
     "crates/om-broker",
     "crates/om-proxy",
     "crates/om-admin",
+    "crates/om-telemetry",
+    "crates/om-loom",
     "crates/om-tests",
     "bins/broker",
     "bins/proxy",
@@ -42,13 +44,14 @@ om-admin = { path = "crates/om-admin" }
 # Same tree as https://github.com/devotionalist/open-ledger-client-rust (rev f4092df).
 # Prefer sibling checkout for local/Docker builds; CI may substitute a git source.
 open-ledger-client = { path = "../open-ledger-client-rust" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "tracing"] }
+om-telemetry = { path = "crates/om-telemetry" }
+bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 axum = "0.8"

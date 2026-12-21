@@ -5,10 +5,11 @@
 
 use om_admin::prom_broker as names;
 use om_admin::{labels, meta_code, meta_op, reason};
+use om_telemetry::RuntimeSample;
 use om_wire::{err, types};
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
-    Registry, TextEncoder,
+    Counter, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    Opts, Registry, TextEncoder,
 };
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -92,6 +93,11 @@ pub struct BrokerMetrics {
     unacked: IntGauge,
     prefetch: IntGauge,
     rss_bytes: IntGauge,
+    tokio_workers: IntGauge,
+    tokio_live_tasks: IntGauge,
+    tokio_global_queue: IntGauge,
+    tokio_busy_seconds: Counter,
+    tokio_park: IntCounter,
     produce_requests: IntCounter,
     produce_errors: IntCounterVec,
     produce_latency: Histogram,
@@ -139,6 +145,8 @@ pub struct BrokerMetrics {
     last_fenced: AtomicU64,
     last_ol_append_errors: AtomicU64,
     last_cursor_cas: AtomicU64,
+    last_tokio_busy_us: AtomicU64,
+    last_tokio_park: AtomicU64,
 }
 
 impl BrokerMetrics {
@@ -265,6 +273,25 @@ impl BrokerMetrics {
             .expect("prefetch"),
             rss_bytes: IntGauge::new(names::RSS, "Broker process resident set size in bytes")
                 .expect("rss"),
+            tokio_workers: IntGauge::new(names::TOKIO_WORKERS, "Tokio runtime worker threads")
+                .expect("tokio_workers"),
+            tokio_live_tasks: IntGauge::new(
+                names::TOKIO_LIVE_TASKS,
+                "Live tasks on the Broker Tokio runtime",
+            )
+            .expect("tokio_live_tasks"),
+            tokio_global_queue: IntGauge::new(
+                names::TOKIO_GLOBAL_QUEUE,
+                "Tokio runtime global injection-queue depth",
+            )
+            .expect("tokio_queue"),
+            tokio_busy_seconds: Counter::new(
+                names::TOKIO_BUSY_SECONDS,
+                "Accumulated Tokio worker busy time in seconds",
+            )
+            .expect("tokio_busy"),
+            tokio_park: IntCounter::new(names::TOKIO_PARK, "Tokio worker park count")
+                .expect("tokio_park"),
             produce_requests: IntCounter::new(
                 names::PRODUCE_REQUESTS,
                 "Produce attempts that reached the owner path",
@@ -404,6 +431,8 @@ impl BrokerMetrics {
             last_fenced: AtomicU64::new(0),
             last_ol_append_errors: AtomicU64::new(0),
             last_cursor_cas: AtomicU64::new(0),
+            last_tokio_busy_us: AtomicU64::new(0),
+            last_tokio_park: AtomicU64::new(0),
         };
         m.up.set(1);
         register(&registry, &m);
@@ -631,6 +660,31 @@ impl BrokerMetrics {
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
+    /// Copy the latest Tokio runtime sample onto scrape gauges/counters.
+    ///
+    /// Steps:
+    /// 1. Set worker / live-task / queue gauges from `sample`.
+    /// 2. Advance busy-seconds and park counters by the delta since the last scrape.
+    pub fn apply_runtime(&self, sample: &RuntimeSample) {
+        self.tokio_workers
+            .set(sample.workers.load(Ordering::Relaxed));
+        self.tokio_live_tasks
+            .set(sample.live_tasks.load(Ordering::Relaxed));
+        self.tokio_global_queue
+            .set(sample.global_queue_depth.load(Ordering::Relaxed));
+        let busy_us = sample.busy_us_total.load(Ordering::Relaxed);
+        let prev_busy = self.last_tokio_busy_us.swap(busy_us, Ordering::Relaxed);
+        if busy_us > prev_busy {
+            self.tokio_busy_seconds
+                .inc_by((busy_us - prev_busy) as f64 / 1_000_000.0);
+        }
+        bump_counter(
+            &self.tokio_park,
+            &self.last_tokio_park,
+            sample.park_total.load(Ordering::Relaxed),
+        );
+    }
+
     /// Live connection / producer / consumer counts for scrape.
     pub fn live_sessions(&self) -> (i64, i64, i64) {
         (
@@ -687,6 +741,21 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .expect("register");
     registry
         .register(Box::new(m.rss_bytes.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_workers.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_live_tasks.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_global_queue.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_busy_seconds.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_park.clone()))
         .expect("register");
     registry
         .register(Box::new(m.produce_requests.clone()))
@@ -909,6 +978,8 @@ mod tests {
         )));
         assert!(!text.contains("om_index_ledger_missing_ol"));
         assert!(!text.contains("om_orphan_pending"));
+        assert!(text.contains(names::TOKIO_WORKERS), "{text}");
+        assert!(text.contains(names::TOKIO_LIVE_TASKS), "{text}");
     }
 
     #[test]

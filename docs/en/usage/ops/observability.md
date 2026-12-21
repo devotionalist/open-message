@@ -69,6 +69,11 @@ Meta `code`: `VersionConflict` `CasRejected` `ShardMoving` `Unavailable`. `NotFo
 | `om_broker_unacked` | gauge | — | Shared/Key_Shared unacked pending |
 | `om_broker_prefetch` | gauge | — | prefetched ledger entries waiting for dispatch |
 | `om_broker_rss_bytes` | gauge | — | process RSS; `0` off Linux |
+| `om_tokio_workers` | gauge | — | Tokio worker threads |
+| `om_tokio_live_tasks` | gauge | — | live tasks on this runtime |
+| `om_tokio_global_queue_depth` | gauge | — | Tokio global injection-queue depth |
+| `om_tokio_busy_seconds_total` | counter | — | accumulated worker busy seconds |
+| `om_tokio_park_total` | counter | — | worker park count |
 | `om_load_density_alert` | gauge | — | 1 when this Broker currently holds more topics than the density cap; returns to 0 after unload/rebalance if the count is back under the cap. Historical alerts remain on Admin `/load/alerts` |
 | `om_produce_requests_total` | counter | — | produce attempts that reached the owner path |
 | `om_produce_errors_total` | counter | `code` | produce failures |
@@ -171,6 +176,11 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `om_proxy_lookup_cache_entries` | gauge | — | cached topic→Owner entries |
 | `om_proxy_owner_connections` | gauge | — | Proxy→Broker Owner sessions |
 | `om_proxy_rss_bytes` | gauge | — | process RSS; `0` off Linux |
+| `om_proxy_tokio_workers` | gauge | — | Tokio worker threads |
+| `om_proxy_tokio_live_tasks` | gauge | — | live tasks on this runtime |
+| `om_proxy_tokio_global_queue_depth` | gauge | — | Tokio global injection-queue depth |
+| `om_proxy_tokio_busy_seconds_total` | counter | — | accumulated worker busy seconds |
+| `om_proxy_tokio_park_total` | counter | — | worker park count |
 | `om_proxy_requests_total` | counter | `op` | client frames |
 | `om_proxy_request_latency_seconds` | histogram | `op` | client op latency |
 | `om_proxy_errors_total` | counter | `op`,`code` | `broker_err` on Owner/bootstrap replies |
@@ -204,6 +214,11 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `openledger_bookie_disk_free_bytes` | gauge | — | free bytes on the data volume |
 | `openledger_bookie_disk_total_bytes` | gauge | — | total bytes on the data volume |
 | `openledger_bookie_rss_bytes` | gauge | — | bookie RSS |
+| `openledger_tokio_workers` | gauge | — | Tokio worker threads |
+| `openledger_tokio_live_tasks` | gauge | — | live tasks on this runtime |
+| `openledger_tokio_global_queue_depth` | gauge | — | Tokio global injection-queue depth |
+| `openledger_tokio_busy_seconds_total` | counter | — | accumulated worker busy seconds |
+| `openledger_tokio_park_total` | counter | — | worker park count |
 
 Dashboards apply `rate()` to force / hydrate / checkpoint counts.
 
@@ -272,9 +287,9 @@ JSON: `deploy/k8s/grafana/`. Folder: `open-message`.
 | UID | Dashboard | Panels |
 |---|---|---|
 | `open-message` | overview | Brokers ready; Writable bookies; Topics; Proxy connections; Broker producers / consumers; Produce/consume QPS; Bytes/s; Produce/consume/append/proxy p99; Errors; Bookie pool; Scrape up; Wire/proxy errors; Unacked/inflight/RSS; Meta up; Meta QPS/errors |
-| `open-message-broker` | Broker | Ready/draining; Sessions; Wire QPS/p99/errors by op; Produce QPS and code; Consume/ack/nack/redeliver; Produce vs append p99; Ownership/cursor/fence; Ledger lifecycle; Consume read p99 and backlog; RSS/bytes; Meta QPS / p99 / errors / probe |
-| `open-message-proxy` | Proxy | Up/connections/roster; Client QPS/p99 by op; Forward p99 and failures; Lookup hit/miss; Reply errors; Lookup p99 |
-| `openledger` | open-ledger | Alive/writable/under-replicated; RPC QPS/p99/errors/bytes; Journal/ledgers/fenced; Force/hydrate/checkpoint; AR worker/copy/contention; Disk/RSS; Writable vs readonly |
+| `open-message-broker` | Broker | Ready/draining; Sessions; Wire QPS/p99/errors by op; Produce QPS and code; Consume/ack/nack/redeliver; Produce vs append p99; Ownership/cursor/fence; Ledger lifecycle; Consume read p99 and backlog; RSS/bytes; Tokio runtime; Meta QPS / p99 / errors / probe |
+| `open-message-proxy` | Proxy | Up/connections/roster; Client QPS/p99 by op; Forward p99 and failures; Lookup hit/miss; Reply errors; Lookup p99; Tokio runtime |
+| `openledger` | open-ledger | Alive/writable/under-replicated; RPC QPS/p99/errors/bytes; Journal/ledgers/fenced; Force/hydrate/checkpoint; AR worker/copy/contention; Disk/RSS; Tokio runtime; Writable vs readonly |
 | `oxia` | Oxia | Leaders/goroutines; gRPC handled; DB p99 and QPS; WAL/leader write p99; Puts/sessions/Pebble; WAL read/RSS; session create and expire |
 | `open-message-topics` | tenant / ns / topic | variables `$tenant` `$namespace` `$topic`; current-value tables (tenant / ns / topic); QPS / errors / unacked / lag entries / bytes / quota backlog / ack / nack / idempotent / ready / loaded / prefetch; per-topic ledger chain length / CLOSED count / OPEN id / LAC / OPEN entries. Grafana `topic` is the physical leaf `{name}-partition-{i}` |
 
@@ -315,4 +330,6 @@ The `ledgerId` list and `subscription` detail stay on Admin. `/metrics/topics` r
 
 - Log fields: `request_id`, `topic`, `bundle`, `epoch`, `error_code`.  
 - Do not print message payloads by default.  
-- Tracing: Proxy→Broker→OL hot path (enable by milestone).
+- Broker / Proxy emit JSON logs by default. Bookie stays text unless `RUST_LOG_FORMAT=json`.  
+- Tracing: Proxy→Broker→OL hot path. A non-empty `OTEL_EXPORTER_OTLP_ENDPOINT` exports OTLP spans; `OTEL_SERVICE_NAME` overrides the process name. Default off.  
+- tokio-console: `OM_TOKIO_CONSOLE=1` (Broker/Proxy) or `OPENLEDGER_TOKIO_CONSOLE=1` (Bookie); default listen `127.0.0.1:6669` and `127.0.0.1:6670`, overridable with `OM_TOKIO_CONSOLE_ADDR` / `OPENLEDGER_TOKIO_CONSOLE_ADDR`. Default off; do not expose on a public network.

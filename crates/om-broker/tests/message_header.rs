@@ -208,14 +208,14 @@ async fn send_header_roundtrip_and_batch_per_message() {
         first.properties.get("tenant").map(String::as_str),
         Some("acme")
     );
-    assert_eq!(got[0].payload, b"one");
+    assert_eq!(got[0].payload.as_ref(), b"one");
 
     let b0 = MessageHeader::from_body(got[1].header.body.as_ref().unwrap()).unwrap();
     let b1 = MessageHeader::from_body(got[2].header.body.as_ref().unwrap()).unwrap();
     assert_eq!(b0.properties.get("i").map(String::as_str), Some("0"));
     assert_eq!(b1.ordering_key.as_deref(), Some("o"));
-    assert_eq!(got[1].payload, b"x");
-    assert_eq!(got[2].payload, b"y");
+    assert_eq!(got[1].payload.as_ref(), b"x");
+    assert_eq!(got[2].payload.as_ref(), b"y");
 
     b.stop().await.unwrap();
 }

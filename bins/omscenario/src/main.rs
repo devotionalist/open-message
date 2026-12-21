@@ -564,14 +564,14 @@ async fn run_m_s2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     flow(&c1.w, 1, 10).await?;
     let again = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
     ack_individual(&c1.w, 1, again.ledger_id, again.entry_id).await?;
-    let ok = again.redelivery >= 1 || again.payload == b"nack-me";
+    let ok = again.redelivery >= 1 || again.payload.as_ref() == b"nack-me";
     Ok(Outcome {
         id: "M-S2",
         ok,
         detail: format!(
             "redelivery={} payload_ok={}",
             again.redelivery,
-            again.payload == b"nack-me"
+            again.payload.as_ref() == b"nack-me"
         ),
     })
 }
@@ -1116,7 +1116,7 @@ async fn run_c_ap_post(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     }
     flow(&hist.w, 3, 10_000).await?;
     let hist_got = drain_until(&hist, n, Duration::from_secs(60), true).await?;
-    let hist_has_prefix = hist_got.iter().any(|m| m.payload.as_slice() == b"ap-0");
+    let hist_has_prefix = hist_got.iter().any(|m| m.payload.as_ref() == b"ap-0");
     let ok = after_ok && hist_has_prefix && (hist_got.len() as u64) >= half;
     Ok(Outcome {
         id: "C-AP-POST",
@@ -1678,7 +1678,7 @@ struct DeliveredMsg {
     ledger_id: u64,
     entry_id: u64,
     redelivery: u32,
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
 }
 
 async fn resolve_owner(ctx: &Ctx, topic: &str) -> Result<String> {

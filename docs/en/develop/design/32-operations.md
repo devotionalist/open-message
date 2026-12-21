@@ -135,8 +135,8 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Pillar | Minimum |
 |---|---|
 | **Metrics** | RED (Rate/Errors/Duration) + control plane + storage |
-| **Logs** | Structured; include requestId/topic/bundle/epoch; forbid payload on hot path |
-| **Traces** | Proxy→Broker→OL Client critical paths correlatable (by milestone) |
+| **Logs** | Structured; include requestId/topic/bundle/epoch; forbid payload on hot path. Broker / Proxy emit JSON by default (`RUST_LOG`); Bookie stays text unless `RUST_LOG_FORMAT=json` |
+| **Traces** | Proxy→Broker→OL Client critical paths correlatable (by milestone). A non-empty `OTEL_EXPORTER_OTLP_ENDPOINT` exports spans over OTLP; default off. `OM_TOKIO_CONSOLE=1` / `OPENLEDGER_TOKIO_CONSOLE=1` serves tokio-console (needs `--cfg tokio_unstable`; workspace `.cargo/config.toml` already sets it); default listen `127.0.0.1:6669` (OM) / `127.0.0.1:6670` (Bookie) |
 
 ### 7.2 Metrics catalog (minimum set)
 
@@ -146,7 +146,8 @@ Timeline, who executed actions, metric screenshots, pass/fail, tickets, whether 
 | Failover | `failover_duration_seconds`, `not_owner_total`, `lease_renew_fail` |
 | Cursor | Flush lag, Cas conflicts |
 | Meta | Cas QPS, ErrShardMoving, probe failures (series `om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}` / `om_meta_up` / `om_meta_probe_fail_total`; `op` is `get`/`cas`/`delete`/`list`; `NotFound` is not an error) |
-| OL/Bookie | Append latency, Fenced, underreplicated |
+| OL/Bookie | Append latency, Fenced, underreplicated; Bookie `/metrics` also exports `openledger_tokio_*` runtime samples |
+| Runtime | Broker `om_tokio_*`, Proxy `om_proxy_tokio_*`, Bookie `openledger_tokio_*`: workers / live tasks / global queue / busy seconds / park. Low cardinality; no topic labels |
 | Reconciliation | `index_ledger_missing_ol`, `orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup refresh/hit/latency, upstream failures, conn count, Owner conns, per-`op` request/latency, reply `code` errors, producers/consumers, roster, RSS |
 | Broker sessions | connections, producers/consumers, inflight produce, drain, per-`op` wire QPS/latency/errors, Ack/Nack/redeliver, produce/consume bytes, consume ReadEntry p99, unacked/prefetch, RSS |

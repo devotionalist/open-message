@@ -19,5 +19,6 @@ async fn metrics_http_lists_proxy_series() {
     let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
     assert!(body.contains(om_admin::prom_proxy::UP), "{body}");
     assert!(body.contains(om_admin::prom_proxy::CONNECTIONS), "{body}");
+    assert!(body.contains(om_admin::prom_proxy::TOKIO_WORKERS), "{body}");
     p.stop().await;
 }

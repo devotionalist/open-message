@@ -14,6 +14,7 @@ pub use message::{
     MAX_PROPERTY_VALUE_BYTES, MAX_ROUTING_KEY_BYTES,
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -245,16 +246,16 @@ pub struct Header {
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub header: Header,
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 /// Parsed frame plus original on-wire bytes (for proxy passthrough).
 #[derive(Debug, Clone)]
 pub struct RawFrame {
     pub header: Header,
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
     /// Exact bytes read from the stream, including the 7-byte prefix.
-    pub raw: Vec<u8>,
+    pub raw: Bytes,
 }
 
 /// Whether a broker error code is safe for client retry / failover.
@@ -368,14 +369,15 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawFrame>
     }
     let header: Header =
         serde_json::from_slice(&body[2..2 + hlen]).map_err(|e| Error::Invalid(e.to_string()))?;
-    let payload = body[2 + hlen..].to_vec();
+    let body = Bytes::from(body);
+    let payload = body.slice(2 + hlen..);
     let mut raw = Vec::with_capacity(7 + total);
     raw.extend_from_slice(&pref);
     raw.extend_from_slice(&body);
     Ok(RawFrame {
         header,
         payload,
-        raw,
+        raw: Bytes::from(raw),
     })
 }
 
@@ -416,8 +418,35 @@ pub fn pack_batch_payload(parts: &[&[u8]]) -> Vec<u8> {
 /// 1. For each item, take the next `payload_len` bytes from `payload`.
 /// 2. If lengths overrun or leave trailing bytes, return [`Error::Invalid`].
 ///
-/// Returns one `Vec<u8>` per item (same order as `items`).
-pub fn unpack_batch_payload(payload: &[u8], items: &[BatchSendItem]) -> Result<Vec<Vec<u8>>> {
+/// Returns one [`Bytes`] per item (same order as `items`).
+///
+/// Each part is a `copy_from_slice` of the concatenated buffer. Callers that
+/// already hold the frame payload as [`Bytes`] should prefer [`unpack_batch_bytes`].
+pub fn unpack_batch_payload(payload: &[u8], items: &[BatchSendItem]) -> Result<Vec<Bytes>> {
+    unpack_batch_slices(payload.len(), items, |off, end| {
+        Bytes::copy_from_slice(&payload[off..end])
+    })
+}
+
+/// Split a BatchSend payload into [`Bytes`] slices that share `payload`.
+///
+/// Steps: same length checks as [`unpack_batch_payload`]; each part is a cheap
+/// [`Bytes::slice`] of `payload`.
+pub fn unpack_batch_bytes(payload: &Bytes, items: &[BatchSendItem]) -> Result<Vec<Bytes>> {
+    unpack_batch_slices(payload.len(), items, |off, end| payload.slice(off..end))
+}
+
+/// Walk `items` and cut `[off, end)` slices from a concatenated BatchSend buffer.
+///
+/// Steps:
+/// 1. For each item, compute `end = off + payload_len`.
+/// 2. Reject overflow, short buffers, and leftover trailing bytes.
+/// 3. Push `take(off, end)` so callers can copy or slice the same ranges.
+fn unpack_batch_slices(
+    payload_len: usize,
+    items: &[BatchSendItem],
+    mut take: impl FnMut(usize, usize) -> Bytes,
+) -> Result<Vec<Bytes>> {
     let mut off = 0usize;
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
@@ -425,19 +454,19 @@ pub fn unpack_batch_payload(payload: &[u8], items: &[BatchSendItem]) -> Result<V
         let end = off.checked_add(n).ok_or_else(|| {
             Error::Invalid(format!("batch payload overflow at message index {i}"))
         })?;
-        if end > payload.len() {
+        if end > payload_len {
             return Err(Error::Invalid(format!(
                 "batch payload short at message index {i}: need {end}, have {}",
-                payload.len()
+                payload_len
             )));
         }
-        out.push(payload[off..end].to_vec());
+        out.push(take(off, end));
         off = end;
     }
-    if off != payload.len() {
+    if off != payload_len {
         return Err(Error::Invalid(format!(
             "batch payload trailing {} bytes after {} messages",
-            payload.len() - off,
+            payload_len - off,
             items.len()
         )));
     }
@@ -651,7 +680,7 @@ mod tests {
         let mut cur = std::io::Cursor::new(buf);
         let fr = read_frame(&mut cur).await.unwrap();
         assert_eq!(fr.header.type_, types::CONNECT);
-        assert_eq!(fr.payload, b"hi");
+        assert_eq!(fr.payload.as_ref(), b"hi");
     }
 
     #[test]
@@ -671,7 +700,14 @@ mod tests {
         let parsed = parse_batch_send_items(&body).unwrap();
         assert_eq!(parsed, items);
         let unpacked = unpack_batch_payload(&packed, &parsed).unwrap();
-        assert_eq!(unpacked, vec![b"aa".to_vec(), b"bbbb".to_vec(), vec![]]);
+        assert_eq!(
+            unpacked,
+            vec![
+                Bytes::from_static(b"aa"),
+                Bytes::from_static(b"bbbb"),
+                Bytes::new()
+            ]
+        );
     }
 
     #[test]

@@ -442,6 +442,46 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Tokio runtime",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "openledger_tokio_workers",
+          "legendFormat": "{{pod}} workers",
+          "refId": "A"
+        },
+        {
+          "expr": "openledger_tokio_live_tasks",
+          "legendFormat": "{{pod}} live tasks",
+          "refId": "B"
+        },
+        {
+          "expr": "openledger_tokio_global_queue_depth",
+          "legendFormat": "{{pod}} queue",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(openledger_tokio_busy_seconds_total[1m])",
+          "legendFormat": "{{pod}} busy",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

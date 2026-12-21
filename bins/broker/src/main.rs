@@ -17,6 +17,9 @@
 //!   OM_ROLL_MAX_ENTRIES      size roll (default 100000; `0` disables)
 //!   ROLL_EVERY               time roll seconds (`0` / unset disables)
 //!   RUST_LOG                 tracing filter
+//!   OM_TOKIO_CONSOLE         `1` serves tokio-console (default off)
+//!   OM_TOKIO_CONSOLE_ADDR    tokio-console listen (default `127.0.0.1:6669`)
+//!   OTEL_EXPORTER_OTLP_ENDPOINT  optional OTLP span export
 //!
 //! Also: metadata and open-ledger backends are opened from their own env
 //! (`om_metadata::open_from_env`, `om_ol::open_from_env`).
@@ -41,10 +44,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .json()
-        .init();
+    om_telemetry::init("om-broker").map_err(|e| anyhow::anyhow!(e))?;
 
     let cfg = env_config();
     let meta = Arc::new(open_from_env().await?);

@@ -149,7 +149,7 @@ impl MessageHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub header: MessageHeader,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
 }
 
 /// Encode stored messages into a ledger entry payload (design 21 in-ledger table).
@@ -170,12 +170,12 @@ pub fn pack_stored_entry(msgs: &[StoredMessage]) -> Result<Vec<u8>> {
     }
     if msgs.len() == 1 {
         if msgs[0].header.is_empty() {
-            return Ok(msgs[0].payload.clone());
+            return Ok(msgs[0].payload.to_vec());
         }
         return pack_omh1(&msgs[0]);
     }
     if msgs.iter().all(|m| m.header.is_empty()) {
-        let parts: Vec<&[u8]> = msgs.iter().map(|m| m.payload.as_slice()).collect();
+        let parts: Vec<&[u8]> = msgs.iter().map(|m| m.payload.as_ref()).collect();
         return Ok(crate::pack_entry_payload(&parts));
     }
     pack_omb2(msgs)
@@ -203,12 +203,12 @@ pub fn unpack_stored_entry(payload: &[u8]) -> Result<Vec<StoredMessage>> {
             .into_iter()
             .map(|p| StoredMessage {
                 header: MessageHeader::default(),
-                payload: p,
+                payload: bytes::Bytes::from(p),
             })
             .collect()),
         None => Ok(vec![StoredMessage {
             header: MessageHeader::default(),
-            payload: payload.to_vec(),
+            payload: bytes::Bytes::copy_from_slice(payload),
         }]),
     }
 }
@@ -292,7 +292,7 @@ pub fn batch_send_request_parts(
 pub fn parse_batch_send_frame(
     body: &Value,
     payload: &[u8],
-) -> Result<(Vec<crate::BatchSendItem>, Vec<u8>)> {
+) -> Result<(Vec<crate::BatchSendItem>, bytes::Bytes)> {
     let in_payload = body
         .get(fields::MESSAGES_IN_PAYLOAD)
         .and_then(|v| v.as_bool())
@@ -313,10 +313,10 @@ pub fn parse_batch_send_frame(
         let arr: Value =
             serde_json::from_slice(&payload[4..end]).map_err(|e| Error::Invalid(e.to_string()))?;
         let items = parse_messages_array(&arr)?;
-        return Ok((items, payload[end..].to_vec()));
+        return Ok((items, bytes::Bytes::copy_from_slice(&payload[end..])));
     }
     let items = crate::parse_batch_send_items(body)?;
-    Ok((items, payload.to_vec()))
+    Ok((items, bytes::Bytes::copy_from_slice(payload)))
 }
 
 /// Common BatchSend routing key: frame `partitionKey`, else the shared per-message key.
@@ -457,7 +457,7 @@ fn unpack_omh1(payload: &[u8]) -> Result<StoredMessage> {
         .map_err(|e| Error::Invalid(e.to_string()))?;
     Ok(StoredMessage {
         header: MessageHeader::from_body(&header_json)?,
-        payload: payload[payload_off..body_end].to_vec(),
+        payload: bytes::Bytes::copy_from_slice(&payload[payload_off..body_end]),
     })
 }
 
@@ -508,7 +508,7 @@ fn unpack_omb2(payload: &[u8]) -> Result<Vec<StoredMessage>> {
         }
         out.push(StoredMessage {
             header: MessageHeader::from_body(&header_json)?,
-            payload: payload[off..body_end].to_vec(),
+            payload: bytes::Bytes::copy_from_slice(&payload[off..body_end]),
         });
         off = body_end;
     }
@@ -551,11 +551,11 @@ mod tests {
         let raw = unpack_stored_entry(b"hello").unwrap();
         assert_eq!(raw.len(), 1);
         assert!(raw[0].header.is_empty());
-        assert_eq!(raw[0].payload, b"hello");
+        assert_eq!(raw[0].payload.as_ref(), b"hello");
 
         let one = StoredMessage {
             header: hdr("k", "acme"),
-            payload: b"p".to_vec(),
+            payload: bytes::Bytes::from_static(b"p"),
         };
         let packed = pack_stored_entry(std::slice::from_ref(&one)).unwrap();
         assert_eq!(&packed[0..4], &ENTRY_HEADER_MAGIC.to_be_bytes());
@@ -564,11 +564,11 @@ mod tests {
         let empty_batch = vec![
             StoredMessage {
                 header: MessageHeader::default(),
-                payload: b"a".to_vec(),
+                payload: bytes::Bytes::from_static(b"a"),
             },
             StoredMessage {
                 header: MessageHeader::default(),
-                payload: b"b".to_vec(),
+                payload: bytes::Bytes::from_static(b"b"),
             },
         ];
         let omb1 = pack_stored_entry(&empty_batch).unwrap();
@@ -578,11 +578,11 @@ mod tests {
         let headed_batch = vec![
             StoredMessage {
                 header: hdr("k1", "a"),
-                payload: b"a".to_vec(),
+                payload: bytes::Bytes::from_static(b"a"),
             },
             StoredMessage {
                 header: hdr("k2", "b"),
-                payload: b"b".to_vec(),
+                payload: bytes::Bytes::from_static(b"b"),
             },
         ];
         let omb2 = pack_stored_entry(&headed_batch).unwrap();

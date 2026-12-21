@@ -234,6 +234,14 @@
 4. **代价**：Proxy 多记 Message 的 ledger→Owner 映射。  
 5. **验收**：经 Proxy 的 Shared Nack 使对应物理分区 `om_topic_nack_total` 增加，且 `M-S4` 通过。
 
+### 8.10 运行时诊断（吞吐帮助有限）
+
+1. **问题**：256B 吞吐天花板在 Bookie journal fsync 与单 writer，不在网卡。值班仍需要看见 Tokio 卡住、payload 拷贝、以及并发/分区交错，但不能把诊断面做成默认高基数 scrape。  
+2. **选型**：默认 `/metrics` 增加无 label 的 Tokio 运行时系列；tokio-console 与 OTLP 默认关；OM 数据面 payload 用 `bytes::Bytes` 降低 Proxy 透传 clone；loom 覆盖 mark-delete CAS，turmoil 覆盖帧读分区。权威在 [32 §7](./32-operations.md) 与 [31](../../test/31-test-strategy.md)。  
+3. **放弃**：用 RDMA/DPDK 替换现有 TCP；把 console / OTLP 默认打开；把 runtime 系列打上 topic。  
+4. **代价**：工作区启用 `tokio_unstable`；console / OTLP 多一组可选依赖；Bytes 改动触及 wire / Broker / Proxy。  
+5. **验收**：Broker `/metrics` 列出 `om_tokio_workers`；未设 `OM_TOKIO_CONSOLE` 与 `OTEL_EXPORTER_OTLP_ENDPOINT` 时进程仍只打日志；`cargo test -p om-wire --test turmoil_partition` 通过。
+
 ---
 
 ## 9. 相关文档

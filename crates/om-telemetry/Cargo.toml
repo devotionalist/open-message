@@ -1,0 +1,17 @@
+[package]
+name = "om-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process tracing, Tokio runtime metrics, console, and OTLP export"
+
+[dependencies]
+console-subscriber = "0.5"
+tokio = { workspace = true }
+tokio-metrics = "0.5"
+tracing = { workspace = true }
+tracing-opentelemetry = "0.34"
+tracing-subscriber = { workspace = true }
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = "0.33"

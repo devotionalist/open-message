@@ -69,6 +69,11 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_broker_unacked` | gauge | — | Shared/Key_Shared 未确认 pending |
 | `om_broker_prefetch` | gauge | — | 预取待派发 ledger entry |
 | `om_broker_rss_bytes` | gauge | — | 进程 RSS；非 Linux 为 0 |
+| `om_tokio_workers` | gauge | — | Tokio worker 线程数 |
+| `om_tokio_live_tasks` | gauge | — | 当前 runtime 存活 task 数 |
+| `om_tokio_global_queue_depth` | gauge | — | Tokio 全局注入队列深度 |
+| `om_tokio_busy_seconds_total` | counter | — | worker 累计忙碌秒 |
+| `om_tokio_park_total` | counter | — | worker park 次数 |
 | `om_load_density_alert` | gauge | — | 本机当前 load 的 topic 数超过密度上限为 1；卸负载/再均衡后若已低于上限则回 0。历史告警仍在 Admin `/load/alerts` |
 | `om_produce_requests_total` | counter | — | 进入 owner 路径的 produce |
 | `om_produce_errors_total` | counter | `code` | produce 失败 |
@@ -171,6 +176,11 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_proxy_lookup_cache_entries` | gauge | — | topic→Owner 缓存条数 |
 | `om_proxy_owner_connections` | gauge | — | Proxy→Broker Owner 会话 |
 | `om_proxy_rss_bytes` | gauge | — | 进程 RSS；非 Linux 为 0 |
+| `om_proxy_tokio_workers` | gauge | — | Tokio worker 线程数 |
+| `om_proxy_tokio_live_tasks` | gauge | — | 当前 runtime 存活 task 数 |
+| `om_proxy_tokio_global_queue_depth` | gauge | — | Tokio 全局注入队列深度 |
+| `om_proxy_tokio_busy_seconds_total` | counter | — | worker 累计忙碌秒 |
+| `om_proxy_tokio_park_total` | counter | — | worker park 次数 |
 | `om_proxy_requests_total` | counter | `op` | 客户端帧 |
 | `om_proxy_request_latency_seconds` | histogram | `op` | 客户端 op 延迟 |
 | `om_proxy_errors_total` | counter | `op`,`code` | Owner/bootstrap 回复中的 `broker_err` |
@@ -204,6 +214,11 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `openledger_bookie_disk_free_bytes` | gauge | — | 数据卷剩余字节 |
 | `openledger_bookie_disk_total_bytes` | gauge | — | 数据卷总字节 |
 | `openledger_bookie_rss_bytes` | gauge | — | bookie RSS |
+| `openledger_tokio_workers` | gauge | — | Tokio worker 线程数 |
+| `openledger_tokio_live_tasks` | gauge | — | 当前 runtime 存活 task 数 |
+| `openledger_tokio_global_queue_depth` | gauge | — | Tokio 全局注入队列深度 |
+| `openledger_tokio_busy_seconds_total` | counter | — | worker 累计忙碌秒 |
+| `openledger_tokio_park_total` | counter | — | worker park 次数 |
 
 看板对 force / hydrate / checkpoint 计数使用 `rate()`。
 
@@ -272,9 +287,9 @@ JSON：`deploy/k8s/grafana/`。Folder：`open-message`。
 | UID | 看板 | 面板 |
 |---|---|---|
 | `open-message` | 总览 | Brokers ready；Writable bookies；Topics；Proxy connections；Broker producers / consumers；Produce/consume QPS；Bytes/s；Produce/consume/append/proxy p99；Errors；Bookie pool；Scrape up；Wire/proxy errors；Unacked/inflight/RSS；Meta up；Meta QPS/errors |
-| `open-message-broker` | Broker | Ready/draining；Sessions；Wire QPS/p99/errors by op；Produce QPS 与 code；Consume/ack/nack/redeliver；Produce vs append p99；Ownership/cursor/fence；Ledger lifecycle；Consume read p99 与积压；RSS/bytes；Meta QPS / p99 / errors / probe |
-| `open-message-proxy` | Proxy | Up/connections/roster；Client QPS/p99 by op；Forward p99 与失败；Lookup hit/miss；Reply errors；Lookup p99 |
-| `openledger` | open-ledger | Alive/writable/under-replicated；RPC QPS/p99/errors/bytes；Journal/ledgers/fenced；Force/hydrate/checkpoint；AR worker/copy/contention；Disk/RSS；Writable vs readonly |
+| `open-message-broker` | Broker | Ready/draining；Sessions；Wire QPS/p99/errors by op；Produce QPS 与 code；Consume/ack/nack/redeliver；Produce vs append p99；Ownership/cursor/fence；Ledger lifecycle；Consume read p99 与积压；RSS/bytes；Tokio runtime；Meta QPS / p99 / errors / probe |
+| `open-message-proxy` | Proxy | Up/connections/roster；Client QPS/p99 by op；Forward p99 与失败；Lookup hit/miss；Reply errors；Lookup p99；Tokio runtime |
+| `openledger` | open-ledger | Alive/writable/under-replicated；RPC QPS/p99/errors/bytes；Journal/ledgers/fenced；Force/hydrate/checkpoint；AR worker/copy/contention；Disk/RSS；Tokio runtime；Writable vs readonly |
 | `oxia` | Oxia | Leaders/goroutines；gRPC handled；DB p99 与 QPS；WAL/leader write p99；Puts/sessions/Pebble；WAL read/RSS；session 创建与过期 |
 | `open-message-topics` | 租户 / ns / topic | 变量 `$tenant` `$namespace` `$topic`；当前值表（租户 / ns / topic）；QPS / 错误 / unacked / 积压条数 / 字节 / 配额 backlog / ack / nack / 幂等 / ready / loaded / prefetch；每 topic 的 ledger 链长 / CLOSED 数 / OPEN id / LAC / OPEN 条数。Grafana `topic` 是物理分区名 `{name}-partition-{i}` |
 
@@ -315,4 +330,6 @@ Prometheus 自身序列 `up` 表示 scrape 是否成功。
 
 - 日志字段：`request_id`、`topic`、`bundle`、`epoch`、`error_code`。  
 - 禁止默认打印消息 payload。  
-- 追踪：Proxy→Broker→OL 关键路径（按里程碑开启）。
+- Broker / Proxy 默认 JSON 日志。Bookie 默认文本，`RUST_LOG_FORMAT=json` 切 JSON。  
+- 追踪：Proxy→Broker→OL 关键路径。`OTEL_EXPORTER_OTLP_ENDPOINT` 非空时导出 OTLP span；`OTEL_SERVICE_NAME` 可覆盖进程名。默认关闭。  
+- tokio-console：`OM_TOKIO_CONSOLE=1`（Broker/Proxy）或 `OPENLEDGER_TOKIO_CONSOLE=1`（Bookie）；地址分别默认 `127.0.0.1:6669` 与 `127.0.0.1:6670`，可用 `OM_TOKIO_CONSOLE_ADDR` / `OPENLEDGER_TOKIO_CONSOLE_ADDR` 改。默认关闭，不要对公网暴露。

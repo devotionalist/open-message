@@ -178,7 +178,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     let got = String::from_utf8_lossy(&msg.payload);
     println!("omexample: Message ledgerId={ledger_id} entryId={entry_id} payload={got:?}");
-    if msg.payload != payload {
+    if msg.payload.as_ref() != payload {
         anyhow::bail!("payload mismatch: got {got:?}");
     }
 

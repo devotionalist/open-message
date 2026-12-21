@@ -1,0 +1,5 @@
+# Tokio console and some runtime instrumentation require this cfg.
+# Keep it workspace-wide so Broker / Proxy / tests share one fingerprint.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+rustdocflags = ["--cfg", "tokio_unstable"]

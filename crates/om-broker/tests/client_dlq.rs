@@ -264,7 +264,7 @@ async fn redeliver_past_sixteen(
         let fr = recv_message(r, &format!("{timeout_label} timeout at nack {i}")).await;
         assert_eq!(fr.header.type_, types::MESSAGE);
         if let Some(payload) = expect_payload {
-            assert_eq!(fr.payload, payload);
+            assert_eq!(fr.payload.as_ref(), payload);
         }
         last = msg_ids(&fr);
         if i < 17 {
@@ -406,14 +406,14 @@ async fn precreated_dlq_topic_client_write_ack_and_consume() {
     flow(&mut w, 83, 30, 8).await;
     let dlq_msg = recv_message(&mut r, "dlq consume timeout").await;
     assert_eq!(dlq_msg.header.type_, types::MESSAGE);
-    assert_eq!(dlq_msg.payload, b"poison");
+    assert_eq!(dlq_msg.payload.as_ref(), b"poison");
 
     // Original subscription continues after overflow is moved to DLQ.
     send(&mut r, &mut w, 84, 3, 2, b"next").await;
     flow(&mut w, 85, 20, 1).await;
     let next = recv_message(&mut r, "original subscription continue timeout").await;
     assert_eq!(next.header.type_, types::MESSAGE);
-    assert_eq!(next.payload, b"next");
+    assert_eq!(next.payload.as_ref(), b"next");
 
     b.stop().await.unwrap();
 }

@@ -55,6 +55,8 @@ Unit → Flow → Integration → Fault
 - Trim：无订阅不删；任一 cursor 未越过不删；OPEN 不进前缀；Index 先于 OL Delete；retention 未到期不删（[41](../develop/design/41-trim.md)）
 - Create 准入：high-water=6、ratio=80% 时 writable=5 允许、writable=4 拒绝；high-water 不随可写收缩自动下降（[07 §4.1](../develop/design/07-multitenancy.md)）
 - Namespace `MinBookies` Admin 更新后，本机 quota 缓存变化，已加载 topic 下一次 Create 读该缓存，无需 Unload；未设置或 ≤0 时不额外抬高 Create 门槛
+- loom：`crates/om-loom` 穷举 mark-delete CAS 交错，禁止回退。默认 `cargo test` 不跑该模型；跑法：`RUSTFLAGS='--cfg tokio_unstable --cfg loom' cargo test -p om-loom --test cursor`
+- turmoil：`crates/om-wire/tests/turmoil_partition.rs` 在模拟 TCP 分区后，未完成帧的 `read_frame` 必须失败
 
 ### 2.4 门禁
 

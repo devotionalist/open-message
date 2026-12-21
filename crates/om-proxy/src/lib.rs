@@ -13,6 +13,7 @@ mod part_watch;
 mod partition;
 mod roster;
 
+use bytes::Bytes;
 use metrics::ProxyMetrics;
 pub use om_admin::DEFAULT_PROXY_METRICS_ADDR;
 use om_wire::{
@@ -265,6 +266,7 @@ pub struct Proxy {
     partition_n: Arc<SyncMutex<HashMap<String, (i32, Instant)>>>,
     metrics: Arc<ProxyMetrics>,
     metrics_bound: SyncMutex<Option<String>>,
+    runtime: Arc<om_telemetry::RuntimeSample>,
 }
 
 impl Proxy {
@@ -293,6 +295,7 @@ impl Proxy {
             partition_n: Arc::new(SyncMutex::new(HashMap::new())),
             metrics: Arc::new(ProxyMetrics::new()),
             metrics_bound: SyncMutex::new(None),
+            runtime: om_telemetry::RuntimeSample::new(),
         })
     }
 
@@ -306,6 +309,7 @@ impl Proxy {
     /// Steps: snapshot live client sessions / roster / lookup cache → [`ProxyMetrics::encode`].
     pub fn metrics_text(&self) -> anyhow::Result<String> {
         let (producers, consumers) = self.metrics.live_clients();
+        self.metrics.apply_runtime(&self.runtime);
         self.metrics
             .encode(crate::metrics::ProxyGaugeSnapshot {
                 connections: self.active.load(Ordering::Relaxed) as i64,
@@ -354,6 +358,7 @@ impl Proxy {
 
     /// Bind the listen socket and accept client connections until [`Self::stop`].
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
+        om_telemetry::spawn_runtime_sampler(Arc::clone(&self.runtime));
         let listener = TcpListener::bind(&self.cfg.listen_addr).await?;
         let addr = listener.local_addr()?.to_string();
         *self.bound.lock() = Some(addr.clone());
@@ -1756,14 +1761,14 @@ fn ingest_lookup(cache: &LookupCache, fr: &RawFrame) {
 }
 
 /// Re-encode LookupResponse so `brokerUrl` is the Proxy entry (never a Broker).
-fn rewrite_lookup_raw(fr: &RawFrame, proxy_url: &str) -> anyhow::Result<Vec<u8>> {
+fn rewrite_lookup_raw(fr: &RawFrame, proxy_url: &str) -> anyhow::Result<Bytes> {
     let topic = body_str(&fr.header.body, fields::TOPIC).unwrap_or_default();
     let mut h = fr.header.clone();
     h.body = Some(json!({
         (fields::TOPIC): topic,
         (fields::BROKER_URL): proxy_url,
     }));
-    Ok(encode(&h, &fr.payload)?)
+    Ok(Bytes::from(encode(&h, &fr.payload)?))
 }
 
 fn is_not_owner(fr: &RawFrame) -> bool {
@@ -1830,7 +1835,7 @@ fn rewrite_ack_route(
     upstream_id: u64,
     individual: Option<&[Value]>,
     keep_cumulative: bool,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<Bytes> {
     let mut h = fr.header.clone();
     let mut body = h.body.clone().unwrap_or_else(|| json!({}));
     if let Some(obj) = body.as_object_mut() {
@@ -1847,18 +1852,18 @@ fn rewrite_ack_route(
         }
     }
     h.body = Some(body);
-    Ok(encode(&h, &fr.payload)?)
+    Ok(Bytes::from(encode(&h, &fr.payload)?))
 }
 
 /// Re-encode a frame with one u64 body field replaced (producer/consumer id remap).
-fn rewrite_u64_field(fr: &RawFrame, key: &str, id: u64) -> anyhow::Result<Vec<u8>> {
+fn rewrite_u64_field(fr: &RawFrame, key: &str, id: u64) -> anyhow::Result<Bytes> {
     let mut h = fr.header.clone();
     let mut body = h.body.clone().unwrap_or_else(|| json!({}));
     if let Some(obj) = body.as_object_mut() {
         obj.insert(key.to_string(), json!(id));
     }
     h.body = Some(body);
-    Ok(encode(&h, &fr.payload)?)
+    Ok(Bytes::from(encode(&h, &fr.payload)?))
 }
 
 async fn reply_lookup(

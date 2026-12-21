@@ -74,6 +74,10 @@ async fn metrics_http_lists_broker_series_and_admin_hides_metrics() {
         "{text}"
     );
     assert!(
+        text.contains(om_admin::prom_broker::TOKIO_WORKERS),
+        "{text}"
+    );
+    assert!(
         !text.contains(om_admin::prom_topic::PRODUCE_OK),
         "default /metrics must not list topic series: {text}"
     );

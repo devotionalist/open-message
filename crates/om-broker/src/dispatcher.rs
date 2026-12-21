@@ -59,7 +59,7 @@ fn next_fetch_ids(fetch: &Position, started: bool, ids: &[u64]) -> Option<(u64, 
 pub struct Delivered {
     pub ledger_id: u64,
     pub entry_id: u64,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     /// Durable message header (partitionKey / orderingKey / properties).
     pub header: MessageHeader,
     /// How many times this entry has been redelivered (Nack / timeout). Client DLQ reads this count.
@@ -390,7 +390,10 @@ impl Dispatcher {
         let Some(bind) = self.ttl.lock().clone() else {
             return false;
         };
-        let ttl_ms = bind.quota.policy(&om_metadata::ns_id(&bind.tenant, &bind.ns)).ttl_ms;
+        let ttl_ms = bind
+            .quota
+            .policy(&om_metadata::ns_id(&bind.tenant, &bind.ns))
+            .ttl_ms;
         if ttl_ms <= 0 {
             return false;
         }
@@ -649,7 +652,7 @@ impl Dispatcher {
             self.nack_redeliver(Delivered {
                 ledger_id: lid,
                 entry_id: eid,
-                payload,
+                payload: bytes::Bytes::from(payload),
                 header: MessageHeader::default(),
                 redelivery: prev,
                 batch_index: None,
@@ -957,7 +960,7 @@ impl Dispatcher {
                         st.prefetch.push_back(Delivered {
                             ledger_id: lid,
                             entry_id: eid,
-                            payload,
+                            payload: bytes::Bytes::from(payload),
                             header: MessageHeader::default(),
                             redelivery: 0,
                             batch_index: None,

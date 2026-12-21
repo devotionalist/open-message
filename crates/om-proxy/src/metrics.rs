@@ -5,12 +5,13 @@
 
 use om_admin::labels;
 use om_admin::prom_proxy as names;
+use om_telemetry::RuntimeSample;
 use om_wire::{err, types};
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
-    Registry, TextEncoder,
+    Counter, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    Opts, Registry, TextEncoder,
 };
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Latency buckets for Owner forward writes and client ops.
@@ -83,6 +84,11 @@ pub struct ProxyMetrics {
     lookup_cache: IntGauge,
     owner_connections: IntGauge,
     rss_bytes: IntGauge,
+    tokio_workers: IntGauge,
+    tokio_live_tasks: IntGauge,
+    tokio_global_queue: IntGauge,
+    tokio_busy_seconds: Counter,
+    tokio_park: IntCounter,
     lookup_refresh: IntCounter,
     lookup_hit: IntCounter,
     lookup_fail: IntCounter,
@@ -97,6 +103,8 @@ pub struct ProxyMetrics {
     live_producers: AtomicI64,
     live_consumers: AtomicI64,
     live_owners: AtomicI64,
+    last_tokio_busy_us: AtomicU64,
+    last_tokio_park: AtomicU64,
 }
 
 impl ProxyMetrics {
@@ -156,6 +164,25 @@ impl ProxyMetrics {
             .expect("owner_connections"),
             rss_bytes: IntGauge::new(names::RSS, "Proxy process resident set size in bytes")
                 .expect("rss"),
+            tokio_workers: IntGauge::new(names::TOKIO_WORKERS, "Tokio runtime worker threads")
+                .expect("tokio_workers"),
+            tokio_live_tasks: IntGauge::new(
+                names::TOKIO_LIVE_TASKS,
+                "Live tasks on the Proxy Tokio runtime",
+            )
+            .expect("tokio_live_tasks"),
+            tokio_global_queue: IntGauge::new(
+                names::TOKIO_GLOBAL_QUEUE,
+                "Tokio runtime global injection-queue depth",
+            )
+            .expect("tokio_queue"),
+            tokio_busy_seconds: Counter::new(
+                names::TOKIO_BUSY_SECONDS,
+                "Accumulated Tokio worker busy time in seconds",
+            )
+            .expect("tokio_busy"),
+            tokio_park: IntCounter::new(names::TOKIO_PARK, "Tokio worker park count")
+                .expect("tokio_park"),
             lookup_refresh: IntCounter::new(
                 names::LOOKUP_REFRESH,
                 "Owner Lookup refreshes after a cache miss",
@@ -205,6 +232,8 @@ impl ProxyMetrics {
             live_producers: AtomicI64::new(0),
             live_consumers: AtomicI64::new(0),
             live_owners: AtomicI64::new(0),
+            last_tokio_busy_us: AtomicU64::new(0),
+            last_tokio_park: AtomicU64::new(0),
         };
         m.up.set(1);
         register(&registry, &m);
@@ -313,6 +342,31 @@ impl ProxyMetrics {
         self.live_owners.load(Ordering::Relaxed)
     }
 
+    /// Copy the latest Tokio runtime sample onto scrape gauges/counters.
+    ///
+    /// Steps:
+    /// 1. Set worker / live-task / queue gauges from `sample`.
+    /// 2. Advance busy-seconds and park counters by the delta since the last scrape.
+    pub fn apply_runtime(&self, sample: &RuntimeSample) {
+        self.tokio_workers
+            .set(sample.workers.load(Ordering::Relaxed));
+        self.tokio_live_tasks
+            .set(sample.live_tasks.load(Ordering::Relaxed));
+        self.tokio_global_queue
+            .set(sample.global_queue_depth.load(Ordering::Relaxed));
+        let busy_us = sample.busy_us_total.load(Ordering::Relaxed);
+        let prev_busy = self.last_tokio_busy_us.swap(busy_us, Ordering::Relaxed);
+        if busy_us > prev_busy {
+            self.tokio_busy_seconds
+                .inc_by((busy_us - prev_busy) as f64 / 1_000_000.0);
+        }
+        let park = sample.park_total.load(Ordering::Relaxed);
+        let prev_park = self.last_tokio_park.swap(park, Ordering::Relaxed);
+        if park > prev_park {
+            self.tokio_park.inc_by(park - prev_park);
+        }
+    }
+
     /// Purpose: Refresh session gauges and encode Prometheus text.
     ///
     /// Steps:
@@ -356,6 +410,21 @@ fn register(registry: &Registry, m: &ProxyMetrics) {
         .expect("register");
     registry
         .register(Box::new(m.rss_bytes.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_workers.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_live_tasks.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_global_queue.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_busy_seconds.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.tokio_park.clone()))
         .expect("register");
     registry
         .register(Box::new(m.lookup_refresh.clone()))
@@ -424,5 +493,6 @@ mod tests {
         assert!(text.contains(names::PRODUCERS));
         assert!(text.contains(names::ERRORS));
         assert!(text.contains(names::LOOKUP_HIT));
+        assert!(text.contains(names::TOKIO_WORKERS), "{text}");
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "om-loom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Loom models for OM concurrency invariants"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[dependencies]
+loom = "0.7"

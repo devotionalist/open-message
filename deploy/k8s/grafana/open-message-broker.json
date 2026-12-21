@@ -569,6 +569,46 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Tokio runtime",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "datasource": {
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "om_tokio_workers",
+          "legendFormat": "{{pod}} workers",
+          "refId": "A"
+        },
+        {
+          "expr": "om_tokio_live_tasks",
+          "legendFormat": "{{pod}} live tasks",
+          "refId": "B"
+        },
+        {
+          "expr": "om_tokio_global_queue_depth",
+          "legendFormat": "{{pod}} queue",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(om_tokio_busy_seconds_total[1m])",
+          "legendFormat": "{{pod}} busy",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

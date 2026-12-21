@@ -135,8 +135,8 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 支柱 | 最低要求 |
 |---|---|
 | **指标** | RED（Rate/Errors/Duration）+ 控制面 + 存储 |
-| **日志** | 结构化；含 requestId/topic/bundle/epoch；禁止热路径打 payload |
-| **追踪** | Proxy→Broker→OL Client 关键路径可关联（按里程碑） |
+| **日志** | 结构化；含 requestId/topic/bundle/epoch；禁止热路径打 payload。Broker / Proxy 默认 JSON（`RUST_LOG`）；Bookie 默认文本，`RUST_LOG_FORMAT=json` 切 JSON |
+| **追踪** | Proxy→Broker→OL Client 关键路径可关联（按里程碑）。`OTEL_EXPORTER_OTLP_ENDPOINT` 非空时经 OTLP 导出 span；默认关闭。`OM_TOKIO_CONSOLE=1` / `OPENLEDGER_TOKIO_CONSOLE=1` 打开 tokio-console（需 `--cfg tokio_unstable`，工作区 `.cargo/config.toml` 已开）；默认监听 `127.0.0.1:6669`（OM）/ `127.0.0.1:6670`（Bookie） |
 
 ### 7.2 指标目录（最低集）
 
@@ -146,7 +146,8 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 切主 | `failover_duration_seconds`、`not_owner_total`、`lease_renew_fail` |
 | Cursor | 刷盘滞后、Cas 冲突 |
 | Meta | Cas QPS、ErrShardMoving、探活失败（实现名 `om_meta_ops_total{op}` / `om_meta_latency_seconds{op}` / `om_meta_errors_total{op,code}` / `om_meta_up` / `om_meta_probe_fail_total`；`op` 为 `get`/`cas`/`delete`/`list`；`NotFound` 不计错误） |
-| OL/Bookie | Append 延迟、Fenced、underreplicated |
+| OL/Bookie | Append 延迟、Fenced、underreplicated；Bookie `/metrics` 另报 `openledger_tokio_*` 运行时采样 |
+| 运行时 | Broker `om_tokio_*`、Proxy `om_proxy_tokio_*`、Bookie `openledger_tokio_*`：workers / live tasks / global queue / busy seconds / park。低基数，无 topic label |
 | 对账 | `index_ledger_missing_ol`、`orphan_pending`/`orphan_deleted` |
 | Proxy | Lookup 刷新/命中/延迟、上游失败、连接数、Owner 连接、按 `op` 的请求/延迟、reply `code` 错误、producer/consumer、roster、RSS |
 | Broker 会话 | 连接数、producer/consumer、inflight produce、drain、按 `op` 的 wire QPS/延迟/错误、Ack/Nack/redeliver、produce/consume bytes、consume ReadEntry p99、unacked/prefetch、RSS |

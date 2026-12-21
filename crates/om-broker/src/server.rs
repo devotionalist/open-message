@@ -19,12 +19,13 @@ use crate::topic_meters::{
 };
 use crate::{derive_admin_http, BrokerDeps, Config};
 use async_trait::async_trait;
+use bytes::Bytes;
 use om_metadata::{BrokerNode, LedgerSpan, Position, Store};
 use om_ol::RemoteOl;
 use om_wire::{
     batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
-    pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_payload,
-    write_frame, Frame, Header, MessageHeader, StoredMessage,
+    pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_bytes, write_frame,
+    Frame, Header, MessageHeader, StoredMessage,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -125,7 +126,7 @@ struct ProduceJob {
     name: String,
     seq: u64,
     idem: bool,
-    payload: Vec<u8>,
+    payload: Bytes,
     header: MessageHeader,
     pid: u64,
     req_id: u64,
@@ -156,7 +157,7 @@ struct BatchProduceJob {
     name: String,
     idem: bool,
     /// Ordered `(sequence_id, header, payload)` triples.
-    messages: Vec<(u64, MessageHeader, Vec<u8>)>,
+    messages: Vec<(u64, MessageHeader, Bytes)>,
     pid: u64,
     req_id: u64,
     /// One pipeline permit for the single Append; dropped when the job finishes.
@@ -362,6 +363,8 @@ pub struct Broker {
     pub(crate) trim_deleted: AtomicU64,
     pub(crate) ledger_rolls: AtomicU64,
     metrics: Arc<BrokerMetrics>,
+    /// Latest Tokio runtime sample copied onto `/metrics`.
+    runtime: Arc<om_telemetry::RuntimeSample>,
     /// Bound Prometheus listen address after start, if metrics are enabled.
     metrics_bound: Mutex<Option<String>>,
     /// Under-traffic chaos arms (design 12 / 27); no-op unless `OM_FAULT_INJECT`.
@@ -387,6 +390,7 @@ impl Broker {
     /// 5. Return an `Arc` so accept/renew/admin tasks can share the same instance.
     pub fn new(cfg: Config, deps: BrokerDeps) -> Arc<Self> {
         let metrics = Arc::new(BrokerMetrics::new());
+        let runtime = om_telemetry::RuntimeSample::new();
         let meta = Arc::new(Store::new(
             Arc::new(crate::meta_store::MeteredRawStore::new(
                 Arc::clone(&deps.meta.raw),
@@ -419,6 +423,7 @@ impl Broker {
             trim_deleted: AtomicU64::new(0),
             ledger_rolls: AtomicU64::new(0),
             metrics,
+            runtime,
             metrics_bound: Mutex::new(None),
             inject: Arc::new(crate::inject::FaultInject::from_env()),
             stop_tx: Mutex::new(None),
@@ -480,6 +485,7 @@ impl Broker {
     ///
     /// Failure: bind / `put_node` errors abort start; accept errors log and end the accept task.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
+        om_telemetry::spawn_runtime_sampler(Arc::clone(&self.runtime));
         self.sync_bookie_create_capacity().await;
         self.reload_ns_policies_for_trim().await;
         self.meta
@@ -743,14 +749,7 @@ impl Broker {
             for (tenant, ns, bid, epoch, last_ok) in owned {
                 match self
                     .meta
-                    .renew(
-                        &tenant,
-                        &ns,
-                        &bid,
-                        &self.cfg.broker_id,
-                        epoch,
-                        ttl_ms,
-                    )
+                    .renew(&tenant, &ns, &bid, &self.cfg.broker_id, epoch, ttl_ms)
                     .await
                 {
                     Ok(_) => {
@@ -2458,7 +2457,7 @@ impl Broker {
         stamped.publish_time_ms = Some(self.meta.clock.now_unix_milli());
         let stored = pack_stored_entry(&[StoredMessage {
             header: stamped,
-            payload: payload.to_vec(),
+            payload: Bytes::copy_from_slice(payload),
         }])
         .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
@@ -2551,7 +2550,7 @@ impl Broker {
             .iter()
             .map(|p| StoredMessage {
                 header: MessageHeader::default(),
-                payload: p.to_vec(),
+                payload: Bytes::copy_from_slice(p),
             })
             .collect();
         self.produce_packed_stored(topic, producer_name, seqs, idempotent, &stored)
@@ -2617,8 +2616,8 @@ impl Broker {
                 }
             })
             .collect();
-        let packed = pack_stored_entry(&stamped)
-            .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
+        let packed =
+            pack_stored_entry(&stamped).map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), packed.len())
         {
@@ -3334,6 +3333,7 @@ impl Broker {
             self.trim_deleted.load(Ordering::Relaxed),
             self.ledger_rolls.load(Ordering::Relaxed),
         );
+        self.metrics.apply_runtime(&self.runtime);
         self.metrics
             .encode(GaugeSnapshot {
                 ready: status == status::SERVING,
@@ -3699,12 +3699,12 @@ impl Broker {
             Ok(v) => v,
             Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
         };
-        let payloads = match unpack_batch_payload(&bodies, &items) {
+        let payloads = match unpack_batch_bytes(&bodies, &items) {
             Ok(v) => v,
             Err(e) => return sess.write_header(&reply_invalid(e.to_string())).await,
         };
         let (topic, name, idem) = sess.producers.get(&pid).cloned().unwrap_or_default();
-        let messages: Vec<(u64, MessageHeader, Vec<u8>)> = items
+        let messages: Vec<(u64, MessageHeader, Bytes)> = items
             .into_iter()
             .zip(payloads)
             .map(|(it, p)| (it.sequence_id, it.header, p))
@@ -3958,7 +3958,7 @@ impl Broker {
         let d = Delivered {
             ledger_id: lid,
             entry_id: eid,
-            payload: payload.clone(),
+            payload: Bytes::from(payload),
             header: MessageHeader::default(),
             redelivery: prev,
             batch_index: None,

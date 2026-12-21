@@ -174,6 +174,11 @@ pub mod broker {
     pub const META_LATENCY: &str = "om_meta_latency_seconds";
     pub const META_UP: &str = "om_meta_up";
     pub const META_PROBE_FAIL: &str = "om_meta_probe_fail_total";
+    pub const TOKIO_WORKERS: &str = "om_tokio_workers";
+    pub const TOKIO_LIVE_TASKS: &str = "om_tokio_live_tasks";
+    pub const TOKIO_GLOBAL_QUEUE: &str = "om_tokio_global_queue_depth";
+    pub const TOKIO_BUSY_SECONDS: &str = "om_tokio_busy_seconds_total";
+    pub const TOKIO_PARK: &str = "om_tokio_park_total";
 }
 
 /// Proxy `/metrics` series (design/32 §7.2).
@@ -197,6 +202,11 @@ pub mod proxy {
     pub const ERRORS: &str = "om_proxy_errors_total";
     pub const OWNER_CONNECTIONS: &str = "om_proxy_owner_connections";
     pub const RSS: &str = "om_proxy_rss_bytes";
+    pub const TOKIO_WORKERS: &str = "om_proxy_tokio_workers";
+    pub const TOKIO_LIVE_TASKS: &str = "om_proxy_tokio_live_tasks";
+    pub const TOKIO_GLOBAL_QUEUE: &str = "om_proxy_tokio_global_queue_depth";
+    pub const TOKIO_BUSY_SECONDS: &str = "om_proxy_tokio_busy_seconds_total";
+    pub const TOKIO_PARK: &str = "om_proxy_tokio_park_total";
 }
 
 /// Resident set size of this process in bytes, or `0` when `/proc` is unavailable.

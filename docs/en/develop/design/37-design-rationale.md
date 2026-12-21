@@ -233,6 +233,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Proxy keeps a Message ledger→Owner map.  
 5. **Acceptance**: Shared Nack via Proxy increments `om_topic_nack_total` on the physical partition, and `M-S4` passes.
 
+### 8.10 Runtime diagnostics (limited throughput help)
+
+1. **Problem**: The 256B throughput ceiling is Bookie journal fsync plus a single writer, not the NIC. On-call still needs to see Tokio stalls, payload copies, and concurrent/partition interleavings, without turning diagnostics into a high-cardinality default scrape.  
+2. **Choice**: Default `/metrics` gains unlabeled Tokio runtime series; tokio-console and OTLP stay off by default; OM data-plane payloads use `bytes::Bytes` so Proxy passthrough clones stay cheap; loom covers mark-delete CAS and turmoil covers frame-read partitions. Authority: [32 §7](./32-operations.md) and [31](../../test/31-test-strategy.md).  
+3. **Rejected**: Replacing the current TCP path with RDMA/DPDK; enabling console / OTLP by default; labeling runtime series by topic.  
+4. **Cost**: Workspace `tokio_unstable`; optional console / OTLP dependencies; Bytes touches wire / Broker / Proxy.  
+5. **Acceptance**: Broker `/metrics` lists `om_tokio_workers`; with `OM_TOKIO_CONSOLE` and `OTEL_EXPORTER_OTLP_ENDPOINT` unset the process only logs; `cargo test -p om-wire --test turmoil_partition` passes.
+
 ---
 
 ## 9. Related docs
