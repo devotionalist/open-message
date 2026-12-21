@@ -96,6 +96,8 @@ Broker 侧 Oxia 读 LedgerMeta 时兼容旧 JSON：嵌套 `quorum:{e,qw,qa}`、`
 
 允许同 Oxia 集群、**必须** key 前缀隔离（例如 `/om/` vs `/open-ledger/`）。
 
+Bookie 本机 ledger 布局由 open-ledger 自管：`openledgerd --ledger-storage` 默认 `shared-log`（共享 EntryLog + RocksDB 索引）。`files` 仍可选。省略该 flag 时沿用已有 cookie；没有 cookie 但已有 ledger 的目录保持 `files`。`{data_dir}/storage_mode` cookie 必须与后续打开一致；`files` 盘不能原地改成 `shared-log`。Broker / Client 仍只认 `ledgerId + entryId`。
+
 ## 6. 相关细章
 
 - 业务 Meta：[02](./02-metadata.md)；AR 与同主滚本：[03](./03-autorecovery.md)  

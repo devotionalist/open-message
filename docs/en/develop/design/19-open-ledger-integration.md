@@ -96,6 +96,8 @@ Broker Oxia reads of LedgerMeta accept the older JSON shape: nested `quorum:{e,q
 
 Same Oxia cluster allowed; key-prefix isolation **required** (e.g. `/om/` vs `/open-ledger/`).
 
+Bookie-local ledger layout is owned by open-ledger: `openledgerd --ledger-storage` defaults to `shared-log` (shared EntryLog + RocksDB index). `files` remains available. When the flag is omitted, an existing cookie is kept; cookie-less directories that already have ledgers stay `files`. The `{data_dir}/storage_mode` cookie must match later opens; a `files` disk cannot be converted to `shared-log` in place. Broker / Client still address `ledgerId + entryId` only.
+
 ## 6. Related chapters
 
 - Business Meta: [02](./02-metadata.md); AR and same-owner roll: [03](./03-autorecovery.md)  
