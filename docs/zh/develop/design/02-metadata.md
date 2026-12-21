@@ -105,9 +105,8 @@ Key:   "cur/{tenant}/{namespace}/{topic}/{subscription}"
 
 Value: CursorValue {
   markDelete: Position      // cumulative 前缀位点
-  individualAcks: AckSet    // M1 固定为空结构；M3 启用
-  // AckSet 逻辑形态（预留）：
-  //   perLedger: map<ledgerId, bitmaps_or_ranges>
+  individualAcks: AckSet    // M1 空；M3 启用
+  // 落盘：[{ledgerId, ranges:[[start,end], …]}, …]  // 闭区间；兼容读旧 [{ledgerId, entryId}, …]
 }
 
 Position {
@@ -317,7 +316,8 @@ sequenceDiagram
 **Consume/Ack 写 Metadata 的时机**：
 
 - Cursor 合并刷盘（按时间/条数：默认 50ms 或 256 条 ack；`OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX`）  
-- 同一 coalesce 窗口内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key  
+- 同一 coalesce 窗口内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key，value 同样是区间 AckSet  
+- Shared 刷盘带上 Index 链与各本 `lastEntryId`：连续 ack 合并进 `markDelete`，CLOSED 本确认完后跨本继续合并；Subscribe / trim 也会 compact 已有 cursor  
 - 订阅创建、Unload 前强制 flush  
 
 若做成「每 Produce/每 Ack 都同步 Cas Metadata」，Meta 会先于 Bookie 成为瓶颈，**违反 §7 目标与扩容模型**——视为设计缺陷。

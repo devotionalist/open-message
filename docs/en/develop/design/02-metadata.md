@@ -105,9 +105,8 @@ Key:   "cur/{tenant}/{namespace}/{topic}/{subscription}"
 
 Value: CursorValue {
   markDelete: Position      // cumulative prefix position
-  individualAcks: AckSet    // M1 fixed empty structure; enabled in M3
-  // AckSet logical shape (reserved):
-  //   perLedger: map<ledgerId, bitmaps_or_ranges>
+  individualAcks: AckSet    // M1 empty; enabled in M3
+  // On disk: [{ledgerId, ranges:[[start,end], …]}, …]  // inclusive; reads also accept legacy [{ledgerId, entryId}, …]
 }
 
 Position {
@@ -310,6 +309,8 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 **When Consume/Ack writes Metadata**:
 
 - Cursor coalesced flush (by time/count, e.g. every 50ms or every N acks)  
+- One primary cursor CAS per `(topic, sub)` per coalesce window (`cas_flush_acks` merges cumulative + individual); individual acks also split per ledger, with the same range-encoded AckSet  
+- Shared flush carries the Index chain and per-ledger `lastEntryId`: contiguous acks merge into `markDelete`, and a fully confirmed CLOSED ledger continues onto the next chain ledger; Subscribe / trim also compact existing cursors  
 - Subscription create; force flush before Unload  
 
 If every Produce/Ack synchronously Cas Metadata, Meta bottlenecks before Bookie — **violates §7 goals and the scale-out model** — treat as a design defect.

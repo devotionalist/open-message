@@ -73,13 +73,24 @@ pub struct LedgerIndexValue {
     pub e1_wait: std::collections::BTreeMap<u64, E1WaitRecord>,
 }
 
+/// One ledger on a topic chain, with last confirmed entry and whether compact may leave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerSpan {
+    pub ledger_id: u64,
+    /// Last contiguous durable entry (`-1` = empty).
+    pub last_entry_id: i64,
+    /// True when no further entries will be appended (CLOSED / non-open). Compact may
+    /// then jump to the next chain ledger after `mark` reaches `last_entry_id`.
+    pub closed: bool,
+}
+
 /// Subscription cursor: cumulative mark-delete plus optional individual acks.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorValue {
     pub mark_delete: Position,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub individual_acks: Vec<Position>,
+    #[serde(default, skip_serializing_if = "crate::AckSet::is_empty")]
+    pub individual_acks: crate::AckSet,
 }
 
 /// Broker node registration for membership / isolation groups.

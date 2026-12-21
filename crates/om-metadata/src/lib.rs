@@ -2,6 +2,7 @@
 //!
 //! Backends: Oxia (production default) and in-memory (tests). OpenKV is not supported.
 
+mod ackset;
 mod bookie_create;
 mod bundle;
 mod constants;
@@ -18,6 +19,7 @@ mod schema;
 mod tenant;
 mod types;
 
+pub use ackset::AckSet;
 pub use bookie_create::bookie_create_key;
 pub use bundle::{
     bundle_id_for_topic, bundle_ids, fnv1a32, format_bundle_id, DEFAULT_NUM_BUNDLES,

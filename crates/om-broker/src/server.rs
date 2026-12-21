@@ -6,7 +6,7 @@
 
 use crate::admin::{serve_admin, serve_metrics};
 use crate::async_pool::AsyncPool;
-use crate::cursor_flush::CursorFlusher;
+use crate::cursor_flush::{CursorChainLookup, CursorFlusher};
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
 use crate::keys::{admin, env as broker_env, fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
@@ -18,7 +18,8 @@ use crate::topic_meters::{
     drop_meters, encode_topics_text, entries_after_mark, meters_for, rollup, MeterMap, TopicLive,
 };
 use crate::{derive_admin_http, BrokerDeps, Config};
-use om_metadata::{BrokerNode, Position, Store};
+use async_trait::async_trait;
+use om_metadata::{BrokerNode, LedgerSpan, Position, Store};
 use om_ol::RemoteOl;
 use om_wire::{
     batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
@@ -397,7 +398,7 @@ impl Broker {
         let produce_pool = AsyncPool::spawn(workers, queue, ProduceWork::run);
         deps.ol
             .configure_create_admission(cfg.min_bookies, cfg.create_ratio_pct);
-        Arc::new(Self {
+        let broker = Arc::new(Self {
             cfg,
             meta,
             ol: deps.ol,
@@ -423,7 +424,11 @@ impl Broker {
             load: LoadManager::new(100, rebalance_cooldown),
             flush,
             produce_pool,
-        })
+        });
+        broker
+            .flush
+            .set_chain_lookup(Arc::clone(&broker) as Arc<dyn CursorChainLookup>);
+        broker
     }
 
     /// Shared fault-inject handle for admin debug API.
@@ -999,7 +1004,9 @@ impl Broker {
     /// 1. If `rt.subs` already has `sub`, require matching `mode` else bail `mode mismatch`.
     /// 2. Else compute initial markDelete (Earliest = before first ledger entry; Latest = LAC).
     /// 3. [`Store::ensure_cursor`] so Meta holds the durable cursor.
-    /// 4. `Dispatcher::new(ml, mode)`, [`Dispatcher::seed_read_head`], insert into `subs`.
+    /// 4. [`Store::cas_compact_cursor`] so Shared mark advances across filled CLOSED ledgers
+    ///    and legacy position lists rewrite to ranges; seed from the compacted mark.
+    /// 5. `Dispatcher::new(ml, mode)`, [`Dispatcher::seed_read_head`], insert into `subs`.
     ///
     /// Returns the shared [`SubscriptionRuntime`].
     async fn get_or_create_subscription(
@@ -1038,6 +1045,21 @@ impl Broker {
                 mark,
             )
             .await?;
+        // Compact contiguous Shared acks (and rewrite legacy position lists) before seeding.
+        let spans = self
+            .ledger_spans(&rt.name.tenant, &rt.name.namespace, &rt.name.topic)
+            .await;
+        let mark = self
+            .meta
+            .cas_compact_cursor(
+                &rt.name.tenant,
+                &rt.name.namespace,
+                &rt.name.topic,
+                sub,
+                &spans,
+            )
+            .await
+            .unwrap_or(mark);
         // Create the dispatcher.
         let disp = Dispatcher::new(Arc::clone(&rt.ml), mode, Arc::clone(&self.metrics));
         // Seed the read head from the durable mark.
@@ -2755,6 +2777,37 @@ impl Broker {
         (chain, lasts)
     }
 
+    /// Purpose: Build compact spans for one topic: chain order, last entry, closed flag.
+    ///
+    /// Steps:
+    /// 1. Load Index `ledger_ids` and `open_ledger_id`; missing Index → empty.
+    /// 2. For each id, fetch OL `last_entry_id`; any OL error → empty (no unsafe jump).
+    /// 3. Mark `closed` when the id is not the Index open ledger.
+    pub(crate) async fn ledger_spans(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+    ) -> Vec<LedgerSpan> {
+        let rec = match self.meta.get_index(tenant, ns, topic).await {
+            Ok(r) => r.value,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(rec.ledger_ids.len());
+        for id in rec.ledger_ids {
+            let last = match self.ol.last_entry_id(id).await {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
+            out.push(LedgerSpan {
+                ledger_id: id,
+                last_entry_id: last,
+                closed: rec.open_ledger_id != Some(id),
+            });
+        }
+        out
+    }
+
     /// Purpose: Max subscription lag in entries for one physical topic FQN.
     ///
     /// Steps:
@@ -4271,6 +4324,16 @@ impl Drop for InflightGuard<'_> {
 // Keep Frame / write-half flush symbols referenced for compile-time wire coupling.
 #[allow(dead_code)]
 fn _frame(_f: Frame) {}
+#[async_trait]
+impl CursorChainLookup for Broker {
+    /// Purpose: supply Index+OL spans so cursor flush can compact across CLOSED ledgers.
+    ///
+    /// Steps: delegate to [`Broker::ledger_spans`].
+    async fn ledger_spans(&self, tenant: &str, ns: &str, topic: &str) -> Vec<LedgerSpan> {
+        Broker::ledger_spans(self, tenant, ns, topic).await
+    }
+}
+
 #[allow(dead_code)]
 async fn _flush(w: &mut tokio::net::tcp::OwnedWriteHalf) {
     let _ = w.flush().await;

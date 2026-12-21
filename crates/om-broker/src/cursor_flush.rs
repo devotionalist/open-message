@@ -5,13 +5,24 @@
 //! Distinct subscriptions flush concurrently (bounded) to use Meta shard parallelism.
 
 use crate::keys::env as broker_env;
+use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
-use om_metadata::{position_after, Position, Store};
+use om_metadata::{position_after, LedgerSpan, Position, Store};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Supplies the topic ledger chain so Shared compact can cross CLOSED ledgers.
+#[async_trait]
+pub trait CursorChainLookup: Send + Sync {
+    /// Purpose: ledger id, last entry, and closed flag for compact / trim.
+    ///
+    /// Steps: resolve the topic Index chain and OL last-entry ids; return empty when
+    /// the chain cannot be loaded (compact then stays on the current ledger).
+    async fn ledger_spans(&self, tenant: &str, ns: &str, topic: &str) -> Vec<LedgerSpan>;
+}
 
 /// Default coalesce interval when `OM_CURSOR_FLUSH_MS` is unset.
 const DEFAULT_FLUSH_MS: u64 = 50;
@@ -97,6 +108,8 @@ pub struct CursorFlusher {
     /// Wakes the loop for count-based flush or stop.
     wake: tokio::sync::Notify,
     stopped: AtomicBool,
+    /// Optional topic-chain lookup installed after [`crate::Broker`] is wrapped in `Arc`.
+    chain: Mutex<Option<Arc<dyn CursorChainLookup>>>,
 }
 
 impl CursorFlusher {
@@ -123,10 +136,19 @@ impl CursorFlusher {
             cas_conflicts: Arc::new(AtomicU64::new(0)),
             wake: tokio::sync::Notify::new(),
             stopped: AtomicBool::new(false),
+            chain: Mutex::new(None),
         });
         let f2 = Arc::clone(&f);
         tokio::spawn(async move { f2.loop_run().await });
         f
+    }
+
+    /// Purpose: Install the broker chain lookup used during flush compact.
+    ///
+    /// Steps: store `lookup` so later [`Self::flush_all`] can pass [`LedgerSpan`]s into
+    /// [`Store::cas_flush_acks_on_chain`]. Tests that never call this keep same-ledger compact.
+    pub fn set_chain_lookup(&self, lookup: Arc<dyn CursorChainLookup>) {
+        *self.chain.lock() = Some(lookup);
     }
 
     /// Purpose: Keep only the farthest cumulative position for each subscription key.
@@ -243,7 +265,7 @@ impl CursorFlusher {
     /// Steps:
     /// 1. If both maps empty, return (skip Meta).
     /// 2. `mem::take` pending; reset event counter; build one [`FlushJob`] per key.
-    /// 3. `for_each_concurrent(concurrency)` → [`Store::cas_flush_acks`] per job.
+    /// 3. `for_each_concurrent(concurrency)` → [`Store::cas_flush_acks_on_chain`] per job.
     /// 4. Best-effort: one failure does not block other subscriptions.
     async fn flush_all(&self) {
         let cum = std::mem::take(&mut *self.pend_cum.lock());
@@ -274,19 +296,27 @@ impl CursorFlusher {
         let meta = Arc::clone(&self.meta);
         let cas_conflicts = Arc::clone(&self.cas_conflicts);
         let concurrency = self.cfg.concurrency;
+        let chain_lookup = self.chain.lock().clone();
         stream::iter(jobs)
             .for_each_concurrent(concurrency, |job| {
                 let meta = Arc::clone(&meta);
                 let cas_conflicts = Arc::clone(&cas_conflicts);
+                let chain_lookup = chain_lookup.clone();
                 async move {
+                    let spans = if let Some(lookup) = chain_lookup {
+                        lookup.ledger_spans(&job.tenant, &job.ns, &job.topic).await
+                    } else {
+                        Vec::new()
+                    };
                     if meta
-                        .cas_flush_acks(
+                        .cas_flush_acks_on_chain(
                             &job.tenant,
                             &job.ns,
                             &job.topic,
                             &job.sub,
                             job.cumulative,
                             job.individuals,
+                            &spans,
                         )
                         .await
                         .is_err()

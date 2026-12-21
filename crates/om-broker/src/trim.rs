@@ -227,11 +227,13 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Load Index; list durable cursors — none ⇒ return (unread data must stay).
-    /// 2. Walk [`closed_prefix_ids`]; stop at first ledger that is not CLOSED, missing OL meta,
+    /// 2. Compact each cursor (contiguous Shared prefix + range encoding) so mark can
+    ///    cross CLOSED ledgers before the past-ledger check.
+    /// 3. Walk [`closed_prefix_ids`]; stop at first ledger that is not CLOSED, missing OL meta,
     ///    not past every cursor, or still inside retention.
-    /// 3. If `retention_ms > 0`, persist `fully_acked_at` for newly fully-acked ids and wait.
-    /// 4. CAS-unlink the eligible prefix from Index, then `ol.delete` each id.
-    /// 5. On delete failure, `mark_orphan` so OL GC can finish; refresh loaded ML cache.
+    /// 4. If `retention_ms > 0`, persist `fully_acked_at` for newly fully-acked ids and wait.
+    /// 5. CAS-unlink the eligible prefix from Index, then `ol.delete` each id.
+    /// 6. On delete failure, `mark_orphan` so OL GC can finish; refresh loaded ML cache.
     async fn trim_topic(&self, tn: &TopicName) -> anyhow::Result<()> {
         let rec = match self
             .meta
@@ -242,6 +244,22 @@ impl Broker {
             Err(om_metadata::Error::NotFound) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        let listed = self
+            .meta
+            .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
+            .await?;
+        if listed.is_empty() {
+            return Ok(());
+        }
+        let spans = self
+            .ledger_spans(&tn.tenant, &tn.namespace, &tn.topic)
+            .await;
+        for (sub, _) in &listed {
+            let _ = self
+                .meta
+                .cas_compact_cursor(&tn.tenant, &tn.namespace, &tn.topic, sub, &spans)
+                .await;
+        }
         let cursors = self
             .meta
             .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
