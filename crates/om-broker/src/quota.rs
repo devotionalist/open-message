@@ -132,19 +132,29 @@ struct NsState {
     backlog: i64,
 }
 
+/// Per-ledger produce sizes still counted until the first Ack of each entry.
+///
+/// Index is `entry_id`; `None` means the slot was never recorded or has already been released.
+struct LedgerQuota {
+    ns: String,
+    sizes: Vec<Option<i64>>,
+    /// Number of slots that still hold a recorded size.
+    live: usize,
+}
+
 /// In-memory namespace limiter consulted on the produce path.
 pub struct Limiter {
     policies: Mutex<HashMap<String, Policy>>,
     state: Mutex<HashMap<String, NsState>>,
-    /// Produce sizes still counted until the first Ack of that physical entry.
-    /// Key: `(topic_fqn, ledger_id, entry_id)` → `(ns_id, bytes)`.
-    unacked: Mutex<HashMap<(String, u64, i64), (String, i64)>>,
+    /// Compact unacked sizes: `(topic_fqn, ledger_id)` → per-entry bytes.
+    /// Namespace backlog itself is the scalar in [`NsState::backlog`].
+    unacked: Mutex<HashMap<(String, u64), LedgerQuota>>,
 }
 
 impl Limiter {
     /// Empty limiter with no policies or namespace state yet.
     ///
-    /// Steps: allocate empty policy, state, and unacked-entry maps under mutexes.
+    /// Steps: allocate empty policy, state, and per-ledger unacked-size maps under mutexes.
     pub fn new() -> Self {
         Self {
             policies: Mutex::new(HashMap::new()),
@@ -236,57 +246,131 @@ impl Limiter {
     /// Purpose: Count a newly appended entry toward namespace backlog bytes.
     ///
     /// Steps:
-    /// 1. Add `bytes` to the namespace backlog counter.
-    /// 2. Record `(topic, ledger, entry) → (ns, bytes)` so the first Ack can subtract once.
+    /// 1. Store `bytes` in the `(topic, ledger)` size vector at `entry_id`.
+    /// 2. If that slot was already live, keep the first size and do not add again.
+    /// 3. Add `bytes` to the namespace backlog counter after the map lock is released.
     ///
-    /// Duplicate keys keep the first size (idempotent produce hits skip this path).
+    /// Idempotent produce hits skip this path at the caller; a duplicate record is a no-op.
     pub fn record_produce(&self, ns: &str, topic: &str, ledger_id: u64, entry_id: u64, bytes: i64) {
-        self.add_backlog(ns, bytes);
-        self.unacked
-            .lock()
-            .entry((topic.to_string(), ledger_id, entry_id as i64))
-            .or_insert((ns.to_string(), bytes));
+        let Ok(idx) = usize::try_from(entry_id) else {
+            return;
+        };
+        let added = {
+            let mut map = self.unacked.lock();
+            let slot = map
+                .entry((topic.to_string(), ledger_id))
+                .or_insert_with(|| LedgerQuota {
+                    ns: ns.to_string(),
+                    sizes: Vec::new(),
+                    live: 0,
+                });
+            if idx >= slot.sizes.len() {
+                slot.sizes.resize(idx + 1, None);
+            }
+            if slot.sizes[idx].is_some() {
+                false
+            } else {
+                slot.sizes[idx] = Some(bytes);
+                slot.live = slot.live.saturating_add(1);
+                true
+            }
+        };
+        if added {
+            self.add_backlog(ns, bytes);
+        }
     }
 
     /// Purpose: Subtract one physical entry from namespace backlog after it is acked.
     ///
     /// Steps:
-    /// 1. Remove the recorded produce size for `(topic, ledger, entry)`.
-    /// 2. Missing key is a no-op (already released, Broker restart, or never recorded).
-    /// 3. Subtract the stored bytes; [`Self::add_backlog`] floors the counter at 0.
+    /// 1. Take the recorded size for `(topic, ledger, entry)` and clear that slot.
+    /// 2. Missing / already-cleared slot is a no-op (duplicate Ack, restart, or never recorded).
+    /// 3. Drop the ledger record when no live slots remain.
+    /// 4. Subtract the stored bytes; [`Self::add_backlog`] floors the counter at 0.
     ///
     /// The first Ack of any subscription releases the entry so multi-sub Acks cannot
     /// double-subtract.
     pub fn release_acked_entry(&self, topic: &str, ledger_id: u64, entry_id: i64) {
-        let removed = self
-            .unacked
-            .lock()
-            .remove(&(topic.to_string(), ledger_id, entry_id));
-        if let Some((ns, bytes)) = removed {
-            self.add_backlog(&ns, -bytes);
-        }
+        let Some(released) = self.take_entry(topic, ledger_id, entry_id) else {
+            return;
+        };
+        self.add_backlog(&released.0, -released.1);
     }
 
     /// Purpose: Subtract every recorded entry on `topic` at or before a cumulative Ack.
     ///
     /// Steps:
-    /// 1. Collect keys for `topic` whose `(ledger_id, entry_id)` is ≤ `(cum_ledger, cum_entry)`.
-    /// 2. Release each collected key once via [`Self::release_acked_entry`].
+    /// 1. For each ledger of `topic`, release live slots with `ledger_id < cum_ledger`,
+    ///    or `ledger_id == cum_ledger` and `entry_id <= cum_entry`.
+    /// 2. Apply the collected `(ns, bytes)` totals after the map lock is released.
     ///
-    /// Ledger ids are globally increasing, so lexicographic order matches chain order.
+    /// Ledger ids are globally increasing, so numeric id order matches chain order.
+    /// Walk cost is the topic's live ledger records, not one lookup per historical key scan
+    /// of a global per-entry map.
     pub fn release_acked_cumulative(&self, topic: &str, cum_ledger: u64, cum_entry: i64) {
-        let keys: Vec<(String, u64, i64)> = self
-            .unacked
-            .lock()
-            .keys()
-            .filter(|(t, lid, eid)| {
-                t == topic && (*lid < cum_ledger || (*lid == cum_ledger && *eid <= cum_entry))
-            })
-            .cloned()
-            .collect();
-        for (_, lid, eid) in keys {
-            self.release_acked_entry(topic, lid, eid);
+        let released = {
+            let mut map = self.unacked.lock();
+            let mut out: Vec<(String, i64)> = Vec::new();
+            let mut empty: Vec<(String, u64)> = Vec::new();
+            for ((t, lid), slot) in map.iter_mut() {
+                if t != topic {
+                    continue;
+                }
+                let end = if *lid < cum_ledger {
+                    slot.sizes.len() as i64 - 1
+                } else if *lid == cum_ledger {
+                    cum_entry
+                } else {
+                    continue;
+                };
+                if end < 0 {
+                    continue;
+                }
+                let last = (end as usize).min(slot.sizes.len().saturating_sub(1));
+                if slot.sizes.is_empty() {
+                    continue;
+                }
+                for slot_size in slot.sizes.iter_mut().take(last + 1) {
+                    let Some(size) = slot_size.take() else {
+                        continue;
+                    };
+                    out.push((slot.ns.clone(), size));
+                    slot.live = slot.live.saturating_sub(1);
+                }
+                if slot.live == 0 {
+                    empty.push((t.clone(), *lid));
+                }
+            }
+            for key in empty {
+                map.remove(&key);
+            }
+            out
+        };
+        for (ns, bytes) in released {
+            self.add_backlog(&ns, -bytes);
         }
+    }
+
+    /// Take one live entry size out of the per-ledger vector.
+    ///
+    /// Steps:
+    /// 1. Return `None` when `entry_id < 0`, the ledger is missing, or the slot is already empty.
+    /// 2. Clear the slot, decrement `live`, and remove the ledger record when `live` hits 0.
+    fn take_entry(&self, topic: &str, ledger_id: u64, entry_id: i64) -> Option<(String, i64)> {
+        if entry_id < 0 {
+            return None;
+        }
+        let idx = entry_id as usize;
+        let mut map = self.unacked.lock();
+        let key = (topic.to_string(), ledger_id);
+        let slot = map.get_mut(&key)?;
+        let size = slot.sizes.get_mut(idx).and_then(|s| s.take())?;
+        slot.live = slot.live.saturating_sub(1);
+        let ns = slot.ns.clone();
+        if slot.live == 0 {
+            map.remove(&key);
+        }
+        Some((ns, size))
     }
 
     /// Purpose: True when backlog is under the policy ceiling (or unlimited).
@@ -385,5 +469,29 @@ mod tests {
         assert_eq!(lim.backlog("public/default"), 0);
         lim.release_acked_cumulative("public/default/orders-partition-0", 9, 1);
         assert_eq!(lim.backlog("public/default"), 0);
+    }
+
+    #[test]
+    fn cumulative_ack_releases_earlier_ledgers_without_per_entry_keys() {
+        let lim = Limiter::new();
+        let topic = "public/default/orders-partition-0";
+        lim.record_produce("public/default", topic, 9, 0, 4);
+        lim.record_produce("public/default", topic, 9, 1, 6);
+        lim.record_produce("public/default", topic, 10, 0, 8);
+        lim.record_produce("public/default", topic, 10, 1, 2);
+        // Out-of-order individual ack on the later ledger must not drop the hole.
+        lim.release_acked_entry(topic, 10, 1);
+        assert_eq!(lim.backlog("public/default"), 18);
+        lim.release_acked_cumulative(topic, 10, 0);
+        assert_eq!(lim.backlog("public/default"), 0);
+        assert!(lim.unacked.lock().is_empty());
+    }
+
+    #[test]
+    fn duplicate_produce_record_does_not_double_count() {
+        let lim = Limiter::new();
+        lim.record_produce("public/default", "t", 1, 0, 7);
+        lim.record_produce("public/default", "t", 1, 0, 7);
+        assert_eq!(lim.backlog("public/default"), 7);
     }
 }
