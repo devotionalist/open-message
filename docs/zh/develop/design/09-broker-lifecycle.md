@@ -62,7 +62,7 @@ Topic:   Closed → Loading → Ready → Fenced → Closed
 |---|---|
 | Load 中途崩溃 | 租约过期；新主重新 Recover；可能 orphan ledger → GC |
 | Unload 卡死 | 超时强制 Fence+放权；或等租约过期 |
-| 续约失败 | 主动停止写并卸载本地；避免持过期 epoch |
+| 续约失败 | `CasRejected`（丢 epoch / 丢主）立即卸载。瞬时 Meta 错误继续服务，直到距上次成功续约达到租约 TTL 的 2/3 再卸载；避免持过期 epoch 写 |
 | Topic 热点 OOM | 卸载该 topic/bundle；背压 Client；告警扩 partition |
 | 注册中心短暂不可见 | 本地继续服务至 lease 风险点；不能无限无续约写 |
 

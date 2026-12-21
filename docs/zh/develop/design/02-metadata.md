@@ -402,7 +402,7 @@ Metadata 适配层（本仓 · 同一 Store 接口）
 | 项 | 约定 |
 |---|---|
 | 为何唯一生产 | 为大规模 meta 设计；与 Pulsar 元数据演进同向；**放弃 OpenKV** 以免双 Meta gRPC 栈 |
-| 客户端 | 官方 / 社区 Oxia client |
+| 客户端 | 官方 / 社区 Oxia client。session 死亡（`session no longer exists`）时桥线程重建 client 并重试该请求一次 |
 | 加分 | Watch、session/TTL（抢主权威仍 Cas + epoch） |
 
 ### 9.3 本地部署

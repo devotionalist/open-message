@@ -58,4 +58,26 @@ impl Store {
         }
         Err(Error::VersionConflict)
     }
+
+    /// Delete the topic schema record.
+    ///
+    /// Purpose: topic delete must not leave a schema that a recreate would inherit.
+    ///
+    /// Steps: `get` current version → `delete`; missing is Ok; retry up to 16 times on conflict.
+    pub async fn delete_schema(&self, tenant: &str, ns: &str, topic: &str) -> Result<()> {
+        let key = schema_key(tenant, ns, topic);
+        for _ in 0..16 {
+            match self.raw.get(&key).await {
+                Ok((_, ver)) => match self.raw.delete(&key, ver).await {
+                    Ok(()) => return Ok(()),
+                    Err(Error::VersionConflict) => continue,
+                    Err(Error::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
+                },
+                Err(Error::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::VersionConflict)
+    }
 }

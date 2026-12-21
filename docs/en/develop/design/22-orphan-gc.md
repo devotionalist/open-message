@@ -30,8 +30,8 @@ Root cause is almost always **cross-system non-atomicity**: pre-create or roll C
 
 | Role | What to do |
 |---|---|
-| **ManagedLedger** | When Index Cas fails and attach is **permanently abandoned**, must `Client.MarkOrphan(ledgerId)`; **must not** self-scan-delete Bookie |
-| **open-ledger GC** | Only deletes ledgers with `orphanMarked=true` (or equivalent) past grace; truly Delete Meta + bookie dirs |
+| **ManagedLedger** | When Index Cas fails and attach is **permanently abandoned**, must `Client.MarkOrphan(ledgerId)`; **must not** self-scan-delete Bookie. MarkOrphan writes LedgerMeta `orphanMarked=true` (fills `createdAtMs` when missing) and the side key `/open-ledger/orphan/{id}` |
+| **open-ledger GC** | AutoRecovery **leader** schedules `reap_orphans` periodically (default 60s, `--orphan-gc-secs`). Deletes only `orphanMarked=true` ledgers past grace; truly Delete Meta + bookie dirs. An empty bookie registry is treated as a Meta outage and the tick is skipped |
 | **OM control plane** | Provides **complete** Index reference export (for reconciliation); **bans sampling** as delete basis |
 | **Broker Admin** | List MarkOrphan / force delete (dangerous second confirmation: `POST .../ledgers/{id}/delete?confirm=delete`) |
 

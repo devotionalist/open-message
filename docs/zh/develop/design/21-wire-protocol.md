@@ -154,7 +154,7 @@ BatchSendError {
 | `OMH1` | 单消息且消息头非空 | `magic=OMH1` \| `header_len(u32)` \| header JSON \| `payload_len(u32)` \| payload |
 | `OMB2` | N≥2 且任一条消息头非空 | `magic=OMB2` \| `num` \| 重复 `header_len\|header JSON\|payload_len\|payload` |
 
-header JSON 仅含 `partitionKey` / `orderingKey` / `properties`（缺省省略）。消费须识别四种形态；无法识别 magic 则当原始字节。重投与 DLQ **保留**原消息头与 payload。
+header JSON 含 `partitionKey` / `orderingKey` / `properties` / `publishTimeMs`（缺省省略）。Broker 在 Produce 时盖上 `publishTimeMs`，因此新写入通常走 `OMH1`/`OMB2`。消费须识别四种形态；无法识别 magic 则当原始字节。重投与 DLQ **保留**原消息头与 payload。
 
 ### 4.2.1 消息头与 properties（已定）
 
@@ -165,6 +165,7 @@ header JSON 仅含 `partitionKey` / `orderingKey` / `properties`（缺省省略�
 | `partitionKey` | 可选；Proxy 分区路由键；随消息持久化并在 `Message` 投递 |
 | `orderingKey` | 可选；Key_Shared 粘性键；缺省时回退 `partitionKey`，再回退 payload 哈希 |
 | `properties` | 可选 `map<string,string>`；应用打标 / 追踪透传 |
+| `publishTimeMs` | Broker 在 Produce 盖上的 Unix 毫秒；TTL 用。客户端传入会被覆盖。无此字段的旧 entry 不到期 |
 | 上限 | ≤64 个 key；key ≤256 字节；value ≤1024 字节；全部 key+value UTF-8 合计 ≤8192 字节；路由键 ≤1024 字节 |
 | 平台前缀 | 键名可用 `om.`（如 `om.traceparent`）；本阶段不保留其它命名空间 |
 | 非法 / 超限 | `InvalidFrame` |

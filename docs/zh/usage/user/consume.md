@@ -74,6 +74,10 @@ DLQ **默认关闭**。开启后，SDK 在同一条消息的 `redelivery` **大�
 
 **多 subscription**：同一 topic 上各组 **各收全量、独立 cursor**；Exclusive busy 只约束同一 subscription。
 
+消费者断开 **不会**删除 durable cursor。废弃订阅由运维 `omctl topics delete-subscription {topic} {sub}` 删除，否则该 cursor 会继续挡住 ledger trim。
+
+Namespace `ttlMs` 到期且消息带 `publishTimeMs` 时，Broker 可以跳过投递并推进该订阅确认。没有时间戳的旧消息不到期。
+
 ## 5. Failover 注意
 
 - 仅 active 收消息；standby 连着但不收。  

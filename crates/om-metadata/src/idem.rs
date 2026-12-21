@@ -82,4 +82,32 @@ impl Store {
             Err(e) => Err(e),
         }
     }
+
+    /// Delete every producer idempotency receipt under one physical topic.
+    ///
+    /// Purpose: topic delete must drop `idem/{tenant}/{ns}/{topic}/…` so a recreate
+    /// cannot replay a previous producer's MessageID.
+    ///
+    /// Steps:
+    /// 1. `list_prefix("idem/{tenant}/{ns}/{topic}/")`.
+    /// 2. Delete each listed key at its current version; missing is Ok.
+    pub async fn delete_topic_idem(&self, tenant: &str, ns: &str, topic: &str) -> Result<()> {
+        let prefix = format!("{}/{tenant}/{ns}/{topic}/", crate::meta_kv::IDEM);
+        let keys = self.raw.list_prefix(&prefix).await?;
+        for k in keys {
+            for _ in 0..16 {
+                match self.raw.get(&k).await {
+                    Ok((_, ver)) => match self.raw.delete(&k, ver).await {
+                        Ok(()) => break,
+                        Err(Error::VersionConflict) => continue,
+                        Err(Error::NotFound) => break,
+                        Err(e) => return Err(e),
+                    },
+                    Err(Error::NotFound) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
 }

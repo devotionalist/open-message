@@ -40,7 +40,8 @@ Changing a path or field name is an ops-contract break and must update `om-admin
 | `PUT .../topics/{topic}` | Create logical topic (default N=1, physical `{topic}-partition-0`) |
 | `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused |
 | `GET .../topics/{topic}/partitions` | Read partition count `{ "partitions": N }` (missing meta → `1`) |
-| `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`; or delete `{topic}-partition-{i}` directly |
+| `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`, that topic's `cur/` keys, schema, and `idem/`. With `force`, `OL Delete` each remaining chain id and `MarkOrphan` on failure. Or delete `{topic}-partition-{i}` directly |
+| `DELETE .../topics/{topic}/subscriptions/{sub}` | Delete a durable subscription: stop the local dispatcher and delete the main cursor plus per-ledger AckSet keys. CloseConsumer does **not** take this path |
 | `GET .../topics/{topic}/stats` | Throughput summary, `backlogMessages`, owner, chain length, cursor marks and per-subscription lag (no full ledger list). A logical name sums `{topic}-partition-{i}`; a physical leaf reports that shard only |
 | `GET /admin/v1/namespaces/{tenant}/{ns}/stats` | Topic list and RED rollup for the namespace, plus quota backlog; cluster-merge by default |
 | `GET /admin/v1/tenants/{tenant}/stats` | Namespace rollup for the tenant; cluster-merge by default (nested `namespaces[].scope=cluster`) |
@@ -87,7 +88,8 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | `GET/PUT /admin/v1/bookies/create-highwater` | **Implemented** (Create high-water; PUT must not go below live `bookieWritable`; lower after planned Bookie scale-in, [07 §4.1](./07-multitenancy.md)) |
 | `PUT` / `DELETE` tenants | **Implemented** (Meta `tenant/{t}`; DELETE empty tenant; `?force=true` cascades topics/ownership/ns policy) |
 | `PUT` / `DELETE` namespaces | **Implemented** (durable `ns/policy/{tenant}/{ns}`; DELETE empty ns; `?force=true` cascades topics/ownership; after `MinBookies` PUT, local Create reads the quota cache; other Brokers refill on trim, Unload not required) |
-| `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index; non-empty chain requires `.../force` or prior trim) |
+| `PUT/DELETE` topics | **Implemented** (PUT=ensure/load; DELETE closes open + deletes Index, cursors, schema, and idem; with `force`, OL Delete each chain ledger and MarkOrphan on failure; non-empty chain requires `.../force` or prior trim) |
+| `DELETE .../subscriptions/{sub}` | **Implemented** (deletes the durable cursor; a logical name expands physical partitions) |
 | Topic partitions ensure / GET meta / orphan reconcile | **Implemented** (Meta `part/`; PUT refuses shrink) |
 | `GET .../topics/{topic}/stats` | **Implemented** (owner + chain length + open LAC + local load + produce/consume counters + unacked + `backlogMessages` + cursor marks and per-subscription lag; a logical name sums `{topic}-partition-{i}`; not full throughput histograms; **no** full `ledgerIds`; hops to Owner Admin when this Broker is not owner and has not loaded the topic) |
 | `GET .../namespaces/{tenant}/{ns}/stats` | **Implemented** (topic list and RED; `?local=true` is this Broker only) |
@@ -113,7 +115,7 @@ Scriptable ops client for on-call and automation. Speaks published Admin HTTP an
 | Target | `--admin` or `OM_ADMIN_URL`, default `http://127.0.0.1:8080`; `omctl metrics` uses `--metrics` or `OM_METRICS_URL`, default `http://127.0.0.1:9091` |
 | Auth | `--token` or `AUTH_TOKEN`, same Bearer as Broker; metrics scrape has no Bearer |
 | Output | `--output json` (default) or `text`; non-2xx prints the body and exits non-zero |
-| Scope | health/stats, brokers, drain, scale-in-check, tenants/namespaces/policies (incl. `MinBookies`), topics, bundles, create-highwater, orphans, debug fault; `metrics` prints Prometheus text |
+| Scope | health/stats, brokers, drain, scale-in-check, tenants/namespaces/policies (incl. `MinBookies`), topics, subscription delete, bundles, create-highwater, orphans, debug fault; `metrics` prints Prometheus text |
 | Forbidden | SSH-edit Meta; dial Broker data plane; invent unpublished Admin paths; use as an application SDK |
 
 Examples:

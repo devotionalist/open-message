@@ -72,6 +72,10 @@ Unprocessed DLQ messages stay on the DLQ subscription backlog and are not trimme
 
 **Multiple subscriptions**: each group gets the full log with an independent cursor; Exclusive busy is per subscription.
 
+Disconnecting a consumer does **not** delete the durable cursor. Ops removes an abandoned subscription with `omctl topics delete-subscription {topic} {sub}`; otherwise that cursor keeps blocking ledger trim.
+
+When namespace `ttlMs` has elapsed and the message carries `publishTimeMs`, the Broker may skip delivery and advance that subscription's confirmation. Legacy messages without a timestamp never expire.
+
 **at-least-once**: business handling must tolerate duplicates, or rely on produce idempotency + business dedupe keys.
 
 ## 5. Failover notes

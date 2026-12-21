@@ -197,6 +197,8 @@ enum TopicCmd {
         #[arg(long)]
         force: bool,
     },
+    /// DELETE /admin/v1/topics/{topic}/subscriptions/{sub}
+    DeleteSubscription { topic: String, sub: String },
     /// GET .../stats
     Stats { topic: String },
     /// GET .../internalStats
@@ -418,6 +420,11 @@ async fn dispatch(client: &AdminClient, cmd: Command) -> anyhow::Result<om_admin
                     om_admin::topic(&topic)
                 };
                 client.delete(&path, &[]).await?
+            }
+            TopicCmd::DeleteSubscription { topic, sub } => {
+                client
+                    .delete(&om_admin::topic_subscription(&topic, &sub), &[])
+                    .await?
             }
             TopicCmd::Stats { topic } => {
                 client.get(&om_admin::topic_stats_path(&topic), &[]).await?

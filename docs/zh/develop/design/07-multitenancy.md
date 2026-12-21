@@ -33,6 +33,7 @@ Tenant
 | publish rate | msg/s, byte/s | 拒 Send 或延迟 |
 | dispatch rate | 分发速率 | 减慢 Dispatcher |
 | retention | 已确认保留 | 到期可 trim ledger |
+| ttl | 未确认消息寿命（`ttlMs`） | 到期可强制逻辑确认（Dispatcher 跳过投递并 Ack；trim 扫描推进 durable mark） |
 | persistence | 新 ledger 的 E/Qw/Qa | 创建时生效 |
 
 **自愈**：超配额不能卡死 Meta；拒绝在 Broker 数据面完成，并打度量。

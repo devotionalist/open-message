@@ -76,7 +76,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 
 - Backlog ≈ 从各 cursor 到 LAC 的最大差距。  
 - 删除 ledger 条件：所有 cursor.markDelete 越过 **且** retention 到期。Owner 自动调度见 [41](./41-trim.md)。  
-- TTL：到期消息可强制推进逻辑确认（实现为 dispatcher 跳过或写跳过标记，细则 M2）。
+- TTL：到期消息可强制推进逻辑确认。Broker 在 Produce 时把 `publishTimeMs` 写入 ledger 消息头。Dispatcher 在投递前若整条 entry 都已超过 namespace `ttlMs`，则跳过投递并强制 Ack（Shared 走 individual，其它模式走 cumulative）。Trim 扫描对已 load 的 topic 每个 durable cursor 每轮最多向前推进 64 条到期 entry。没有时间戳的旧 entry 不到期。未 load 的 topic 要等下次 load 才过期。
 
 ## 7. 不变量
 
@@ -95,8 +95,10 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 
 - `ensure_cursor` + Subscribe `seed_read_head(markDelete)`；`initialPosition` Earliest|Latest。  
 - Ack → CursorFlusher **时间或条数**合并（默认 50ms / 256 条；跨 sub 有界并发，`OM_CURSOR_FLUSH_*`）；Unload/Drain `flush_now`。  
-- 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。  
+- 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。CAS / 传输失败时把同一 job **重新入队**，下一轮再刷；cursor 已被删除则 `cas_flush` 返回 Ok，不再重建。  
 - Shared：`cas_advance` / `cas_flush_acks` **禁跳** individual 空洞。连续前缀合并进 `markDelete`；当前 ledger **CLOSED** 且 mark 到达 `lastEntryId` 后，按 Index **链序**跳到下一本再继续合并。  
 - `individualAcks` 落盘为按 ledger 的闭区间 `[{ledgerId, ranges:[[start,end],…]}]`；读路径仍接受旧的 `[{ledgerId, entryId},…]` 列表，下次 compact / flush 改写成区间。  
 - Subscribe 与 trim 扫描会对已有 cursor 做 `cas_compact_cursor`（合并 + 改写编码）。  
+- CloseConsumer / 断连 **保留** durable cursor，以便同名订阅重连。显式删除订阅：`DELETE .../topics/{topic}/subscriptions/{sub}`（`omctl topics delete-subscription`）停本地 dispatcher 并删主 cursor 与 `/l/` 拆分 key。  
+- 删 topic（含 force）同时删该物理 topic 下全部 `cur/`，避免同名重建继承旧位点。  
 - Wire `Nack` → 重投队列；Broker 递增并回传 `redelivery`，**不**因超限写 `{topic}-dlq`。客户端 DLQ 见 [18 §5.1](./18-dispatch-modes.md)。

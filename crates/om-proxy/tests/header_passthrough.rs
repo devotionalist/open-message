@@ -106,6 +106,7 @@ async fn proxy_forwards_send_and_batch_headers() {
                 partition_key: Some("user-1".into()),
                 ordering_key: None,
                 properties: props.clone(),
+                publish_time_ms: None,
             },
         },
         BatchSendItem {
@@ -115,6 +116,7 @@ async fn proxy_forwards_send_and_batch_headers() {
                 partition_key: Some("user-1".into()),
                 ordering_key: Some("ord-2".into()),
                 properties: props,
+                publish_time_ms: None,
             },
         },
     ];

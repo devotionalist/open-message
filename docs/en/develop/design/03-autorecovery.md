@@ -40,7 +40,7 @@ Client side: return retryable errors for in-flight Sends; rely on stage promises
 ## 4. What Broker otherwise only needs to know
 
 1. Produce/Recover go through open-ledger Client; under-replicated is repaired on the storage side.  
-2. Drill O9 validates **open-ledger AR**. The worker resumes from entries already on the local bookie; `E=1` completes in place only when the returned bookie still holds the data. Details: open-ledger `docs/design.md` §9.  
+2. Drill O9 validates **open-ledger AR**. The worker resumes from entries already on the local bookie; `E=1` completes in place only when the returned bookie still holds the data. Oxia session death rebuilds the client; an empty registry is not treated as “every bookie died”; failed tasks back off exponentially. Details: open-ledger `docs/design.md` §9–10.  
 3. Implementation plan F3.1 = **integration verification**; this repo does not rewrite Auditor.
 
 ## 5. Scale-out boundary

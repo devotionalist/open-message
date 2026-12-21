@@ -76,7 +76,7 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 
 - Backlog ≈ max gap from each cursor to LAC.  
 - Delete ledger only when all cursor.markDelete have passed **and** retention has expired. Owner scheduling: [41](./41-trim.md).  
-- TTL: expired messages may force logical confirmation forward (implement as dispatcher skip or skip marker; details in M2).
+- TTL: expired messages may force logical confirmation forward. The Broker stamps `publishTimeMs` on the ledger message header at Produce. Before delivery, if every message in an entry is older than namespace `ttlMs`, the Dispatcher skips delivery and force-Acks (individual for Shared, cumulative otherwise). The trim scan advances each durable cursor on a loaded topic by at most 64 expired entries per tick. Legacy entries without a timestamp never expire. Unloaded topics expire only after the next load.
 
 ## 7. Invariants
 
@@ -95,8 +95,10 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 
 - `ensure_cursor` + Subscribe `seed_read_head(markDelete)`; `initialPosition` Earliest|Latest.  
 - Ack → CursorFlusher **time or count** coalescing (default 50ms / 256; bounded concurrency across subs, `OM_CURSOR_FLUSH_*`); Unload/Drain `flush_now`.  
-- In each coalesce window, cumulative + individual for the same `(topic, sub)` use **one primary cursor CAS** via `cas_flush_acks`; split-write/delete `cur/…/{sub}/l/{ledgerId}` only for **dirty ledgers** (M3).  
+- In each coalesce window, cumulative + individual for the same `(topic, sub)` use **one primary cursor CAS** via `cas_flush_acks`; split-write/delete `cur/…/{sub}/l/{ledgerId}` only for **dirty ledgers** (M3). On CAS / transport failure the same job is **requeued** for the next tick; a deleted cursor makes `cas_flush` return Ok and must not recreate the key.  
 - Shared: `cas_advance` / `cas_flush_acks` **must not skip** individual holes. Contiguous prefixes merge into `markDelete`; after a **CLOSED** ledger is fully confirmed, compact follows Index **chain order** onto the next ledger.  
 - Durable `individualAcks` are per-ledger inclusive ranges `[{ledgerId, ranges:[[start,end],…]}]`; reads still accept the legacy `[{ledgerId, entryId},…]` list and rewrite it on the next compact / flush.  
 - Subscribe and the trim scan run `cas_compact_cursor` on existing cursors (merge + rewrite encoding).  
+- CloseConsumer / disconnect **keeps** the durable cursor so the same subscription name can reconnect. Explicit delete: `DELETE .../topics/{topic}/subscriptions/{sub}` (`omctl topics delete-subscription`) stops the local dispatcher and deletes the main cursor plus `/l/` split keys.  
+- Topic delete (including force) also deletes every `cur/` key for that physical topic so a recreate with the same name does not inherit a stale mark.  
 - Wire `Nack` → redelivery queue; Broker increments and returns `redelivery`, and does **not** write `{topic}-dlq` on overflow. Client-side DLQ: [18 §5.1](./18-dispatch-modes.md).

@@ -155,7 +155,7 @@ BatchSendError {
 | `OMH1` | Single message with a non-empty header | `magic=OMH1` \| `header_len(u32)` \| header JSON \| `payload_len(u32)` \| payload |
 | `OMB2` | N≥2 and any header non-empty | `magic=OMB2` \| `num` \| repeated `header_len\|header JSON\|payload_len\|payload` |
 
-Header JSON contains only `partitionKey` / `orderingKey` / `properties` (omit defaults). Consume must recognize all four shapes; unknown magic is treated as raw bytes. Redelivery and DLQ **keep** the original header and payload.
+Header JSON contains `partitionKey` / `orderingKey` / `properties` / `publishTimeMs` (omit defaults). The Broker stamps `publishTimeMs` at Produce, so new writes usually use `OMH1`/`OMB2`. Consume must recognize all four shapes; unknown magic is treated as raw bytes. Redelivery and DLQ **keep** the original header and payload.
 
 ### 4.2.1 Message header and properties (decided)
 
@@ -166,6 +166,7 @@ A business message = **message header + payload**. Frame `request_id` only corre
 | `partitionKey` | Optional; Proxy partition routing key; persisted with the message and delivered on `Message` |
 | `orderingKey` | Optional; Key_Shared sticky key; if absent, fall back to `partitionKey`, then payload hash |
 | `properties` | Optional `map<string,string>`; app tags / trace pass-through |
+| `publishTimeMs` | Unix millis stamped by the Broker at Produce; used for TTL. A client-supplied value is overwritten. Legacy entries without this field never expire |
 | Limits | ≤64 keys; key ≤256 bytes; value ≤1024 bytes; UTF-8 key+value total ≤8192 bytes; routing key ≤1024 bytes |
 | Platform prefix | Keys may use `om.` (e.g. `om.traceparent`); no other namespace is reserved in this land |
 | Invalid / oversize | `InvalidFrame` |

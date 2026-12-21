@@ -163,6 +163,8 @@ pub mod fields {
     pub const ORDERING_KEY: &str = "orderingKey";
     /// Optional `map<string,string>` message properties (design 21 §4.2.1).
     pub const PROPERTIES: &str = "properties";
+    /// Broker-stamped publish time in unix milliseconds (namespace TTL).
+    pub const PUBLISH_TIME_MS: &str = "publishTimeMs";
     /// BatchSend: `messages[]` JSON rides in the payload prefix when the header would overflow.
     pub const MESSAGES_IN_PAYLOAD: &str = "messagesInPayload";
     pub const PRODUCER_NAME: &str = "producerName";

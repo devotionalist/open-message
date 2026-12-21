@@ -71,6 +71,8 @@ pub mod paths {
     pub const TOPIC_INTERNAL_STATS_SUFFIX: &str = "/internalStats";
     /// Topic admin path suffix for force-delete (skip trim wait).
     pub const TOPIC_FORCE_SUFFIX: &str = "/force";
+    /// Infix before the subscription name on topic Admin paths.
+    pub const TOPIC_SUBSCRIPTIONS_INFIX: &str = "/subscriptions/";
     /// Topic admin path suffix for SchemaStore register/get.
     pub const TOPIC_SCHEMA_SUFFIX: &str = "/schema";
     /// Debug fault inject (gated by `OM_FAULT_INJECT`).
@@ -115,6 +117,8 @@ pub mod topic_stats {
     pub const IDEMPOTENT_HIT: &str = "idempotentHit";
     pub const QUOTA_EXCEEDED: &str = "quotaExceeded";
     pub const SUBSCRIPTIONS: &str = "subscriptions";
+    /// One subscription name in Admin delete / stats payloads.
+    pub const SUBSCRIPTION: &str = "subscription";
     pub const UNACKED: &str = "unacked";
     pub const PREFETCH: &str = "prefetch";
     /// Max subscription lag in entries (Admin stats; subscription names stay nested).

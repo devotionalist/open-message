@@ -126,6 +126,7 @@ async fn send_header_roundtrip_and_batch_per_message() {
                 partition_key: Some("a".into()),
                 ordering_key: None,
                 properties: p0,
+                publish_time_ms: None,
             },
         },
         BatchSendItem {
@@ -135,6 +136,7 @@ async fn send_header_roundtrip_and_batch_per_message() {
                 partition_key: Some("b".into()),
                 ordering_key: Some("o".into()),
                 properties: p1,
+                publish_time_ms: None,
             },
         },
     ];

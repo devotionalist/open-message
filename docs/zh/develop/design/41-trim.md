@@ -31,7 +31,7 @@
 
 1. 它是 Index 链上 **OPEN 之前** 的前缀成员；
 2. OL LedgerMeta 为 **CLOSED**（权威；不用 Index hint；须能解码当前与旧版 Oxia JSON，见 [19](./19-open-ledger-integration.md)）；
-3. 该 topic **至少有一个** durable cursor，且 **每一个** `markDelete` 已越过该本（链序比较；空 CLOSED 的 `lastEntryId=-1` 时 mark 落在该本且 `entryId>=-1` 视为越过）；
+3. 该 topic **至少有一个** durable cursor，且 **每一个仍存在的** `markDelete` 已越过该本（链序比较；空 CLOSED 的 `lastEntryId=-1` 时 mark 落在该本且 `entryId>=-1` 视为越过）。废弃订阅必须先 `DELETE .../subscriptions/{sub}` 删掉 cursor，否则会继续挡住 trim；
 4. namespace `retention_ms<=0`（未设：确认后即可删），或 `now >= fullyAckedAt + retention_ms`。
 
 `fullyAckedAt` 在首次观察到「全 cursor 越过」时写入 Index，避免 Broker 重启重置保留时钟。
@@ -45,8 +45,9 @@ Owner tick
        条数 `OM_ROLL_MAX_ENTRIES` 默认 100000（0=关）
        时间 `ROLL_EVERY` 秒（0=关）
        或 OPEN 非空且全部 durable cursor 已越过该 OPEN（关本后才可 trim）
+  → Serving 路径 Recover 链上残留 OPEN（不含当前可写 open），并重试滚本后未 Close 的旧本
   → 无 durable 订阅？停
-  → 对 CLOSED 前缀逐本：CLOSED？全 cursor 越过？retention？
+  → 对 CLOSED 前缀：先 fence+recover 仍 OPEN 的链头，再逐本：CLOSED？全 cursor 越过？retention？
   → 再读一遍 cursor；任一落后则停
   → Cas Index 摘前缀（禁止含 OPEN）
   → Client.Delete；失败则 MarkOrphan
@@ -59,7 +60,7 @@ Owner tick
 
 Trim 只删 CLOSED。OPEN 本上的已消费数据要先 Close。Owner 在同一 tick：
 
-- 当前 OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES`（`0` 关闭条数滚本）→ 挂上**已预先创建**的后继并立刻切写；旧本排空在途后自动 Close（禁止关本后再现场 Create）；
+- 当前 OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES`（`0` 关闭条数滚本）→ 挂上**已预先创建**的后继并立刻切写；旧本排空在途后自动 Close（禁止关本后再现场 Create）。Close 失败则后台按 50ms…1s 退避一直重试，直到成功或本机 fence；
 - 或 `ROLL_EVERY>0` 且距上次滚本已超过该秒数、且 OPEN 非空；
 - 或该 topic 至少有一个 durable cursor，且每一个都已越过当前非空 OPEN。OPEN 关本后下一轮才进入 CLOSED 前缀。
 

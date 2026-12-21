@@ -260,6 +260,42 @@ impl ManagedLedger {
         }
     }
 
+    /// Purpose: Recover leftover OPEN chain ledgers and retry Close of draining predecessors
+    /// while this broker stays Serving (trim must not wait for the next topic load).
+    ///
+    /// Steps:
+    /// 1. Refresh the Index chain; fall back to the in-memory chain on error.
+    /// 2. [`Self::recover_stale_open_chain`] except the current writable `open_id`.
+    /// 3. Retry [`Self::drain_and_close`] for every id still in `closing`.
+    ///
+    /// Failure: recover / close errors are logged; the trim tick continues.
+    pub async fn recover_stale_opens(&self) {
+        if self.inner.lock().fenced {
+            return;
+        }
+        let (cached, keep, closing) = {
+            let g = self.inner.lock();
+            (g.ledger_ids.clone(), g.open_id, g.closing.clone())
+        };
+        let ids = match self.refresh_ledger_ids().await {
+            Ok(v) if !v.is_empty() => v,
+            _ => cached,
+        };
+        self.recover_stale_open_chain(&ids, keep).await;
+        for id in closing {
+            if keep == Some(id) {
+                continue;
+            }
+            if let Err(e) = self.drain_and_close(id).await {
+                tracing::warn!(
+                    ledger_id = id,
+                    error = %e,
+                    "trim-path close of draining ledger failed"
+                );
+            }
+        }
+    }
+
     /// Purpose: Open a new ledger for load/failover, then start successor pre-create.
     ///
     /// Steps:
@@ -780,13 +816,31 @@ impl ManagedLedger {
     /// Purpose: Retry drain-and-close of `old` without blocking the roll caller.
     ///
     /// Steps:
-    /// 1. Clone this handle and `tokio::spawn` [`Self::drain_and_close`].
-    /// 2. Failures are logged; unload still Closes draining ledgers.
+    /// 1. Clone this handle and `tokio::spawn` a retry loop.
+    /// 2. Call [`Self::drain_and_close`] until it succeeds or the topic is locally fenced.
+    /// 3. Sleep with backoff (50ms … 1s) between failures so a transient OL error cannot
+    ///    leave the predecessor OPEN for the rest of the Serving lifetime.
     fn spawn_drain_close(&self, old: u64) {
         let handle = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle.drain_and_close(old).await {
-                tracing::debug!(ledger_id = old, error=%e, "auto-close retry failed");
+            let mut sleep_ms = 50u64;
+            loop {
+                if handle.inner.lock().fenced {
+                    return;
+                }
+                match handle.drain_and_close(old).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        tracing::debug!(
+                            ledger_id = old,
+                            error = %e,
+                            sleep_ms,
+                            "auto-close retry failed"
+                        );
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        sleep_ms = (sleep_ms.saturating_mul(2)).min(1000);
+                    }
+                }
             }
         });
     }

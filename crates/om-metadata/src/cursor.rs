@@ -214,7 +214,8 @@ impl Store {
     /// 5. Best-effort [`Self::sync_ledger_individual_acks`] only for **dirty** ledgers
     ///    (put remaining acks, or delete split key when a ledger was fully compacted away).
     ///
-    /// No-op when both cumulative is `None` and `individuals` is empty.
+    /// No-op when both cumulative is `None` and `individuals` is empty, or when the
+    /// cursor key is missing (deleted subscription must not be recreated by a late flush).
     /// Returns `VersionConflict` if CAS retries are exhausted.
     pub async fn cas_flush_acks_on_chain(
         &self,
@@ -257,24 +258,7 @@ impl Store {
                     }
                     (rec.version, next, dirty)
                 }
-                Err(Error::NotFound) => {
-                    let mut dirty: HashSet<u64> = ind.iter().map(|p| p.ledger_id).collect();
-                    let mut next = CursorValue {
-                        mark_delete: Position {
-                            ledger_id: 0,
-                            entry_id: -1,
-                        },
-                        individual_acks: Default::default(),
-                    };
-                    for p in &ind {
-                        next.individual_acks.insert(p);
-                    }
-                    apply_compact_and_cumulative(&mut next, cumulative.as_ref(), chain);
-                    if next.individual_acks.is_empty() {
-                        dirty.clear();
-                    }
-                    (0, next, dirty)
-                }
+                Err(Error::NotFound) => return Ok(()),
                 Err(e) => return Err(e),
             };
             match cas_json(self.raw.as_ref(), &key, expect, &next).await {
@@ -419,6 +403,71 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Delete one durable subscription cursor and its per-ledger AckSet split keys.
+    ///
+    /// Purpose: abandoned subscriptions must not keep pinning trim; CloseConsumer
+    /// does **not** call this (durable reconnect still needs the mark).
+    ///
+    /// Steps:
+    /// 1. `list_prefix` `{cursor_key}/` and delete every split key (`…/l/{ledgerId}`).
+    /// 2. Delete the main `cur/{tenant}/{ns}/{topic}/{sub}` key.
+    /// 3. Missing keys are Ok (idempotent).
+    ///
+    /// Failure: CAS version conflict after 16 retries → `VersionConflict`.
+    pub async fn delete_cursor(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        sub: &str,
+    ) -> Result<()> {
+        let main = cursor_key(tenant, ns, topic, sub);
+        let split_prefix = format!("{main}/");
+        let keys = self.raw.list_prefix(&split_prefix).await?;
+        for k in keys {
+            self.delete_existing(&k).await?;
+        }
+        self.delete_existing(&main).await
+    }
+
+    /// Delete every durable cursor (and split AckSet key) under one physical topic.
+    ///
+    /// Purpose: topic delete / force-delete must not leave `cur/` rows that would
+    /// resurrect a stale mark if the same topic name is created again.
+    ///
+    /// Steps:
+    /// 1. `list_prefix("cur/{tenant}/{ns}/{topic}/")`.
+    /// 2. Delete each listed key (main cursor and `/l/` split keys).
+    ///
+    /// Missing prefix is Ok.
+    pub async fn delete_topic_cursors(&self, tenant: &str, ns: &str, topic: &str) -> Result<()> {
+        let prefix = format!("{}/{tenant}/{ns}/{topic}/", meta_kv::CUR);
+        let keys = self.raw.list_prefix(&prefix).await?;
+        for k in keys {
+            self.delete_existing(&k).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete `key` at its current version; retry on conflict; missing is Ok.
+    ///
+    /// Steps: `get` → `delete(version)`; `NotFound` returns Ok; retry up to 16 times.
+    async fn delete_existing(&self, key: &str) -> Result<()> {
+        for _ in 0..16 {
+            match self.raw.get(key).await {
+                Ok((_, ver)) => match self.raw.delete(key, ver).await {
+                    Ok(()) => return Ok(()),
+                    Err(Error::VersionConflict) => continue,
+                    Err(Error::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
+                },
+                Err(Error::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::VersionConflict)
     }
 }
 
@@ -579,6 +628,67 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "sub-a");
+    }
+
+    #[tokio::test]
+    async fn delete_cursor_drops_main_and_split_keys() {
+        let s = Store::with_memory();
+        s.ensure_cursor(
+            "public",
+            "default",
+            "t",
+            "gone",
+            Position {
+                ledger_id: 9,
+                entry_id: -1,
+            },
+        )
+        .await
+        .unwrap();
+        s.cas_advance_individual(
+            "public",
+            "default",
+            "t",
+            "gone",
+            Position {
+                ledger_id: 9,
+                entry_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+        s.ensure_cursor(
+            "public",
+            "default",
+            "t",
+            "keep",
+            Position {
+                ledger_id: 9,
+                entry_id: -1,
+            },
+        )
+        .await
+        .unwrap();
+        s.delete_cursor("public", "default", "t", "gone")
+            .await
+            .unwrap();
+        assert!(s
+            .get_cursor("public", "default", "t", "gone")
+            .await
+            .is_err());
+        let split = cursor_ledger_acks_key("public", "default", "t", "gone", 9);
+        assert!(s.raw.get(&split).await.is_err());
+        s.get_cursor("public", "default", "t", "keep")
+            .await
+            .unwrap();
+        s.delete_topic_cursors("public", "default", "t")
+            .await
+            .unwrap();
+        assert!(s
+            .list_topic_cursors("public", "default", "t")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

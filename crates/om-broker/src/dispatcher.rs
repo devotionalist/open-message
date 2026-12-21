@@ -6,11 +6,13 @@
 //! Wire `consumerId` is connection-scoped (Pulsar-style). The dispatcher indexes
 //! consumers by [`Arc`] identity so two connections may reuse the same wire id.
 
+use crate::cursor_flush::CursorFlusher;
 use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
 use crate::metrics::BrokerMetrics;
+use crate::quota::Limiter;
 use futures::future::join_all;
-use om_metadata::Position;
+use om_metadata::{Position, Store};
 use om_wire::{
     modes, unpack_stored_entry, MessageHeader, ENTRY_BATCH_HEADER_MAGIC, ENTRY_BATCH_MAGIC,
 };
@@ -251,6 +253,20 @@ pub struct Dispatcher {
     /// Max ledger entries held in the prefetch queue (pipeline depth).
     prefetch_depth: usize,
     metrics: Arc<BrokerMetrics>,
+    /// Namespace TTL / ack flush binding; unset in unit tests.
+    ttl: Mutex<Option<TtlBind>>,
+}
+
+/// Cursor flush + quota + Meta used to force-ack expired messages.
+#[derive(Clone)]
+struct TtlBind {
+    tenant: String,
+    ns: String,
+    topic: String,
+    sub: String,
+    flush: Arc<CursorFlusher>,
+    quota: Arc<Limiter>,
+    meta: Arc<Store>,
 }
 
 impl Dispatcher {
@@ -294,10 +310,36 @@ impl Dispatcher {
             stopped: std::sync::atomic::AtomicBool::new(false),
             ack_timeout: ack_timeout_from_env(),
             prefetch_depth: dispatch_prefetch_depth(),
+            ttl: Mutex::new(None),
         });
         let d2 = Arc::clone(&d);
         tokio::spawn(async move { d2.loop_run().await });
         d
+    }
+
+    /// Purpose: Bind namespace TTL force-ack to this subscription's flusher and quota.
+    ///
+    /// Steps: store topic identity plus shared flush / quota / Meta handles so
+    /// [`Self::skip_expired`] can advance the durable mark without delivering.
+    pub fn bind_ttl(
+        &self,
+        tenant: &str,
+        ns: &str,
+        topic: &str,
+        sub: &str,
+        flush: Arc<CursorFlusher>,
+        quota: Arc<Limiter>,
+        meta: Arc<Store>,
+    ) {
+        *self.ttl.lock() = Some(TtlBind {
+            tenant: tenant.into(),
+            ns: ns.into(),
+            topic: topic.into(),
+            sub: sub.into(),
+            flush,
+            quota,
+            meta,
+        });
     }
 
     /// Subscription dispatch mode fixed at construction.
@@ -333,6 +375,62 @@ impl Dispatcher {
         st.prefetch.clear();
         drop(st);
         self.notify.notify_one();
+    }
+
+    /// Purpose: True when namespace TTL is set and every message in `d` is past that age.
+    ///
+    /// Steps:
+    /// 1. Return false when TTL is unbound or `ttl_ms <= 0`.
+    /// 2. Unpack the ledger payload; every message must carry `publishTimeMs`.
+    /// 3. Require `now >= publishTimeMs + ttl_ms` for each message.
+    /// 4. On expiry, enqueue a durable ack, release backlog bytes, and return true.
+    ///
+    /// Legacy entries without a timestamp are never treated as expired.
+    async fn skip_expired(&self, d: &Delivered) -> bool {
+        let Some(bind) = self.ttl.lock().clone() else {
+            return false;
+        };
+        let ttl_ms = bind.quota.policy(&om_metadata::ns_id(&bind.tenant, &bind.ns)).ttl_ms;
+        if ttl_ms <= 0 {
+            return false;
+        }
+        let Ok(msgs) = unpack_stored_entry(&d.payload) else {
+            return false;
+        };
+        if msgs.is_empty() {
+            return false;
+        }
+        let now = bind.meta.clock.now_unix_milli();
+        let expired = msgs.iter().all(|m| match m.header.publish_time_ms {
+            Some(t) => now.saturating_sub(t) >= ttl_ms,
+            None => false,
+        });
+        if !expired {
+            return false;
+        }
+        let pos = Position {
+            ledger_id: d.ledger_id,
+            entry_id: d.entry_id as i64,
+        };
+        let mode = self.state.lock().mode.clone();
+        if mode == modes::SHARED || mode == modes::KEY_SHARED {
+            bind.flush.enqueue_individual(
+                &bind.tenant,
+                &bind.ns,
+                &bind.topic,
+                &bind.sub,
+                pos.clone(),
+            );
+        } else {
+            bind.flush
+                .enqueue(&bind.tenant, &bind.ns, &bind.topic, &bind.sub, pos.clone());
+        }
+        bind.quota.release_acked_entry(
+            &format!("{}/{}/{}", bind.tenant, bind.ns, bind.topic),
+            d.ledger_id,
+            pos.entry_id,
+        );
+        true
     }
 
     /// Purpose: Re-queue a nacked / timed-out message and bump the authoritative redelivery count.
@@ -616,6 +714,19 @@ impl Dispatcher {
             };
             (d, DispatchSrc::Ledger)
         };
+
+        // Namespace TTL: skip delivery and force-ack when every message in the entry is expired.
+        if !matches!(src, DispatchSrc::BatchTail) && self.skip_expired(&d).await {
+            if matches!(src, DispatchSrc::Ledger) {
+                let mut st = self.state.lock();
+                st.read_head = Position {
+                    ledger_id: d.ledger_id,
+                    entry_id: d.entry_id as i64,
+                };
+                st.read_started = true;
+            }
+            return true;
+        }
 
         // Expand packed / headed ledger payloads once (batch_tail items are already single msgs).
         if !matches!(src, DispatchSrc::BatchTail) {

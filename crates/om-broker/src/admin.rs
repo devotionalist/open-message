@@ -5,7 +5,7 @@
 //! Bearer auth is enforced when [`crate::Config::auth_token`] is non-empty.
 
 use crate::inject::kind as inject_kind;
-use crate::keys::{admin, fail, paths, policy, topic};
+use crate::keys::{admin, fail, paths, policy, topic, topic_stats};
 
 /// Keep in sync with `PolicyBody` / `BookieCreateBody` `#[serde(rename = ...)]` literals.
 const _POLICY_JSON_KEYS: &[&str] = &[
@@ -683,6 +683,20 @@ async fn admin_delete_topic(
     if !auth_ok(&b, &headers) {
         return Err(unauthorized());
     }
+    if let Some((topic, sub)) = split_topic_subscription(&path) {
+        return match b.delete_subscription(&topic, &sub).await {
+            Ok(()) => Ok((
+                StatusCode::OK,
+                json!({
+                    (admin::DELETED): true,
+                    (topic_stats::TOPIC): topic,
+                    (topic_stats::SUBSCRIPTION): sub,
+                })
+                .to_string(),
+            )),
+            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        };
+    }
     let (topic, force) = match path.strip_suffix(paths::TOPIC_FORCE_SUFFIX) {
         Some(base) => (base.to_string(), true),
         None => (path, false),
@@ -922,4 +936,16 @@ async fn debug_fault(
         }
         other => (StatusCode::BAD_REQUEST, format!("unknown action {other}")),
     }
+}
+
+/// Split `topic/subscriptions/{sub}` from a catch-all topic Admin path.
+///
+/// Steps: `rsplit_once` on [`paths::TOPIC_SUBSCRIPTIONS_INFIX`]; reject empty
+/// topic/sub or a sub that still contains `/`.
+fn split_topic_subscription(path: &str) -> Option<(String, String)> {
+    let (topic, sub) = path.rsplit_once(paths::TOPIC_SUBSCRIPTIONS_INFIX)?;
+    if topic.is_empty() || sub.is_empty() || sub.contains('/') {
+        return None;
+    }
+    Some((topic.to_string(), sub.to_string()))
 }

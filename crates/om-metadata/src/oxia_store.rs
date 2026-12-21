@@ -241,12 +241,30 @@ mod tests {
     }
 }
 
+/// True when an Oxia error means the client session is gone and must be rebuilt.
+fn session_dead(err: &Error) -> bool {
+    err.to_string().to_ascii_lowercase().contains("session")
+}
+
+/// Reconnect `OxiaClient` after session death. Retries until success.
+async fn reconnect_client(addr: &str) -> OxiaClient {
+    loop {
+        match OxiaClient::connect(addr).await {
+            Ok(c) => return c,
+            Err(_) => {
+                compio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 /// Compio runtime loop: connect Oxia, signal ready, then serve `Req` forever.
 ///
 /// Steps:
 /// 1. Build compio runtime; connect `OxiaClient`.
 /// 2. Signal ready Ok/Err.
 /// 3. For each request: Get/Put/Delete/Range against the client and reply.
+/// 4. On session death, reconnect the client and retry that request once.
 fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Result<(), String>>) {
     let rt = match compio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -256,7 +274,7 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
         }
     };
     rt.block_on(async move {
-        let client = match OxiaClient::connect(addr).await {
+        let mut client = match OxiaClient::connect(addr.clone()).await {
             Ok(c) => c,
             Err(err) => {
                 let _ = ready.send(Err(err.to_string()));
@@ -267,13 +285,23 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
         while let Ok(req) = rx.recv() {
             match req {
                 Req::Get { key, resp } => {
-                    let out = match client.get(key).await {
+                    let mut out = match client.get(key.clone()).await {
                         Ok(rec) => Ok((
                             rec.value.unwrap_or_default().to_vec(),
                             rec.version.version_id.max(0) as u64,
                         )),
                         Err(e) => Err(map_err(e)),
                     };
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = match client.get(key).await {
+                            Ok(rec) => Ok((
+                                rec.value.unwrap_or_default().to_vec(),
+                                rec.version.version_id.max(0) as u64,
+                            )),
+                            Err(e) => Err(map_err(e)),
+                        };
+                    }
                     let _ = resp.send(out);
                 }
                 Req::Put {
@@ -282,28 +310,46 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                     expect,
                     resp,
                 } => {
-                    let mut put = client.put(key, value);
-                    put = if expect == 0 {
-                        put.expected_record_not_exists()
-                    } else {
-                        put.expected_version_id(expect as i64)
+                    let put_once = |client: &OxiaClient, key: String, value: Vec<u8>| {
+                        let mut put = client.put(key, value);
+                        put = if expect == 0 {
+                            put.expected_record_not_exists()
+                        } else {
+                            put.expected_version_id(expect as i64)
+                        };
+                        put
                     };
-                    let out = put
+                    let mut out = put_once(&client, key.clone(), value.clone())
                         .await
                         .map(|r| r.version.version_id.max(0) as u64)
                         .map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = put_once(&client, key, value)
+                            .await
+                            .map(|r| r.version.version_id.max(0) as u64)
+                            .map_err(map_err);
+                    }
                     let _ = resp.send(out);
                 }
                 Req::Delete { key, expect, resp } => {
-                    let mut del = client.delete(key);
-                    if expect != 0 {
-                        del = del.expected_version_id(expect as i64);
+                    let del_once = |client: &OxiaClient, key: String| {
+                        let mut del = client.delete(key);
+                        if expect != 0 {
+                            del = del.expected_version_id(expect as i64);
+                        }
+                        del
+                    };
+                    let mut out = del_once(&client, key.clone()).await.map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = del_once(&client, key).await.map_err(map_err);
                     }
-                    let _ = resp.send(del.await.map_err(map_err));
+                    let _ = resp.send(out);
                 }
                 Req::Range { min, max, resp } => {
-                    let out = client
-                        .range_scan(min, max)
+                    let mut out = client
+                        .range_scan(min.clone(), max.clone())
                         .await
                         .map(|recs| {
                             recs.into_iter()
@@ -317,6 +363,24 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                                 .collect()
                         })
                         .map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = client
+                            .range_scan(min, max)
+                            .await
+                            .map(|recs| {
+                                recs.into_iter()
+                                    .map(|r| {
+                                        (
+                                            r.key,
+                                            r.value.unwrap_or_default().to_vec(),
+                                            r.version.version_id.max(0) as u64,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .map_err(map_err);
+                    }
                     let _ = resp.send(out);
                 }
             }

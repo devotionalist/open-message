@@ -22,12 +22,15 @@ pub const ENTRY_BATCH_HEADER_MAGIC: u32 = 0x4F4D_4232;
 
 /// Header JSON object stored inside [`ENTRY_HEADER_MAGIC`] / [`ENTRY_BATCH_HEADER_MAGIC`].
 ///
-/// Keys: [`fields::PARTITION_KEY`], [`fields::ORDERING_KEY`], [`fields::PROPERTIES`].
+/// Keys: [`fields::PARTITION_KEY`], [`fields::ORDERING_KEY`], [`fields::PROPERTIES`],
+/// [`fields::PUBLISH_TIME_MS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageHeader {
     pub partition_key: Option<String>,
     pub ordering_key: Option<String>,
     pub properties: BTreeMap<String, String>,
+    /// Unix millis stamped by the broker on append. `None` on legacy entries.
+    pub publish_time_ms: Option<i64>,
 }
 
 impl MessageHeader {
@@ -36,6 +39,7 @@ impl MessageHeader {
         self.partition_key.as_deref().unwrap_or("").is_empty()
             && self.ordering_key.as_deref().unwrap_or("").is_empty()
             && self.properties.is_empty()
+            && self.publish_time_ms.is_none()
     }
 
     /// Routing key for Proxy partition hash: `partitionKey` when non-empty.
@@ -61,10 +65,18 @@ impl MessageHeader {
         let partition_key = optional_string(body, fields::PARTITION_KEY)?;
         let ordering_key = optional_string(body, fields::ORDERING_KEY)?;
         let properties = parse_properties(body.get(fields::PROPERTIES))?;
+        let publish_time_ms = match body.get(fields::PUBLISH_TIME_MS) {
+            None => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .ok_or_else(|| Error::Invalid("publishTimeMs must be an integer".into()))?,
+            ),
+        };
         let h = Self {
             partition_key,
             ordering_key,
             properties,
+            publish_time_ms,
         };
         h.validate()?;
         Ok(h)
@@ -119,6 +131,9 @@ impl MessageHeader {
         }
         if !self.properties.is_empty() {
             obj.insert(fields::PROPERTIES.into(), json!(self.properties));
+        }
+        if let Some(ts) = self.publish_time_ms {
+            obj.insert(fields::PUBLISH_TIME_MS.into(), json!(ts));
         }
     }
 
@@ -527,6 +542,7 @@ mod tests {
             partition_key: Some(key.into()),
             ordering_key: None,
             properties,
+            publish_time_ms: None,
         }
     }
 
@@ -601,6 +617,7 @@ mod tests {
                 partition_key: Some(format!("key-{i}")),
                 ordering_key: None,
                 properties,
+                publish_time_ms: None,
             };
             header.validate().unwrap();
             owned.push(b"body".to_vec());

@@ -33,6 +33,7 @@ Policy resolution: topic-unset fields → inherit Namespace → cluster default.
 | publish rate | msg/s, byte/s | reject Send or delay |
 | dispatch rate | dispatch rate | slow Dispatcher |
 | retention | retain after confirm | trim ledger when due |
+| ttl | lifetime of unconfirmed messages (`ttlMs`) | expired messages may be force-confirmed (Dispatcher skips delivery and Acks; trim scan advances the durable mark) |
 | persistence | E/Qw/Qa for new ledgers | takes effect at create |
 
 **Self-heal**: over-quota must not stall Meta; rejection happens on Broker data plane, with metrics.

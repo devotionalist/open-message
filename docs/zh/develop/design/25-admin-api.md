@@ -40,7 +40,8 @@
 | `PUT .../topics/{topic}` | 建逻辑 topic（默认 N=1，物理 `{topic}-partition-0`） |
 | `PUT .../topics/{topic}/partitions?n=N` | 持久化分区元数据并 ensure `{topic}-partition-{0..N-1}`（N≥1）；禁止缩小 N |
 | `GET .../topics/{topic}/partitions` | 读分区数 `{ "partitions": N }`（缺省/未写 meta 为 `1`） |
-| `DELETE .../topics/{topic}` | 删逻辑 topic 下全部物理分区 Index，并清 `part/`；也可直接删 `{topic}-partition-{i}` |
+| `DELETE .../topics/{topic}` | 删逻辑 topic 下全部物理分区 Index，并清 `part/`、该 topic 的 `cur/`、schema 与 `idem/`。`force` 时对链上每本先 `OL Delete`，失败再 `MarkOrphan`。也可直接删 `{topic}-partition-{i}` |
+| `DELETE .../topics/{topic}/subscriptions/{sub}` | 删除 durable 订阅：停本地 dispatcher，删主 cursor 与按 ledger 拆分的 AckSet。CloseConsumer **不**走这条路径 |
 | `GET .../topics/{topic}/stats` | 吞吐摘要、`backlogMessages`、owner、链长、cursor mark 与每订阅积压（不含全量 ledger 列表）。逻辑名汇总 `{topic}-partition-{i}`；物理分区名只报该 shard |
 | `GET /admin/v1/namespaces/{tenant}/{ns}/stats` | 本 ns 的 topic 列表与 RED 汇总、配额 backlog；默认向其他 Serving Broker 合并 |
 | `GET /admin/v1/tenants/{tenant}/stats` | 本租户 namespace 汇总；默认集群合并（含嵌套 `namespaces[].scope=cluster`） |
@@ -87,7 +88,8 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 | `GET/PUT /admin/v1/bookies/create-highwater` | **已实现**（Create 高水位；PUT 不得低于当前 `bookieWritable`；计划内 Bookie 缩容后下调，[07 §4.1](./07-multitenancy.md)） |
 | `PUT` / `DELETE` tenants | **已实现**（Meta `tenant/{t}`；DELETE 空租户；`?force=true` 级联删 topic/own/ns policy） |
 | `PUT` / `DELETE` namespaces | **已实现**（Durable `ns/policy/{tenant}/{ns}`；DELETE 空 ns；`?force=true` 级联 topic/ownership；`MinBookies` 写入后本机 Create 读 quota 缓存；其他 Broker 随 trim 回填，无需 Unload） |
-| `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index；链非空须 `.../force` 或先 trim） |
+| `PUT/DELETE` topics | **已实现**（PUT=ensure/load；DELETE 关开本+删 Index、cursor、schema、idem；`force` 时 OL Delete 链上 ledger，失败 MarkOrphan；链非空须 `.../force` 或先 trim） |
+| `DELETE .../subscriptions/{sub}` | **已实现**（删 durable cursor；逻辑名展开物理分区） |
 | Topic partitions ensure / GET meta / orphan reconcile | **已实现**（Meta `part/`；PUT 禁 shrink） |
 | `GET .../topics/{topic}/stats` | **已实现**（owner + 链长 + open LAC + 本地 load + produce/consume 计数 + unacked + `backlogMessages` + cursor mark 与每订阅积压；逻辑名汇总 `{topic}-partition-{i}`；非完整吞吐直方图；**不含**全量 `ledgerIds`；非 Owner 且未 load 时转发 Owner Admin） |
 | `GET .../namespaces/{tenant}/{ns}/stats` | **已实现**（topic 列表与 RED；`?local=true` 只报本机） |
@@ -113,7 +115,7 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 | 目标 | `--admin` 或 `OM_ADMIN_URL`，默认 `http://127.0.0.1:8080`；`omctl metrics` 用 `--metrics` 或 `OM_METRICS_URL`，默认 `http://127.0.0.1:9091` |
 | 鉴权 | `--token` 或 `AUTH_TOKEN`，Bearer 与 Broker 相同；metrics scrape 无 Bearer |
 | 输出 | `--output json`（默认）或 `text`；非 2xx 打印 body 并以非零退出 |
-| 范围 | health/stats、brokers、drain、scale-in-check、租户/命名空间/策略（含 `MinBookies`）、topic、bundle、create-highwater、orphan、debug fault；`metrics` 打印 Prometheus 文本 |
+| 范围 | health/stats、brokers、drain、scale-in-check、租户/命名空间/策略（含 `MinBookies`）、topic、subscription 删除、bundle、create-highwater、orphan、debug fault；`metrics` 打印 Prometheus 文本 |
 | 禁止 | SSH 改 Meta；拨 Broker 数据面；发明未发布 Admin 路径；当作应用 SDK |
 
 示例：

@@ -68,6 +68,37 @@ pub fn all_cursors_past(
         .all(|m| cursor_past_ledger(m, ledger_id, last_entry_id, chain))
 }
 
+/// Next ledger position strictly after `mark` on `spans` (chain order).
+fn next_after_mark(mark: &Position, spans: &[om_metadata::LedgerSpan]) -> Option<Position> {
+    let i = spans.iter().position(|s| s.ledger_id == mark.ledger_id)?;
+    let last = spans[i].last_entry_id;
+    if mark.entry_id < last {
+        return Some(Position {
+            ledger_id: mark.ledger_id,
+            entry_id: mark.entry_id + 1,
+        });
+    }
+    let next = spans.get(i + 1)?;
+    Some(Position {
+        ledger_id: next.ledger_id,
+        entry_id: 0,
+    })
+}
+
+/// True when every message in `payload` has a publish timestamp older than `ttl_ms`.
+fn entry_ttl_expired(payload: &[u8], ttl_ms: i64, now_ms: i64) -> bool {
+    let Ok(msgs) = om_wire::unpack_stored_entry(payload) else {
+        return false;
+    };
+    if msgs.is_empty() {
+        return false;
+    }
+    msgs.iter().all(|m| match m.header.publish_time_ms {
+        Some(t) => now_ms.saturating_sub(t) >= ttl_ms,
+        None => false,
+    })
+}
+
 /// Retention allows delete when `retention_ms <= 0` or `now >= acked_at + retention`.
 ///
 /// Steps: unset / non-positive retention → immediate; missing clock → not yet.
@@ -101,13 +132,15 @@ impl Broker {
     /// 2. Reload durable namespace policies so retention and Create `MinBookies` stay current.
     /// 3. Flush coalesced cursors so roll and trim read durable marks.
     /// 4. [`Self::roll_loaded_topics`] so consumed data can leave the OPEN ledger.
-    /// 5. List every Index; skip topics whose bundle this broker does not own.
-    /// 6. [`Self::trim_topic`] each owned topic; errors are logged and the scan continues.
+    /// 5. [`ManagedLedger::recover_stale_opens`] so leftover OPEN chain heads become CLOSED.
+    /// 6. List every Index; skip topics whose bundle this broker does not own.
+    /// 7. [`Self::trim_topic`] each owned topic; errors are logged and the scan continues.
     pub async fn trim_once(&self) {
         if self.status_serving() {
             self.reload_ns_policies_for_trim().await;
             self.flush_cursors_for_trim().await;
             self.roll_loaded_topics().await;
+            self.recover_loaded_stale_opens().await;
             let indexes = match self.meta_list_indexes().await {
                 Ok(v) => v,
                 Err(e) => {
@@ -223,17 +256,28 @@ impl Broker {
         all_cursors_past(&marks, open, last, &chain)
     }
 
+    /// Purpose: Fence leftover OPEN predecessors on loaded topics before the trim walk.
+    ///
+    /// Steps: snapshot [`Broker::loaded_topics`] and call [`ManagedLedger::recover_stale_opens`].
+    async fn recover_loaded_stale_opens(&self) {
+        for rt in self.loaded_topics() {
+            rt.ml.recover_stale_opens().await;
+        }
+    }
+
     /// Purpose: Trim one owned topic: CLOSED prefix, all durable cursors past, retention elapsed.
     ///
     /// Steps:
     /// 1. Load Index; list durable cursors — none ⇒ return (unread data must stay).
     /// 2. Compact each cursor (contiguous Shared prefix + range encoding) so mark can
     ///    cross CLOSED ledgers before the past-ledger check.
-    /// 3. Walk [`closed_prefix_ids`]; stop at first ledger that is not CLOSED, missing OL meta,
+    /// 3. Recover leftover OPEN ids on the CLOSED prefix (fence + recover) so a chain-head
+    ///    OPEN ledger cannot pin later CLOSED ledgers.
+    /// 4. Walk [`closed_prefix_ids`]; stop at first ledger that is not CLOSED, missing OL meta,
     ///    not past every cursor, or still inside retention.
-    /// 4. If `retention_ms > 0`, persist `fully_acked_at` for newly fully-acked ids and wait.
-    /// 5. CAS-unlink the eligible prefix from Index, then `ol.delete` each id.
-    /// 6. On delete failure, `mark_orphan` so OL GC can finish; refresh loaded ML cache.
+    /// 5. If `retention_ms > 0`, persist `fully_acked_at` for newly fully-acked ids and wait.
+    /// 6. CAS-unlink the eligible prefix from Index, then `ol.delete` each id.
+    /// 7. On delete failure, `mark_orphan` so OL GC can finish; refresh loaded ML cache.
     async fn trim_topic(&self, tn: &TopicName) -> anyhow::Result<()> {
         let rec = match self
             .meta
@@ -260,6 +304,10 @@ impl Broker {
                 .cas_compact_cursor(&tn.tenant, &tn.namespace, &tn.topic, sub, &spans)
                 .await;
         }
+        let ttl_ms = self.quota.policy(&tn.ns_id()).ttl_ms;
+        if ttl_ms > 0 {
+            self.expire_ttl_cursors(tn, ttl_ms, &spans).await;
+        }
         let cursors = self
             .meta
             .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
@@ -270,6 +318,7 @@ impl Broker {
         let marks: Vec<Position> = cursors.into_iter().map(|(_, c)| c.mark_delete).collect();
         let chain = rec.value.ledger_ids.clone();
         let prefix = closed_prefix_ids(&rec.value);
+        self.recover_trim_prefix_opens(&prefix).await;
         let retention_ms = self.quota.policy(&tn.ns_id()).retention_ms;
         let now = self.meta.clock.now_unix_milli();
 
@@ -349,6 +398,100 @@ impl Broker {
         }
         tracing::info!(topic=%tn.as_str(), n=eligible.len(), "trimmed closed ledgers");
         Ok(())
+    }
+
+    /// Purpose: Force durable marks past messages older than namespace `ttl_ms`.
+    ///
+    /// Steps:
+    /// 1. Require a loaded topic runtime so OL reads can run.
+    /// 2. For each durable cursor, walk up to 64 entries after `markDelete`.
+    /// 3. Unpack; every message must have `publishTimeMs` and `now >= publish + ttl`.
+    /// 4. CAS-flush a cumulative ack to the last expired position on that cursor.
+    ///
+    /// Legacy entries without a timestamp stop the walk. A non-expired entry stops the walk.
+    async fn expire_ttl_cursors(
+        &self,
+        tn: &TopicName,
+        ttl_ms: i64,
+        spans: &[om_metadata::LedgerSpan],
+    ) {
+        let Some(rt) = self.topic_runtime(&tn.as_str()) else {
+            return;
+        };
+        let now = self.meta.clock.now_unix_milli();
+        let listed = match self
+            .meta
+            .list_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        for (sub, cur) in listed {
+            let mut mark = cur.mark_delete.clone();
+            let mut advanced = None;
+            for _ in 0..64 {
+                let Some(next) = next_after_mark(&mark, spans) else {
+                    break;
+                };
+                let payload = match rt.ml.read_entry(next.ledger_id, next.entry_id as u64).await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                if !entry_ttl_expired(&payload, ttl_ms, now) {
+                    break;
+                }
+                mark = next.clone();
+                advanced = Some(next);
+            }
+            if let Some(pos) = advanced {
+                let _ = self
+                    .meta
+                    .cas_flush_acks_on_chain(
+                        &tn.tenant,
+                        &tn.namespace,
+                        &tn.topic,
+                        &sub,
+                        Some(pos.clone()),
+                        std::iter::empty(),
+                        spans,
+                    )
+                    .await;
+                self.quota
+                    .release_acked_cumulative(&tn.as_str(), pos.ledger_id, pos.entry_id);
+            }
+        }
+    }
+
+    /// Purpose: Fence leftover OPEN ledgers on the trim prefix so later CLOSED ids can be reclaimed.
+    ///
+    /// Steps:
+    /// 1. For each prefix id, skip when OL meta is already CLOSED.
+    /// 2. `fence_and_recover` then best-effort `close` so the next CLOSED check can pass.
+    ///
+    /// Failure: recover / close errors are logged; the walk still stops at a remaining OPEN.
+    async fn recover_trim_prefix_opens(&self, prefix: &[u64]) {
+        for &lid in prefix {
+            match self.ol.ledger_is_closed(lid).await {
+                Ok(true) => continue,
+                Ok(false) | Err(_) => {}
+            }
+            if let Err(e) = self.ol.fence_and_recover(lid).await {
+                tracing::warn!(
+                    ledger_id = lid,
+                    error = %e,
+                    "trim prefix OPEN recover failed"
+                );
+                continue;
+            }
+            if let Err(e) = self.ol.close(lid).await {
+                tracing::debug!(
+                    ledger_id = lid,
+                    error = %e,
+                    "trim prefix OPEN close after recover failed"
+                );
+            }
+        }
     }
 }
 

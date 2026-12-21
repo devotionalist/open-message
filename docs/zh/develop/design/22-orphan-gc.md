@@ -30,8 +30,8 @@
 
 | 角色 | 做什么 |
 |---|---|
-| **ManagedLedger** | Index Cas 失败且**永久放弃**挂链时，必须 `Client.MarkOrphan(ledgerId)`；**不得**自己扫删 Bookie |
-| **open-ledger GC** | 仅删除 `orphanMarked=true`（或等价）且超过 grace 的本；真正 Delete Meta + bookie 目录 |
+| **ManagedLedger** | Index Cas 失败且**永久放弃**挂链时，必须 `Client.MarkOrphan(ledgerId)`；**不得**自己扫删 Bookie。MarkOrphan 同时写 LedgerMeta `orphanMarked=true`（缺 `createdAtMs` 时补上）和旁路键 `/open-ledger/orphan/{id}` |
+| **open-ledger GC** | AutoRecovery **leader** 周期调度 `reap_orphans`（默认 60s，`--orphan-gc-secs`）。只删 `orphanMarked=true` 且超过 grace 的本；真正 Delete Meta + bookie 目录。空 bookie registry 视为 Meta 故障，本轮跳过 |
 | **OM 控制面** | 提供 **完整** Index 引用导出（对账用）；**禁止抽样**当删除依据 |
 | **Broker Admin** | 列出 MarkOrphan / 强制删（危险二次确认：`POST .../ledgers/{id}/delete?confirm=delete`） |
 

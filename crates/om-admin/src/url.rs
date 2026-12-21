@@ -102,6 +102,15 @@ pub fn topic_force(topic: &str) -> String {
     topic_with_suffix(topic, paths::TOPIC_FORCE_SUFFIX)
 }
 
+/// `DELETE .../topics/{topic}/subscriptions/{sub}`.
+pub fn topic_subscription(topic: &str, sub: &str) -> String {
+    format!(
+        "{}{topic}{}{sub}",
+        paths::TOPIC_PREFIX,
+        paths::TOPIC_SUBSCRIPTIONS_INFIX
+    )
+}
+
 /// Force-delete ledger path.
 pub fn ledger_delete(id: u64) -> String {
     paths::LEDGER_DELETE.replace("{id}", &id.to_string())
@@ -130,6 +139,10 @@ mod tests {
         assert_eq!(
             topic_partitions("public/default/orders"),
             "/admin/v1/topics/public/default/orders/partitions"
+        );
+        assert_eq!(
+            topic_subscription("public/default/orders", "s1"),
+            "/admin/v1/topics/public/default/orders/subscriptions/s1"
         );
         assert_eq!(tenant_stats("public"), "/admin/v1/tenants/public/stats");
         assert_eq!(

@@ -60,6 +60,8 @@ pub mod kv {
     pub const LED: &str = "led";
     pub const ORPHAN: &str = "orphan";
     pub const NEXT_LEDGER_ID: &str = "next-ledger-id";
+    /// Bookie→ledger index prefix under the OL root: `idx/by-bookie/{bookie}/{ledger}`.
+    pub const IDX_BY_BOOKIE: &str = "idx/by-bookie";
 }
 
 /// In-process / remote OL identity defaults.

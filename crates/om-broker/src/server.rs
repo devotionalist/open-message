@@ -43,6 +43,8 @@ struct OwnedBundle {
     bundle_id: String,
     /// Ownership epoch required for renew / unload CAS.
     epoch: u64,
+    /// Unix millis of the last successful acquire / renew (lease-risk unload).
+    last_renew_ok_ms: i64,
 }
 
 /// Shared snapshot for topic `/stats` and `/internalStats`.
@@ -692,10 +694,11 @@ impl Broker {
     /// 2. Exit when status is `"Stopped"`; continue renewing while Serving or Draining so unload can finish safely.
     /// 3. Heartbeat `put_node` with the current status string; success sets `om_meta_up=1`,
     ///    failure increments `om_meta_probe_fail_total` and sets `om_meta_up=0`.
-    /// 4. Snapshot owned `(namespace, bundle_id, epoch)` tuples.
-    /// 5. For each, CAS-renew the lease; on failure, unload that bundle (fence topics, release ownership).
+    /// 4. Snapshot owned `(namespace, bundle_id, epoch, last_renew_ok_ms)` tuples.
+    /// 5. For each, CAS-renew the lease. `CasRejected` (lost epoch / owner) unloads immediately.
+    ///    Transient Meta errors keep serving until `now - last_renew_ok` reaches 2/3 of `lease_ttl`.
     ///
-    /// Invariant: renew uses the epoch captured at acquire/promote; a failed renew implies another owner or expired lease.
+    /// Invariant: renew uses the epoch captured at acquire/promote; unload before the lease can expire.
     async fn renew_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.cfg.renew_every);
         loop {
@@ -729,11 +732,16 @@ impl Broker {
                         o.namespace.clone(),
                         o.bundle_id.clone(),
                         o.epoch,
+                        o.last_renew_ok_ms,
                     )
                 })
                 .collect();
-            for (tenant, ns, bid, epoch) in owned {
-                if let Err(e) = self
+            let now = self.meta.clock.now_unix_milli();
+            let ttl_ms = self.cfg.lease_ttl.as_millis() as i64;
+            // Unload only at the lease-risk point (2/3 TTL) on transient Meta errors.
+            let risk_ms = ttl_ms.saturating_mul(2) / 3;
+            for (tenant, ns, bid, epoch, last_ok) in owned {
+                match self
                     .meta
                     .renew(
                         &tenant,
@@ -741,13 +749,24 @@ impl Broker {
                         &bid,
                         &self.cfg.broker_id,
                         epoch,
-                        self.cfg.lease_ttl.as_millis() as i64,
+                        ttl_ms,
                     )
                     .await
                 {
-                    tracing::warn!(error=%e, bundle=%bid, "renew failed");
-                    self.metrics.lease_renew_fail();
-                    let _ = self.unload_bundle(&tenant, &ns, &bid).await;
+                    Ok(_) => {
+                        if let Some(o) = self.owned.lock().get_mut(&owned_key(&tenant, &ns, &bid)) {
+                            o.last_renew_ok_ms = now;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error=%e, bundle=%bid, "renew failed");
+                        self.metrics.lease_renew_fail();
+                        let lost = matches!(e, om_metadata::Error::CasRejected);
+                        let aged = now.saturating_sub(last_ok) >= risk_ms;
+                        if lost || aged {
+                            let _ = self.unload_bundle(&tenant, &ns, &bid).await;
+                        }
+                    }
                 }
             }
             if status == status::SERVING {
@@ -912,6 +931,7 @@ impl Broker {
                         namespace: tn.namespace.clone(),
                         bundle_id,
                         epoch: rec.epoch,
+                        last_renew_ok_ms: self.meta.clock.now_unix_milli(),
                     },
                 );
                 Ok(rec.epoch)
@@ -1062,6 +1082,15 @@ impl Broker {
             .unwrap_or(mark);
         // Create the dispatcher.
         let disp = Dispatcher::new(Arc::clone(&rt.ml), mode, Arc::clone(&self.metrics));
+        disp.bind_ttl(
+            &rt.name.tenant,
+            &rt.name.namespace,
+            &rt.name.topic,
+            sub,
+            Arc::clone(&self.flush),
+            Arc::clone(&self.quota),
+            Arc::clone(&self.meta),
+        );
         // Seed the read head from the durable mark.
         disp.seed_read_head(mark);
         // Build the subscription runtime.
@@ -1224,6 +1253,7 @@ impl Broker {
                 namespace: ns.into(),
                 bundle_id: bundle_id.into(),
                 epoch: rec.epoch,
+                last_renew_ok_ms: self.meta.clock.now_unix_milli(),
             },
         );
         Ok(())
@@ -1560,6 +1590,7 @@ impl Broker {
                 namespace: ns.into(),
                 bundle_id: bundle_id.into(),
                 epoch: rec.epoch,
+                last_renew_ok_ms: self.meta.clock.now_unix_milli(),
             },
         );
         Ok(())
@@ -1740,8 +1771,9 @@ impl Broker {
     /// 1. If loaded locally, fence + `close_for_unload` and drop runtime.
     /// 2. Load index; if open id set, OL close + `clear_open_ledger`.
     /// 3. Without `force`: refuse when `ledger_ids` still non-empty (trim not run).
-    /// 4. With `force`: `mark_orphan` each remaining id, then `delete_index`.
-    /// 5. When chain already empty / missing, return Ok.
+    /// 4. With `force`: `ol.delete` each remaining id; on failure `mark_orphan`; then `delete_index`.
+    /// 5. Drop coalesced acks and delete every `cur/` key, schema, and `idem/` receipt for this physical topic.
+    /// 6. When the Index is already missing, still delete leftover cursors / schema / idem and return Ok.
     async fn delete_physical_topic(&self, tn: &TopicName, force: bool) -> anyhow::Result<()> {
         let key = tn.as_str();
         // Drop the topics mutex before any `.await` (parking_lot guards are !Send;
@@ -1754,33 +1786,102 @@ impl Broker {
             let _ = rt.ml.close_for_unload().await;
         }
         drop_meters(&self.topic_meters, &key);
-        let Some(rec) = self.get_index_opt(tn).await? else {
-            return Ok(());
-        };
-        if let Some(open) = rec.value.open_ledger_id {
-            let _ = self.ol.close(open).await;
-            let _ = self
-                .meta
-                .clear_open_ledger(&tn.tenant, &tn.namespace, &tn.topic, open)
-                .await;
-        }
-        // Re-read after clear_open_ledger so delete_index uses the current version.
-        let Some(rec) = self.get_index_opt(tn).await? else {
-            return Ok(());
-        };
-        if !rec.value.ledger_ids.is_empty() && !force {
-            anyhow::bail!(
-                "topic still has {} ledger(s); trim/cursors first or DELETE ?force=1",
-                rec.value.ledger_ids.len()
-            );
-        }
-        if force {
-            for id in &rec.value.ledger_ids {
-                let _ = self.ol.mark_orphan(*id).await;
+        if let Some(rec) = self.get_index_opt(tn).await? {
+            if let Some(open) = rec.value.open_ledger_id {
+                let _ = self.ol.close(open).await;
+                let _ = self
+                    .meta
+                    .clear_open_ledger(&tn.tenant, &tn.namespace, &tn.topic, open)
+                    .await;
+            }
+            // Re-read after clear_open_ledger so delete_index uses the current version.
+            if let Some(rec) = self.get_index_opt(tn).await? {
+                if !rec.value.ledger_ids.is_empty() && !force {
+                    anyhow::bail!(
+                        "topic still has {} ledger(s); trim/cursors first or DELETE ?force=1",
+                        rec.value.ledger_ids.len()
+                    );
+                }
+                if force {
+                    for id in &rec.value.ledger_ids {
+                        if let Err(e) = self.ol.delete(*id).await {
+                            tracing::warn!(
+                                ledger_id = *id,
+                                error = %e,
+                                "force-delete OL delete failed; mark orphan"
+                            );
+                            let _ = self.ol.mark_orphan(*id).await;
+                            self.orphan_marked.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                self.meta
+                    .delete_index(&tn.tenant, &tn.namespace, &tn.topic, rec.version)
+                    .await?;
             }
         }
+        self.flush.flush_now().await;
+        self.flush
+            .drop_pending_topic(&tn.tenant, &tn.namespace, &tn.topic);
         self.meta
-            .delete_index(&tn.tenant, &tn.namespace, &tn.topic, rec.version)
+            .delete_topic_cursors(&tn.tenant, &tn.namespace, &tn.topic)
+            .await?;
+        self.meta
+            .delete_schema(&tn.tenant, &tn.namespace, &tn.topic)
+            .await?;
+        self.meta
+            .delete_topic_idem(&tn.tenant, &tn.namespace, &tn.topic)
+            .await?;
+        Ok(())
+    }
+
+    /// Purpose: Delete a durable subscription so its cursor no longer pins trim.
+    ///
+    /// Steps:
+    /// 1. Parse `topic`; a logical name expands to every `{topic}-partition-{i}`.
+    /// 2. On each physical shard, flush acks, stop the local dispatcher if loaded,
+    ///    drop pending coalesce entries, then [`Store::delete_cursor`].
+    ///
+    /// CloseConsumer / disconnect does **not** call this: durable reconnect still
+    /// needs the mark. Missing cursor is Ok (idempotent).
+    pub async fn delete_subscription(&self, topic: &str, sub: &str) -> anyhow::Result<()> {
+        if sub.is_empty() {
+            anyhow::bail!("{}", crate::keys::admin::NOT_FOUND);
+        }
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if om_metadata::is_physical_partition_leaf(&tn.topic) {
+            return self.delete_physical_subscription(&tn, sub).await;
+        }
+        let n = self.partition_count(&tn).await?;
+        for i in 0..n {
+            let pt = TopicName {
+                tenant: tn.tenant.clone(),
+                namespace: tn.namespace.clone(),
+                topic: om_metadata::physical_partition_leaf(&tn.topic, i),
+            };
+            self.delete_physical_subscription(&pt, sub).await?;
+        }
+        Ok(())
+    }
+
+    /// Purpose: Delete one physical topic's durable cursor and stop its dispatcher.
+    ///
+    /// Steps:
+    /// 1. `flush_now` so in-flight acks persist before the key is removed.
+    /// 2. If the topic is loaded, remove and stop that subscription runtime.
+    /// 3. Drop pending flusher entries, then delete the Meta cursor and split keys.
+    async fn delete_physical_subscription(&self, tn: &TopicName, sub: &str) -> anyhow::Result<()> {
+        self.flush.flush_now().await;
+        let key = tn.as_str();
+        if let Some(rt) = self.topics.lock().get(&key).cloned() {
+            if let Some(sr) = rt.subs.lock().remove(sub) {
+                sr.disp.stop();
+            }
+        }
+        self.flush
+            .drop_pending(&tn.tenant, &tn.namespace, &tn.topic, sub);
+        self.meta
+            .delete_cursor(&tn.tenant, &tn.namespace, &tn.topic, sub)
             .await?;
         Ok(())
     }
@@ -2353,8 +2454,10 @@ impl Broker {
         header
             .validate()
             .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
+        let mut stamped = header.clone();
+        stamped.publish_time_ms = Some(self.meta.clock.now_unix_milli());
         let stored = pack_stored_entry(&[StoredMessage {
-            header: header.clone(),
+            header: stamped,
             payload: payload.to_vec(),
         }])
         .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
@@ -2502,7 +2605,19 @@ impl Broker {
             }
         }
 
-        let packed = pack_stored_entry(stored_msgs)
+        let now = self.meta.clock.now_unix_milli();
+        let stamped: Vec<StoredMessage> = stored_msgs
+            .iter()
+            .map(|m| {
+                let mut header = m.header.clone();
+                header.publish_time_ms = Some(now);
+                StoredMessage {
+                    header,
+                    payload: m.payload.clone(),
+                }
+            })
+            .collect();
+        let packed = pack_stored_entry(&stamped)
             .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         if !self.quota.backlog_ok(&tn.ns_id())
             || !self.quota.allow_publish(&tn.ns_id(), packed.len())
@@ -3879,37 +3994,41 @@ impl Broker {
                 self.topic_meters_for(&tn.as_str()).ack();
                 if let Ok(rt) = self.get_or_load_topic(&tn).await {
                     let sr = rt.get_sub(&sub);
-                    if let Some(cum) = body.get(fields::CUMULATIVE) {
-                        let pos = position_from_json(cum);
-                        if let Some(sr) = &sr {
-                            sr.disp.ack_cumulative_pending(pos.clone());
-                        }
-                        self.quota.release_acked_cumulative(
-                            &tn.as_str(),
-                            pos.ledger_id,
-                            pos.entry_id,
-                        );
-                        self.flush
-                            .enqueue(&tn.tenant, &tn.namespace, &tn.topic, &sub, pos);
-                    }
-                    if let Some(inds) = body.get(fields::INDIVIDUAL).and_then(|v| v.as_array()) {
-                        for ind in inds {
-                            let pos = position_from_json(ind);
+                    // Deleted subscriptions must not recreate a cursor via a late Ack flush.
+                    if sr.is_some() {
+                        if let Some(cum) = body.get(fields::CUMULATIVE) {
+                            let pos = position_from_json(cum);
                             if let Some(sr) = &sr {
-                                sr.disp.ack_individual_pending(pos.clone());
+                                sr.disp.ack_cumulative_pending(pos.clone());
                             }
-                            self.quota.release_acked_entry(
+                            self.quota.release_acked_cumulative(
                                 &tn.as_str(),
                                 pos.ledger_id,
                                 pos.entry_id,
                             );
-                            self.flush.enqueue_individual(
-                                &tn.tenant,
-                                &tn.namespace,
-                                &tn.topic,
-                                &sub,
-                                pos,
-                            );
+                            self.flush
+                                .enqueue(&tn.tenant, &tn.namespace, &tn.topic, &sub, pos);
+                        }
+                        if let Some(inds) = body.get(fields::INDIVIDUAL).and_then(|v| v.as_array())
+                        {
+                            for ind in inds {
+                                let pos = position_from_json(ind);
+                                if let Some(sr) = &sr {
+                                    sr.disp.ack_individual_pending(pos.clone());
+                                }
+                                self.quota.release_acked_entry(
+                                    &tn.as_str(),
+                                    pos.ledger_id,
+                                    pos.entry_id,
+                                );
+                                self.flush.enqueue_individual(
+                                    &tn.tenant,
+                                    &tn.namespace,
+                                    &tn.topic,
+                                    &sub,
+                                    pos,
+                                );
+                            }
                         }
                     }
                 }

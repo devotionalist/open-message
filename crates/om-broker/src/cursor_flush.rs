@@ -203,6 +203,28 @@ impl CursorFlusher {
         }
     }
 
+    /// Purpose: Drop coalesced acks for a subscription that is being deleted.
+    ///
+    /// Steps:
+    /// 1. Build key `tenant/ns/topic/sub`.
+    /// 2. Remove that key from both pending cumulative and individual maps.
+    ///
+    /// Call after [`Self::flush_now`] so a later flush cannot recreate a deleted cursor.
+    pub fn drop_pending(&self, tenant: &str, ns: &str, topic: &str, sub: &str) {
+        let k = format!("{tenant}/{ns}/{topic}/{sub}");
+        self.pend_cum.lock().remove(&k);
+        self.pend_ind.lock().remove(&k);
+    }
+
+    /// Drop every coalesced ack for one physical topic (topic delete).
+    ///
+    /// Steps: remove pending keys whose prefix is `tenant/ns/topic/`.
+    pub fn drop_pending_topic(&self, tenant: &str, ns: &str, topic: &str) {
+        let prefix = format!("{tenant}/{ns}/{topic}/");
+        self.pend_cum.lock().retain(|k, _| !k.starts_with(&prefix));
+        self.pend_ind.lock().retain(|k, _| !k.starts_with(&prefix));
+    }
+
     /// Pending ack events not yet taken by a flush tick.
     pub fn pending_events(&self) -> u64 {
         self.pending_events.load(Ordering::Relaxed)
@@ -260,13 +282,31 @@ impl CursorFlusher {
         }
     }
 
+    /// Purpose: Put a failed flush job back so a later tick can persist the same acks.
+    ///
+    /// Steps:
+    /// 1. Re-insert the farthest cumulative position when present.
+    /// 2. Re-insert every individual ack position.
+    ///
+    /// A concurrent enqueue of a newer cumulative wins via [`Self::enqueue`]; individuals are a set union.
+    /// Call only after [`Store::cas_flush_acks_on_chain`] returned an error (missing cursor is Ok and must not requeue).
+    fn requeue_job(&self, job: FlushJob) {
+        if let Some(pos) = job.cumulative {
+            self.enqueue(&job.tenant, &job.ns, &job.topic, &job.sub, pos);
+        }
+        for pos in job.individuals {
+            self.enqueue_individual(&job.tenant, &job.ns, &job.topic, &job.sub, pos);
+        }
+    }
+
     /// Purpose: Take pending maps and flush subscriptions concurrently (bounded).
     ///
     /// Steps:
     /// 1. If both maps empty, return (skip Meta).
     /// 2. `mem::take` pending; reset event counter; build one [`FlushJob`] per key.
     /// 3. `for_each_concurrent(concurrency)` → [`Store::cas_flush_acks_on_chain`] per job.
-    /// 4. Best-effort: one failure does not block other subscriptions.
+    /// 4. On CAS / transport failure, increment `cas_conflicts` and [`Self::requeue_job`]
+    ///    so durable marks do not stall until a later client ack.
     async fn flush_all(&self) {
         let cum = std::mem::take(&mut *self.pend_cum.lock());
         let mut ind = std::mem::take(&mut *self.pend_ind.lock());
@@ -297,6 +337,7 @@ impl CursorFlusher {
         let cas_conflicts = Arc::clone(&self.cas_conflicts);
         let concurrency = self.cfg.concurrency;
         let chain_lookup = self.chain.lock().clone();
+        let flusher = self;
         stream::iter(jobs)
             .for_each_concurrent(concurrency, |job| {
                 let meta = Arc::clone(&meta);
@@ -307,6 +348,14 @@ impl CursorFlusher {
                         lookup.ledger_spans(&job.tenant, &job.ns, &job.topic).await
                     } else {
                         Vec::new()
+                    };
+                    let retry = FlushJob {
+                        tenant: job.tenant.clone(),
+                        ns: job.ns.clone(),
+                        topic: job.topic.clone(),
+                        sub: job.sub.clone(),
+                        cumulative: job.cumulative.clone(),
+                        individuals: job.individuals.clone(),
                     };
                     if meta
                         .cas_flush_acks_on_chain(
@@ -322,6 +371,7 @@ impl CursorFlusher {
                         .is_err()
                     {
                         cas_conflicts.fetch_add(1, Ordering::Relaxed);
+                        flusher.requeue_job(retry);
                     }
                 }
             })

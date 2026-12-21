@@ -62,7 +62,7 @@ Topic:   Closed → Loading → Ready → Fenced → Closed
 |---|---|
 | Crash mid-Load | lease expires; new primary Recover again; possible orphan ledger → GC |
 | Unload stuck | timeout force Fence+release; or wait lease expiry |
-| Renew fails | actively stop writes and unload locally; avoid holding expired epoch |
+| Renew fails | `CasRejected` (lost epoch / lost owner) unloads immediately. Transient Meta errors keep serving until 2/3 of the lease TTL since the last successful renew, then unload; do not write with an expired epoch |
 | Topic hot-spot OOM | unload that topic/bundle; backpressure Client; alert to add partitions |
 | Registry briefly invisible | keep serving locally until lease risk point; must not write forever without renew |
 

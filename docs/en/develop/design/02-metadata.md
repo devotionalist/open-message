@@ -395,7 +395,7 @@ Production backend (Oxia) must pass:
 | Item | Convention |
 |---|---|
 | Why sole production | designed for large-scale meta; aligned with Pulsar metadata evolution; **OpenKV abandoned** to avoid dual Meta gRPC stacks |
-| Client | official / community Oxia client |
+| Client | official / community Oxia client. On session death (`session no longer exists`) the bridge thread rebuilds the client and retries that request once |
 | Extras | Watch, session/TTL (Acquire authority still Cas + epoch) |
 
 ### 9.3 Local deploy

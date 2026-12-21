@@ -31,7 +31,7 @@ A ledger may be trimmed only when:
 
 1. It is a prefix member of the Index chain **before OPEN**;
 2. OL LedgerMeta is **CLOSED** (authoritative; Index hint is unused; the blob must decode from current and legacy Oxia JSON, see [19](./19-open-ledger-integration.md));
-3. The topic has **at least one** durable cursor, and **every** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`);
+3. The topic has **at least one** durable cursor, and **every remaining** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`). An abandoned subscription must be removed with `DELETE .../subscriptions/{sub}` first, otherwise its cursor keeps blocking trim;
 4. Namespace `retention_ms<=0` (unset: delete as soon as fully acked), or `now >= fullyAckedAt + retention_ms`.
 
 `fullyAckedAt` is written on the Index the first time every durable cursor is observed past the ledger, so a broker restart does not reset the retention clock.
@@ -45,8 +45,9 @@ Owner tick
        size `OM_ROLL_MAX_ENTRIES` default 100000 (0 disables)
        time `ROLL_EVERY` seconds (0 disables)
        or OPEN is non-empty and every durable cursor has passed that OPEN
+  → on the Serving path, recover leftover OPEN chain ledgers (except the current writable open) and retry Close of a rolled predecessor
   → no durable subscription? stop
-  → for each CLOSED prefix ledger: CLOSED? every cursor past? retention?
+  → on the CLOSED prefix: fence+recover any still-OPEN head, then for each ledger: CLOSED? every cursor past? retention?
   → re-read cursors; any lag stops the unlink
   → Cas-unlink Index prefix (must not include OPEN)
   → Client.Delete; MarkOrphan on failure
@@ -59,7 +60,7 @@ Fixed order: **Index unlink first, then OL Delete**. The reverse leaves Index po
 
 Trim deletes CLOSED ledgers only. Consumed data still on OPEN must Close first. On the same tick the owner:
 
-- rolls when OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES` (`0` disables size roll): attach the **pre-created** successor and switch writes immediately; the old ledger drains in-flight then auto-Closes (Create must not run after Close);
+- rolls when OPEN `lastEntryId+1 >= OM_ROLL_MAX_ENTRIES` (`0` disables size roll): attach the **pre-created** successor and switch writes immediately; the old ledger drains in-flight then auto-Closes (Create must not run after Close). If Close fails, a background retry backs off from 50ms to 1s until success or local fence;
 - or `ROLL_EVERY>0`, the last-roll clock elapsed, and OPEN is non-empty;
 - or the topic has at least one durable cursor and every durable cursor has passed the non-empty OPEN ledger.
 

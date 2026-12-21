@@ -25,5 +25,5 @@ pub use url::{
     bookie_create, broker_admin, bundle_assign_standby, bundle_load, bundle_promote, bundle_unload,
     join, ledger_delete, namespace, namespace_policies, namespace_stats, tenant, tenant_stats,
     topic, topic_force, topic_internal_stats, topic_orphans_reconcile, topic_partitions,
-    topic_schema, topic_stats as topic_stats_path,
+    topic_schema, topic_stats as topic_stats_path, topic_subscription,
 };
