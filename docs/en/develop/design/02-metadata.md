@@ -296,7 +296,7 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 |---|---|---|
 | **Produce (Push/Send)** | **No** | only `Append` to current OPEN ledger’s Bookies (Qa confirm); MessageID allocated in memory |
 | **Consume (push/pull read)** | **No** | from EntryCache or Bookie `Read` |
-| **Ack** | **No by default (per message)** | first update Broker in-memory cursor; **coalesce then periodically** `CasAdvance` CursorStore |
+| **Ack** | **No by default (per message)** | first update Broker in-memory cursor; persist each subscription at most once per 1000ms by default |
 | Lookup / connect | occasional Ownership read (cacheable) | no write, or only lease heartbeat |
 
 **When Produce writes Metadata (far below message QPS)**:
@@ -308,8 +308,8 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 
 **When Consume/Ack writes Metadata**:
 
-- Cursor coalesced flush (by time/count, e.g. every 50ms or every N acks)  
-- One primary cursor CAS per `(topic, sub)` per coalesce window (`cas_flush_acks` merges cumulative + individual); individual acks also split per ledger, with the same range-encoded AckSet  
+- Cursor persist is rate-limited per subscription: each `(topic, sub)` writes CursorStore at most once per **1000ms** by default (`OM_CURSOR_FLUSH_MS`); a 50ms scan persists at most `OM_CURSOR_FLUSH_MAX` dirty subscriptions (default 1024). A broker-wide 50ms / 256-ack trigger must not CAS a large set of dirty subscriptions together.  
+- One primary cursor CAS per `(topic, sub)` per persist (`cas_flush_acks` merges cumulative + individual); individual acks also split per ledger, with the same range-encoded AckSet  
 - Shared flush carries the Index chain and per-ledger `lastEntryId`: contiguous acks merge into `markDelete`, and a fully confirmed CLOSED ledger continues onto the next chain ledger; Subscribe / trim also compact existing cursors  
 - Subscription create; force flush before Unload  
 

@@ -32,7 +32,7 @@
 | 做法 | 禁止 |
 |---|---|
 | 热路径零 Meta Cas（Produce 不写 Ownership） | 每条消息 Cas Cursor / Ownership |
-| cursor 合并刷：时间/条数/字节阈值 | 每条 Ack 同步 Cas |
+| cursor 合并刷：按订阅限速（默认 1000ms） | 每条 Ack 同步 Cas |
 | 连接池复用 Bookie/Meta；有界队列背压 | 无限 goroutine / 无界 channel |
 | 对象池谨慎用于热路径（payload 缓冲）；度量后再加 | 过早微优化、模糊所有权 |
 | Proxy Lookup **singleflight** + 缓存 | 切主时惊群打爆 Meta |

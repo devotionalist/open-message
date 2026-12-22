@@ -40,7 +40,7 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 1. Subscribe → if no cursor, initial `markDelete = latest LAC` (or earliest).  
 2. Dispatcher reads from the position after markDelete.  
 3. AckCumulative(pos): CAS allows only forward movement.  
-4. Persist may be coalesced: advance in memory first; flush Meta periodically / by count.
+4. Persist may be coalesced: advance in memory first; each subscription flushes Meta at most once per `OM_CURSOR_FLUSH_MS` (default 1000ms).
 
 ### 3.2 Failover (M2)
 
@@ -95,7 +95,7 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 ### 8.1 Implementation status
 
 - `ensure_cursor` + Subscribe `seed_read_head(markDelete)`; `initialPosition` Earliest|Latest.  
-- Ack → CursorFlusher **time or count** coalescing (default 50ms / 256; bounded concurrency across subs, `OM_CURSOR_FLUSH_*`); Unload/Drain `flush_now`.  
+- Ack → CursorFlusher persist rate-limit per subscription (default once per 1000ms; 50ms scan; at most 1024 dirty subs per scan; default concurrency 64; `OM_CURSOR_FLUSH_*`). Cursor CAS grows with active subscription count, not linearly with Ack QPS. Unload/Drain/trim `flush_now` ignores the rate limit.  
 - In each coalesce window, cumulative + individual for the same `(topic, sub)` use **one primary cursor CAS** via `cas_flush_acks`; split-write/delete `cur/…/{sub}/l/{ledgerId}` only for **dirty ledgers** (M3). On CAS / transport failure the same job is **requeued** for the next tick; a deleted cursor makes `cas_flush` return Ok and must not recreate the key.  
 - Shared: `cas_advance` / `cas_flush_acks` **must not skip** individual holes. Contiguous prefixes merge into `markDelete`; after a **CLOSED** ledger is fully confirmed, compact follows Index **chain order** onto the next ledger.  
 - Durable `individualAcks` are per-ledger inclusive ranges `[{ledgerId, ranges:[[start,end],…]}]`; reads still accept the legacy `[{ledgerId, entryId},…]` list and rewrite it on the next compact / flush.  

@@ -40,7 +40,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 1. Subscribe → 若无 cursor，初始 `markDelete = latest LAC`（或 earliest）。  
 2. Dispatcher 从 markDelete 下一位置读。  
 3. AckCumulative(pos)：CAS 仅允许位置前移。  
-4. 持久化可合并：内存先推进，周期/阈值刷 Meta。
+4. 持久化可合并：内存先推进；每个订阅按 `OM_CURSOR_FLUSH_MS`（默认 1000ms）限速刷 Meta。
 
 ### 3.2 Failover（M2）
 
@@ -95,7 +95,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 ### 8.1 实现状态
 
 - `ensure_cursor` + Subscribe `seed_read_head(markDelete)`；`initialPosition` Earliest|Latest。  
-- Ack → CursorFlusher **时间或条数**合并（默认 50ms / 256 条；跨 sub 有界并发，`OM_CURSOR_FLUSH_*`）；Unload/Drain `flush_now`。  
+- Ack → CursorFlusher 按订阅限速刷盘（默认每 sub 1000ms 一次；扫描 50ms；每轮最多 1024 个脏订阅；跨 sub 并发默认 64；`OM_CURSOR_FLUSH_*`）。cursor CAS 随活跃订阅数增长，不随 Ack QPS 线性涨。Unload/Drain/trim `flush_now` 忽略限速。  
 - 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。CAS / 传输失败时把同一 job **重新入队**，下一轮再刷；cursor 已被删除则 `cas_flush` 返回 Ok，不再重建。  
 - Shared：`cas_advance` / `cas_flush_acks` **禁跳** individual 空洞。连续前缀合并进 `markDelete`；当前 ledger **CLOSED** 且 mark 到达 `lastEntryId` 后，按 Index **链序**跳到下一本再继续合并。  
 - `individualAcks` 落盘为按 ledger 的闭区间 `[{ledgerId, ranges:[[start,end],…]}]`；读路径仍接受旧的 `[{ledgerId, entryId},…]` 列表，下次 compact / flush 改写成区间。  

@@ -68,7 +68,7 @@ Prerequisites:
 
 Unprocessed DLQ messages stay on the DLQ subscription backlog and are not trimmed until Acked. With DLQ off, Nack more than 16 times still redelivers.
 
-**Ack durability**: Broker coalesces CursorStore writes (~tens of ms). Crash before flush may redeliver → **at-least-once**. Unload/Drain force-flush.
+**Ack durability**: Broker confirms in memory first, then coalesces CursorStore writes per subscription (about 1s by default). Crash before flush may redeliver → **at-least-once**. Unload/Drain force-flush.
 
 **Multiple subscriptions**: each group gets the full log with an independent cursor; Exclusive busy is per subscription.
 

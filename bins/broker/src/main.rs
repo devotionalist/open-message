@@ -17,6 +17,9 @@
 //!   OM_ROLL_MAX_ENTRIES      size roll (default 100000; `0` disables)
 //!   ROLL_EVERY               time roll seconds (`0` / unset disables)
 //!   OM_ACK_TIMEOUT_MS        unacked redelivery timeout (default 30000; `0` disables)
+//!   OM_CURSOR_FLUSH_MS       per-sub cursor persist interval (default 1000)
+//!   OM_CURSOR_FLUSH_MAX      max subscriptions persisted per scan (default 1024)
+//!   OM_CURSOR_FLUSH_CONCURRENCY  concurrent cursor CAS (default 64)
 //!   RUST_LOG                 tracing filter
 //!   OM_TOKIO_CONSOLE         `1` serves tokio-console (default off)
 //!   OM_TOKIO_CONSOLE_ADDR    tokio-console listen (default `127.0.0.1:6669`)

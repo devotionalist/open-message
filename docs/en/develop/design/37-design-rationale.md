@@ -193,6 +193,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Processing slower than the timeout causes redelivery (at-least-once); apps must be idempotent.  
 5. **Acceptance**: Exclusive without Ack receives the same payloads in order after timeout with `redelivery>=1`; Failover redelivery stays on the original active and standby receives nothing.
 
+### 8.3.2 Per-subscription cursor persist rate limit
+
+1. **Problem**: If the Broker CAS-es every dirty cursor every 50ms or every 256 acks, Meta write QPS grows with active subscription count and Oxia bottlenecks before Bookie.  
+2. **Choice**: Ack still updates memory only; each `(topic, sub)` persists at most once per 1000ms by default; a 50ms scan writes at most 1024 due subscriptions, default concurrency 64. First persist is hash-staggered so many subscriptions do not align on the same second. Authority: [02 §7](./02-metadata.md), [04](./04-cursor-subscription.md).  
+3. **Rejected**: Keep a broker-wide 50ms / 256-ack trigger; sync Meta on every Ack; only raise the interval to 500ms while a global count still forces early flush.  
+4. **Cost**: Crash before flush widens the redelivery window from ~50ms to ~1s; apps stay at-least-once and idempotent. Unload / Drain / trim force-flush.  
+5. **Acceptance**: many Acks on one subscription within 1s coalesce into a bounded number of CAS; `flush_now` persists immediately; documented defaults match `OM_CURSOR_FLUSH_*`.
+
 ### 8.4 Client-side DLQ (off by default; topic pre-created)
 
 1. **Problem**: A poison message that redelivers forever stalls ordered consume; a Broker default `{topic}-dlq` is ambiguous when the topic is missing or unsubscribed.  

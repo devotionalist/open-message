@@ -32,7 +32,7 @@ This file defines: **how implementation must guarantee the four qualities**; vio
 | Do | Forbid |
 |---|---|
 | Zero Meta Cas on hot path (Produce does not write Ownership) | Per-message Cas Cursor / Ownership |
-| Cursor batched flush: time/count/byte thresholds | Sync Cas on every Ack |
+| Cursor batched flush: per-subscription rate limit (default 1000ms) | Sync Cas on every Ack |
 | Connection pools for Bookie/Meta; bounded queues for backpressure | Unlimited goroutines / unbounded channels |
 | Object pools used carefully on hot path (payload buffers); measure first | Premature micro-opts, fuzzy ownership |
 | Proxy Lookup **singleflight** + cache | Thundering herd on Meta at failover |

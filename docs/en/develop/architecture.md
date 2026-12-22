@@ -365,7 +365,7 @@ Hitting Metadata on every Produce/Consume will explode Meta first. Conventions:
 1. **Broker-side Owner cache**: `topic → (brokerID, epoch, expireAt)`, TTL / lease heartbeat refresh.  
 2. Lookup hits OwnershipStore only on cache miss, redirect, or produce receiving `NotOwner/Fenced`.  
 3. **LedgerIndex cached in owner Broker memory**: authority still in Meta; after successful CAS on roll, update local view.  
-4. Cursor: **batched flush (decided)**—forbid default sync Meta write per ack; flush by time/count window or forced flush before Unload (see [design/02 §7](./design/02-metadata.md)).  
+4. Cursor: **batched flush (decided)**—forbid default sync Meta write per ack; persist each subscription at most once per 1000ms by default, or force-flush before Unload (see [design/02 §7](./design/02-metadata.md)).  
 5. **Read/write split**: Ownership Get may be served by followers (slightly stale OK); Acquire must be leader; clients tolerate brief stale reads + redirect (M3+ tracks with Standby).
 
 Concurrency budget intuition (design constraint, not impl numbers):

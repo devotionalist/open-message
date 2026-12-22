@@ -194,6 +194,14 @@
 4. **代价**：处理慢于超时会重复投递（at-least-once）；业务须幂等。  
 5. **验收**：Exclusive 不 Ack 等到超时后按原顺序再收到且 `redelivery>=1`；Failover 重投仍到原 active，standby 不收。
 
+### 8.3.2 Cursor 按订阅限速刷盘
+
+1. **问题**：若 Broker 每 50ms 或满 256 条就把所有脏 cursor 做一次 CAS，订阅一多且同时 Ack 时，Meta 写 QPS 随活跃订阅数放大，Oxia 先于 Bookie 成为瓶颈。  
+2. **选型**：Ack 仍只改内存；每个 `(topic, sub)` 默认最快 1000ms 落盘一次；后台 50ms 扫描，每轮最多 1024 个到期订阅，并发默认 64。首次落盘按 key 哈希错开，避免大量订阅同一秒对齐。权威在 [02 §7](./02-metadata.md)、[04](./04-cursor-subscription.md)。  
+3. **放弃**：继续全局 50ms / 256 条；每 Ack 同步写 Meta；只把间隔改成 500ms 但仍用全局条数提前刷。  
+4. **代价**：Broker 在刷盘前崩溃时，重复投递窗口从约 50ms 增至约 1s；业务仍按至少一次幂等。Unload / Drain / trim 强制刷盘。  
+5. **验收**：同一订阅 1s 内多次 Ack 只合并成有限次 CAS；`flush_now` 立即落盘；文档默认值与 `OM_CURSOR_FLUSH_*` 一致。
+
 ### 8.4 客户端 DLQ（默认关，先建 topic）
 
 1. **问题**：毒消息若无限重投，有序订阅会卡住；Broker 默认写 `{topic}-dlq` 则未建 topic / 未订阅时行为含糊。  

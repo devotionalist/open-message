@@ -365,7 +365,7 @@ Produce/Consume 每次都打 Metadata 会先打爆 Meta。约定：
 1. **Broker 侧 Owner 缓存**：`topic → (brokerID, epoch, expireAt)`，TTL / 租约心跳刷新。  
 2. Lookup 仅在缓存未命中、redirect、或 produce 收到 `NotOwner/Fenced` 时访问 OwnershipStore。  
 3. **LedgerIndex 缓存在 owner Broker 内存**：权威仍在 Meta；滚账本时 CAS 成功后再改本地视图。  
-4. Cursor：**合并刷盘（已定）**——禁止默认每 ack 同步写 Meta；按时间/条数窗口或 Unload 前强制 flush（见 [design/02 §7](./design/02-metadata.md)）。  
+4. Cursor：**合并刷盘（已定）**——禁止默认每 ack 同步写 Meta；每个订阅按默认 1000ms 限速落盘，Unload 前强制 flush（见 [design/02 §7](./design/02-metadata.md)）。
 5. **读写分离**：Ownership 的 Get 可由 follower 服务（可稍旧），Acquire 必须 leader；客户端容忍短时旧读 + redirect（M3+ 与 Standby 同轨）。
 
 并发预算直觉（设计约束，非实现数字）：

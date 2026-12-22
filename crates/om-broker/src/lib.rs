@@ -135,6 +135,9 @@ pub struct BrokerDeps {
 /// 7. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
 /// 8. Optional `NUM_BUNDLES` and `BUNDLE_MAP_VERSION` (`1`/`v1` or `2`/`v2`; default v2).
 /// 9. Unacked timeout `OM_ACK_TIMEOUT_MS` (default 30000; `0` disables).
+/// 10. Cursor persist tunables (`OM_CURSOR_FLUSH_MS` per-sub interval default 1000,
+///     `OM_CURSOR_FLUSH_MAX` subscriptions per scan default 1024,
+///     `OM_CURSOR_FLUSH_CONCURRENCY` default 64) are applied when the Broker starts.
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();

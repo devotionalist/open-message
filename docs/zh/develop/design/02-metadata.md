@@ -303,7 +303,7 @@ sequenceDiagram
 |---|---|---|
 | **Produce（Push/Send）** | **否** | 只 `Append` 到当前 OPEN ledger 的 Bookie（Qa 确认）；MessageID 在内存分配 |
 | **Consume（推送/拉取读）** | **否** | 从 EntryCache 或 Bookie `Read` |
-| **Ack** | **默认否（逐条）** | 先更新 Broker 内存 cursor；**合并后周期性** `CasAdvance` CursorStore |
+| **Ack** | **默认否（逐条）** | 先更新 Broker 内存 cursor；每个订阅按默认 1000ms 限速 `CasAdvance` CursorStore |
 | Lookup / 建连 | 偶尔读 Ownership（可缓存） | 不写，或仅续约心跳 |
 
 **Produce 才会写 Metadata 的时机（远低于消息 QPS）**：
@@ -315,8 +315,8 @@ sequenceDiagram
 
 **Consume/Ack 写 Metadata 的时机**：
 
-- Cursor 合并刷盘（按时间/条数：默认 50ms 或 256 条 ack；`OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX`）  
-- 同一 coalesce 窗口内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key，value 同样是区间 AckSet  
+- Cursor 按订阅限速刷盘：每个 `(topic, sub)` 默认最快 **1000ms** 写一次 CursorStore（`OM_CURSOR_FLUSH_MS`）；扫描周期 50ms，每轮最多刷 `OM_CURSOR_FLUSH_MAX`（默认 1024）个脏订阅。禁止用 Broker 全局 50ms/256 条把大量脏订阅同时打成 CAS。  
+- 同一刷盘内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key，value 同样是区间 AckSet  
 - Shared 刷盘带上 Index 链与各本 `lastEntryId`：连续 ack 合并进 `markDelete`，CLOSED 本确认完后跨本继续合并；Subscribe / trim 也会 compact 已有 cursor  
 - 订阅创建、Unload 前强制 flush  
 

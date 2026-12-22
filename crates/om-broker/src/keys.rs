@@ -83,11 +83,11 @@ pub mod env {
     pub const MAX_BUNDLES_PER_BROKER: &str = "MAX_BUNDLES_PER_BROKER";
     /// Cool-down between semi-auto unloads (seconds).
     pub const REBALANCE_COOLDOWN_SECS: &str = "REBALANCE_COOLDOWN_SECS";
-    /// Cursor Meta coalesce interval in milliseconds (design/04; default 50).
+    /// Per-subscription CursorStore persist interval in milliseconds (design/04; default 1000).
     pub const CURSOR_FLUSH_MS: &str = "OM_CURSOR_FLUSH_MS";
-    /// Flush early once pending ack events reach this count (default 256).
+    /// Max dirty subscriptions persisted in one scan tick (default 1024).
     pub const CURSOR_FLUSH_MAX: &str = "OM_CURSOR_FLUSH_MAX";
-    /// Max concurrent `cas_flush_acks` across subscriptions (default 16).
+    /// Max concurrent `cas_flush_acks` across subscriptions (default 64).
     pub const CURSOR_FLUSH_CONCURRENCY: &str = "OM_CURSOR_FLUSH_CONCURRENCY";
     /// Fixed Tokio workers for produce jobs (default `OM_SEND_PIPELINE * OM_PRODUCE_CONN_BUDGET`).
     pub const PRODUCE_WORKERS: &str = "OM_PRODUCE_WORKERS";

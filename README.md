@@ -153,7 +153,7 @@ cargo test
 | `METADATA_BACKEND` | `oxia` (`memory` for local examples) |
 | `OXIA_ADDR` / `OXIA_PREFIX` | Oxia; prefix defaults to `/om/` |
 | `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | Remote OL (required; there is no in-memory backend) |
-| `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Cursor Meta coalescing: interval ms (50) / backlog threshold (256) / concurrent CAS across subscriptions (16) |
+| `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Per-subscription cursor persist: interval ms (1000) / max subscriptions per scan (1024) / concurrent CAS across subscriptions (64) |
 | `OM_SEND_PIPELINE` / `OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` | Produce path: per-conn in-flight (64) / Tokio produce pool (default `pipeline×conn_budget`) / queue (`workers×2`) / sizing budget (16) |
 | `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` | Client `BatchSend` coalesce (omstress): linger / max msgs / max bytes; Broker packs N msgs into one ledger entry |
 | `OPENLEDGER_QW_TAIL` | Async Qw-tail semaphore permits after Qa return (K8s: `512`; default `max(128,4×CPU)`). `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` sync-bridge OS pools default/cap **`2×CPU`**; produce uses Tokio `append_entry_async`. Broker/proxy Tokio: workers=`1×CPU`, `max_blocking_threads`=`2×CPU` |

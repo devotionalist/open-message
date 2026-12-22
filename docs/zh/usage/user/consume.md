@@ -68,7 +68,7 @@ DLQ **默认关闭**。开启后，SDK 在同一条消息的 `redelivery` **大�
 
 未处理的 DLQ 消息留在 DLQ 订阅积压上，对应数据在 Ack 前不会被 trim。未开启 DLQ 时，Nack 超过 16 次仍会重投。
 
-**Ack 持久化**：Broker 会合并刷 CursorStore（约数十 ms）。进程在刷盘前崩溃时，已内存 Ack 的区间可能重投 → **至少一次**。Unload/Drain 会强制刷盘。
+**Ack 持久化**：Broker 先在内存确认，再按订阅合并刷 CursorStore（默认约 1s）。进程在刷盘前崩溃时，已内存 Ack 的区间可能重投 → **至少一次**。Unload/Drain 会强制刷盘。
 
 **at-least-once**：业务处理须可承受重复，或依赖生产幂等 + 业务去重键。
 
