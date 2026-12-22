@@ -26,11 +26,11 @@ OM Metadata (Ownership / Index / Cursor / Node) and OL Metadata (LedgerMeta / re
 | Check | Metric / action |
 |---|---|
 | Every `ledgerId` in Index has Meta in OL | `index_ledger_missing_ol`; alert; ban trim collateral damage |
-| OL has Meta but Index has no reference past grace | Follow [22](./22-orphan-gc.md) MarkOrphan/reconciliation delete |
+| OL has Meta but neither Index nor prep references it past grace | Follow [22](./22-orphan-gc.md) MarkOrphan/reconciliation delete |
 | Index.`openLedgerId` in OL is not OPEN/IN_RECOVERY | Owner triggers Create+Cas or Recover compensation |
 | `openStateHint` ≠ OL state | Metric only; authority is always OL |
 
-Exporting Index reference sets must be **full same-generation** (ban sampling as delete basis).
+The reference export must be **full Index ∪ full prep**, confirmed twice in the same generation (ban sampling as delete basis).
 
 ## 3. Face-split faults (runbook + chaos)
 
@@ -45,7 +45,8 @@ Suggested chaos scenarios: OM-only / OL-only / both down (land in `test/chaos`, 
 ## 4. Deploy strategy
 
 - Same Oxia cluster allowed; key-prefix isolation **required** (`/om/` vs `/open-ledger/`).  
-- Version and scale-out: **coupled change window** (scale Meta backend first, then roll Broker / openledgerd).  
+- LedgerMeta uses only `/open-ledger/ledgers/{id}`. Broker and OL read and write that key only.  
+- Version and scale-out: **coupled change window** (scale Meta backend first, then roll Broker / openledgerd).
 - Ban “backup only one Meta set” as complete disaster recovery.
 
 ## 5. Acceptance

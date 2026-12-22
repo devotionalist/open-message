@@ -1,12 +1,13 @@
 //! Managed ledger: topic-scoped open-ledger writer with index CAS and fence/roll.
 //!
 //! On load, recovers (or orphans + resets) the open ledger from metadata, then
-//! creates a new open fragment. The successor OPEN ledger is pre-created while
-//! the current ledger stays writable. On roll, Index attach switches new writes
-//! to the prepared successor immediately; the previous ledger accepts no new
-//! assigns, drains in-flight writes, then auto-closes. Unload closes the open
-//! ledger plus any draining predecessors, orphans an unused successor, and
-//! clears the index open pointer.
+//! creates a new open fragment. The successor OPEN ledger is pre-created in the
+//! background after the topic has written (or when roll is near), while the
+//! current ledger stays writable. Create stays off the produce wait path.
+//! On roll, Index attach switches new writes to the prepared successor
+//! immediately; the previous ledger accepts no new assigns, drains in-flight
+//! writes, then auto-closes. Unload closes the open ledger plus any draining
+//! predecessors, orphans an unused successor, and clears the index open pointer.
 
 use crate::e1_policy::{self, E1LossPolicy};
 use crate::inject::FaultInject;
@@ -296,15 +297,36 @@ impl ManagedLedger {
         }
     }
 
-    /// Purpose: Open a new ledger for load/failover, then start successor pre-create.
+    /// Purpose: Open a new ledger for load/failover.
     ///
     /// Steps:
     /// 1. [`Self::open_new`] (Create + Index attach).
-    /// 2. [`Self::spawn_prepare`] so the successor exists before the first roll.
+    /// 2. If the new open ledger already has entries, [`Self::spawn_prepare`].
+    ///    Idle topics do not hold an unused successor (design 02: Create stays
+    ///    off the produce path; pre-create starts once the ledger is in use).
     async fn open_and_prepare(&self) -> anyhow::Result<()> {
         self.open_new().await?;
-        self.spawn_prepare();
+        self.prepare_if_open_has_entries().await;
         Ok(())
+    }
+
+    /// Purpose: Start background successor Create when the open ledger already has data.
+    ///
+    /// Steps: read last entry id; if `>= 0`, [`Self::spawn_prepare`].
+    async fn prepare_if_open_has_entries(&self) {
+        let Some(open) = self.open_id() else {
+            return;
+        };
+        if self.last_entry_id(open).await.unwrap_or(-1) >= 0 {
+            self.spawn_prepare();
+        }
+    }
+
+    /// Purpose: Kick successor pre-create from the trim/roll scanner.
+    ///
+    /// Steps: [`Self::spawn_prepare`] (no-op when a successor already exists).
+    pub fn kick_prepare(&self) {
+        self.spawn_prepare();
     }
 
     /// Purpose: Create an OL ledger and CAS-append it as the topic's open ledger.
@@ -410,13 +432,14 @@ impl ManagedLedger {
     ///
     /// Steps:
     /// 1. Honor Index-CAS / OM-meta inject: MarkOrphan(`id`) and fail (design 12 §3).
-    /// 2. Metadata `append_open_ledger`.
-    /// 3. On append error, re-read Index: if `id` is already open, treat as success
+    /// 2. Refuse attach when OL already MarkOrphaned `id`.
+    /// 3. Metadata `append_open_ledger`.
+    /// 4. On append error, re-read Index: if `id` is already open, treat as success
     ///    (CAS may have committed despite timeout / lost reply).
-    /// 4. [`Self::publish_open`].
+    /// 5. [`Self::publish_open`] and drop the prep record.
     ///
-    /// Failure: Index still does not name `id` open → error; local writer stays on the previous ledger.
-    /// Inject abandon still MarkOrphans `id` and does not switch.
+    /// Failure: Index still does not name `id` open → MarkOrphan(`id`) and error;
+    /// local writer stays on the previous ledger.
     async fn attach_open(&self, id: u64) -> anyhow::Result<()> {
         // Design 12 §3: OL Create succeeded but Index CAS permanently fails → MarkOrphan(L').
         if self.inject.take_index_cas_fail() {
@@ -430,6 +453,11 @@ impl ManagedLedger {
                 .abandon_unlinked(id, crate::keys::fail::INJECT_OM_META)
                 .await;
         }
+        if self.ol.is_orphan(id).await.unwrap_or(false) {
+            return self
+                .abandon_unlinked(id, crate::keys::fail::ORPHAN_ATTACH)
+                .await;
+        }
         if let Err(e) = self
             .meta
             .append_open_ledger(&self.tenant, &self.namespace, &self.topic, id)
@@ -437,11 +465,26 @@ impl ManagedLedger {
         {
             if self.index_already_open(id).await {
                 self.publish_open(id);
+                let _ = self
+                    .meta
+                    .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
+                    .await;
                 return Ok(());
             }
+            // Permanent attach abandon after append_open_ledger retries + re-read.
+            self.orphan_ledger(id).await;
+            self.clear_prepared_if(id);
+            let _ = self
+                .meta
+                .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
+                .await;
             return Err(e.into());
         }
         self.publish_open(id);
+        let _ = self
+            .meta
+            .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
+            .await;
         Ok(())
     }
 
@@ -462,6 +505,10 @@ impl ManagedLedger {
     async fn abandon_unlinked(&self, id: u64, fail: &str) -> anyhow::Result<()> {
         self.orphan_ledger(id).await;
         self.clear_prepared_if(id);
+        let _ = self
+            .meta
+            .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
+            .await;
         anyhow::bail!("{fail}")
     }
 
@@ -498,6 +545,7 @@ impl ManagedLedger {
             .await
         {
             if !self.index_already_open(id).await {
+                self.orphan_ledger(id).await;
                 return Err(e.into());
             }
         }
@@ -508,7 +556,7 @@ impl ManagedLedger {
             g.fenced = false;
             g.ledger_ids = vec![id];
         }
-        self.spawn_prepare();
+        self.prepare_if_open_has_entries().await;
         Ok(())
     }
 
@@ -533,6 +581,8 @@ impl ManagedLedger {
     /// 2. Take `prepare_lock` and re-check.
     /// 3. Create a new OL ledger (no produce-path inject).
     /// 4. Store it as `prepared_id` if still writable and unset; otherwise MarkOrphan the new id.
+    /// 5. Publish the id at `prep/{tenant}/{ns}/{topic}`. If publish fails, MarkOrphan
+    ///    and clear `prepared_id` so full reconcile cannot treat a live successor as garbage.
     ///
     /// Failure: Create errors propagate; Index is unchanged. Roll may call this again.
     /// Invariant: prepared ledger is never written as `openLedgerId` until roll attaches it.
@@ -564,6 +614,22 @@ impl ManagedLedger {
             }
         };
         if !keep {
+            self.orphan_ledger(id).await;
+            return Ok(());
+        }
+        // Unpublished successors are invisible to full reconcile; after grace it
+        // would MarkOrphan a ledger this owner still holds. Drop it and retry later.
+        if let Err(e) = self
+            .meta
+            .put_prepared_ledger(&self.tenant, &self.namespace, &self.topic, id)
+            .await
+        {
+            tracing::warn!(
+                ledger_id = id,
+                error = %e,
+                "publish prepared successor failed"
+            );
+            self.clear_prepared_if(id);
             self.orphan_ledger(id).await;
         }
         Ok(())
@@ -749,7 +815,10 @@ impl ManagedLedger {
     pub async fn append(&self, payload: &[u8]) -> anyhow::Result<(u64, u64)> {
         let (open_id, result) = self.append_once(payload).await?;
         match result {
-            Ok(eid) => Ok((open_id, eid)),
+            Ok(eid) => {
+                self.spawn_prepare();
+                Ok((open_id, eid))
+            }
             Err(om_ol::Error::Fenced)
             | Err(om_ol::Error::Sealed)
             | Err(om_ol::Error::Unavailable(_)) => {
@@ -954,6 +1023,10 @@ impl ManagedLedger {
         if let Some(prepared) = prepared {
             self.orphan_ledger(prepared).await;
         }
+        let _ = self
+            .meta
+            .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
+            .await;
         Ok(())
     }
 

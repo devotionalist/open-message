@@ -555,6 +555,9 @@ impl Broker {
         let b = Arc::clone(self);
         tokio::spawn(async move { b.trim_loop().await });
 
+        let b = Arc::clone(self);
+        tokio::spawn(async move { b.orphan_reconcile_loop().await });
+
         if !self.cfg.admin_addr.is_empty() {
             let b = Arc::clone(self);
             let addr = self.cfg.admin_addr.clone();
@@ -623,6 +626,72 @@ impl Broker {
         &self,
     ) -> om_metadata::Result<Vec<(String, String, String, om_metadata::LedgerIndexValue)>> {
         self.meta.list_indexes().await
+    }
+
+    /// Full scan of owner-published prepared successor ids.
+    pub(crate) async fn meta_list_prepared(
+        &self,
+    ) -> om_metadata::Result<Vec<(String, String, String, u64)>> {
+        self.meta.list_prepared_ledgers().await
+    }
+
+    /// Full OL LedgerMeta aging scan for orphan reconcile.
+    pub(crate) async fn ol_list_ledger_gc_views(&self) -> anyhow::Result<Vec<om_ol::LedgerGcView>> {
+        self.ol.list_ledger_gc_views().await.map_err(Into::into)
+    }
+
+    /// MarkOrphan one ledger through the OL client.
+    pub(crate) async fn ol_mark_orphan(&self, ledger_id: u64) -> anyhow::Result<()> {
+        self.ol.mark_orphan(ledger_id).await.map_err(Into::into)
+    }
+
+    /// Stamp `created_at_ms` on LedgerMeta when the create time is missing.
+    ///
+    /// Steps: [`RemoteOl::stamp_created_at_if_missing`]. Does not MarkOrphan.
+    pub(crate) async fn ol_stamp_created_at_if_missing(
+        &self,
+        ledger_id: u64,
+    ) -> anyhow::Result<u64> {
+        self.ol
+            .stamp_created_at_if_missing(ledger_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Bump the shared MarkOrphan counter after reconcile marks.
+    pub(crate) fn bump_orphan_marked(&self, n: u64) {
+        self.orphan_marked.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Purpose: Periodically run full Index orphan reconcile while Serving.
+    ///
+    /// Steps:
+    /// 1. Sleep `orphan_reconcile_every`.
+    /// 2. Skip when status is not Serving.
+    /// 3. [`crate::orphan_reconcile::reconcile_once`]; on success publish gauges.
+    /// 4. Log and continue on abort (partial snapshot / meta errors).
+    async fn orphan_reconcile_loop(self: Arc<Self>) {
+        let every = self.cfg.orphan_reconcile_every;
+        let grace = self.cfg.orphan_reconcile_grace_ms;
+        loop {
+            tokio::time::sleep(every).await;
+            if self.status.lock().as_str() != status::SERVING {
+                continue;
+            }
+            match crate::orphan_reconcile::reconcile_once(&self, grace).await {
+                Ok(stats) => {
+                    self.metrics
+                        .publish_reconcile(stats.orphan_pending, stats.index_ledger_missing_ol);
+                    tracing::info!(
+                        marked = stats.marked,
+                        pending = stats.orphan_pending,
+                        missing = stats.index_ledger_missing_ol,
+                        "orphan reconcile marked unreferenced ledgers"
+                    );
+                }
+                Err(e) => tracing::warn!(error = %e, "orphan reconcile aborted"),
+            }
+        }
     }
 
     /// Purpose: Bundle id for `tn` under this broker's `NUM_BUNDLES` and mapping version.
@@ -3474,7 +3543,8 @@ impl Broker {
     /// 2. Copy OL Create-refused / Fenced / append-error totals and cursor CAS failures.
     /// 3. Mirror orphan/trim/roll atomics, then [`BrokerMetrics::encode`].
     ///
-    /// Does **not** emit reconcile gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`).
+    /// Reconcile gauges (`om_index_ledger_missing_ol`, `om_orphan_pending`) appear
+    /// only after the full reconcile job publishes a successful pass.
     pub fn metrics_text(&self) -> anyhow::Result<String> {
         let status = self.status.lock().clone();
         let pool = self.ol.bookie_pool_stats();

@@ -142,7 +142,7 @@ scan_ensembles_with_bookie() {
   id="$start"
   while [[ "$id" -lt "$end" ]]; do
     meta="$(kubectl -n "$OL_NS" exec oxia-0 -- /oxia/bin/oxia client -a localhost:6648 \
-      get "/open-ledger/led/${id}" 2>/dev/null || true)"
+      get "/open-ledger/ledgers/${id}" 2>/dev/null || true)"
     if printf '%s' "$meta" | grep -q ensemble; then
       total=$((total + 1))
       if printf '%s' "$meta" | grep -q "$needle"; then

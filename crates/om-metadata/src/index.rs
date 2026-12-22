@@ -157,14 +157,14 @@ impl Store {
     /// List topic ledger indexes.
     ///
     /// Steps:
-    /// 1. `list_prefix("idx/")`.
+    /// 1. `scan_prefix("idx/")` so values come back with the key listing.
     /// 2. Parse `idx/{tenant}/{ns}/{topic}` (topic may contain extra `/` via splitn 3).
-    /// 3. `get_index` each triple; skip `NotFound`.
+    /// 3. Decode each JSON value; a decode error fails the scan.
     pub async fn list_indexes(&self) -> Result<Vec<(String, String, String, LedgerIndexValue)>> {
         let prefix = format!("{}/", meta_kv::IDX);
-        let keys = self.raw.list_prefix(&prefix).await?;
+        let rows = self.raw.scan_prefix(&prefix).await?;
         let mut out = Vec::new();
-        for k in keys {
+        for (k, raw, _) in rows {
             let Some(rest) = k.strip_prefix(&prefix) else {
                 continue;
             };
@@ -172,17 +172,14 @@ impl Store {
             if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
                 continue;
             }
-            let (tenant, ns, topic) = (parts[0], parts[1], parts[2]);
-            match self.get_index(tenant, ns, topic).await {
-                Ok(rec) => out.push((
-                    tenant.to_string(),
-                    ns.to_string(),
-                    topic.to_string(),
-                    rec.value,
-                )),
-                Err(Error::NotFound) => continue,
-                Err(e) => return Err(e),
-            }
+            let value: LedgerIndexValue = serde_json::from_slice(&raw)
+                .map_err(|e| Error::Other(anyhow::anyhow!("index {k} json: {e}")))?;
+            out.push((
+                parts[0].to_string(),
+                parts[1].to_string(),
+                parts[2].to_string(),
+                value,
+            ));
         }
         Ok(out)
     }
@@ -336,6 +333,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("prefix mismatch"));
+    }
+
+    #[tokio::test]
+    async fn list_indexes_reads_scan_values() {
+        let s = Store::with_memory();
+        s.append_open_ledger("public", "default", "t", 3)
+            .await
+            .unwrap();
+        s.put_prepared_ledger("public", "default", "t", 4)
+            .await
+            .unwrap();
+        let indexes = s.list_indexes().await.unwrap();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].3.ledger_ids, vec![3]);
+        let prepared = s.list_prepared_ledgers().await.unwrap();
+        assert_eq!(
+            prepared,
+            vec![("public".into(), "default".into(), "t".into(), 4)]
+        );
     }
 
     #[tokio::test]

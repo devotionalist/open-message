@@ -81,6 +81,14 @@ async fn metrics_http_lists_broker_series_and_admin_hides_metrics() {
         !text.contains(om_admin::prom_topic::PRODUCE_OK),
         "default /metrics must not list topic series: {text}"
     );
+    assert!(
+        !text.contains(om_admin::prom_broker::ORPHAN_PENDING),
+        "reconcile gauges must stay unpublished before the first successful pass: {text}"
+    );
+    assert!(
+        !text.contains(om_admin::prom_broker::INDEX_LEDGER_MISSING_OL),
+        "reconcile gauges must stay unpublished before the first successful pass: {text}"
+    );
 
     let topics_url = format!("http://{metrics_addr}{}", om_admin::paths::METRICS_TOPICS);
     let topics_body = reqwest::get(&topics_url).await.unwrap();

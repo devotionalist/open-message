@@ -40,6 +40,8 @@ pub mod kv {
     pub const SCHEMA_PREFIX: &str = "schema/";
     /// Partitioned-topic metadata: `part/{tenant}/{ns}/{topic}` (logical base name).
     pub const PART_PREFIX: &str = "part/";
+    /// Owner-published unattached successor: `prep/{tenant}/{ns}/{topic}`.
+    pub const PREP_PREFIX: &str = "prep/";
     /// Infix between logical topic leaf and partition index (`{topic}-partition-{i}`).
     pub const PARTITION_NAME_INFIX: &str = "-partition-";
     /// Durable Create-admission high-water: `meta/bookie-create`.

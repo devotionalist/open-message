@@ -101,7 +101,7 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
 | `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
 
-Cross-broker Load / automatic orphan reconcile remain later milestones. Automatic trim scheduling is in [41](./41-trim.md).
+Cross-broker Load remains later. After start, Broker periodically runs a full Index∪prepared reconcile and MarkOrphans aged unreferenced OL ledgers; the per-topic candidate reconcile Admin API stays. Automatic trim scheduling is in [41](./41-trim.md).
 
 ---
 

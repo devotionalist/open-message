@@ -17,6 +17,7 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 oxia-client = { workspace = true }
 compio = { workspace = true }
+futures = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

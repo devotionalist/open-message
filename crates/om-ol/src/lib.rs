@@ -19,6 +19,7 @@ pub use constants::{
     kv as ol_kv, meta_state, meta_state_legacy,
 };
 pub use create_guard::{admit_create, create_writable_floor, DEFAULT_CREATE_RATIO_PCT};
+pub use oxia_meta::LedgerGcView;
 pub use remote::RemoteOl;
 
 use thiserror::Error;

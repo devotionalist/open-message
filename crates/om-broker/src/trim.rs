@@ -185,7 +185,17 @@ impl Broker {
             if max_entries > 0 {
                 if let Some(open) = rt.ml.open_id() {
                     if let Ok(last) = rt.ml.last_entry_id(open).await {
-                        if last >= 0 && (last as u64).saturating_add(1) >= max_entries {
+                        let used = if last >= 0 {
+                            (last as u64).saturating_add(1)
+                        } else {
+                            0
+                        };
+                        // Pre-create before the size cap so roll does not Create
+                        // on the produce path (design 02 §3.1).
+                        if used.saturating_mul(10) >= max_entries.saturating_mul(8) {
+                            rt.ml.kick_prepare();
+                        }
+                        if last >= 0 && used >= max_entries {
                             need = true;
                         }
                     }
@@ -193,7 +203,11 @@ impl Broker {
             }
             if !need {
                 if let Some(every) = roll_every {
-                    if rt.last_roll.lock().elapsed() >= every {
+                    let elapsed = rt.last_roll.lock().elapsed();
+                    if elapsed.saturating_mul(10) >= every.saturating_mul(8) {
+                        rt.ml.kick_prepare();
+                    }
+                    if elapsed >= every {
                         if let Some(open) = rt.ml.open_id() {
                             if rt.ml.last_entry_id(open).await.unwrap_or(-1) >= 0 {
                                 need = true;

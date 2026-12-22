@@ -1,8 +1,8 @@
 //! LedgerMeta on Oxia (`OL_OXIA_PREFIX`, default `/open-ledger/`).
 //!
 //! Keys live under a dedicated prefix so OL meta is isolated from OM business
-//! keys (`/om/`). Values are JSON [`WireMeta`] blobs with Oxia CAS versions
-//! mapped onto `LedgerMeta::meta_version`.
+//! keys (`/om/`). LedgerMeta rows are `{prefix}ledgers/{id}`. Values are JSON
+//! [`WireMeta`] blobs with Oxia CAS versions mapped onto `LedgerMeta::meta_version`.
 
 use crate::{meta_state, meta_state_legacy, ol_defaults, ol_kv};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -69,6 +69,19 @@ struct WireMetaIn {
     orphan_marked: Option<bool>,
 }
 
+/// Aging / mark fields used by full Index orphan reconcile (design 22 M2).
+#[derive(Debug, Clone)]
+pub struct LedgerGcView {
+    /// Ledger id.
+    pub ledger_id: u64,
+    /// Unix millis when the ledger was created, if recorded.
+    pub created_at_ms: Option<u64>,
+    /// True when MarkOrphan already set `orphan_marked`.
+    pub orphan_marked: bool,
+    /// True when OL state is CLOSED.
+    pub closed: bool,
+}
+
 /// [`LedgerMetaStore`] backed by Oxia KV under a configurable key prefix.
 pub struct OxiaLedgerMetaStore {
     kv: OxiaKv,
@@ -110,9 +123,9 @@ impl OxiaLedgerMetaStore {
 
     /// Oxia key for a ledger's WireMeta blob.
     ///
-    /// Steps: `full("led/{ledger_id}")`.
-    fn led_key(&self, ledger_id: LedgerId) -> String {
-        self.full(&format!("{}/{ledger_id}", ol_kv::LED))
+    /// Steps: `full("ledgers/{ledger_id}")`.
+    fn ledgers_key(&self, ledger_id: LedgerId) -> String {
+        self.full(&format!("{}/{ledger_id}", ol_kv::LEDGERS))
     }
 
     /// Oxia key for an orphan mark.
@@ -186,13 +199,13 @@ impl OxiaLedgerMetaStore {
     ///
     /// Steps:
     /// 1. Insert into local `orphans` set.
-    /// 2. CAS `led/{id}` JSON: set `orphan_marked=true` and fill `created_at_ms` when missing.
+    /// 2. CAS `ledgers/{id}` JSON: set `orphan_marked=true` and fill `created_at_ms` when missing.
     /// 3. Best-effort `cas_raw(orphan/{id}, expect=0, "1")`.
     ///
     /// Failure: missing ledger → `NotFound`; CAS conflict after 16 retries → `VersionConflict`.
     pub fn mark_orphan(&self, ledger_id: LedgerId) -> OlResult<()> {
         self.orphans.lock().insert(ledger_id);
-        let key = self.led_key(ledger_id);
+        let key = self.ledgers_key(ledger_id);
         for _ in 0..16 {
             let Some((raw, ver)) = self.get_raw(&key)? else {
                 return Err(OlError::NotFound(ledger_id));
@@ -212,6 +225,42 @@ impl OxiaLedgerMetaStore {
         }
         let _ = self.cas_raw(&self.orphan_key(ledger_id), 0, b"1".to_vec());
         Ok(())
+    }
+
+    /// Fill `created_at_ms` when LedgerMeta has no create timestamp.
+    ///
+    /// Purpose: full Index reconcile cannot age an OPEN ledger with unknown
+    /// create time. Stamping now starts the grace clock without MarkOrphan, so
+    /// a ledger still inside the attach window is not poisoned.
+    ///
+    /// Steps:
+    /// 1. Load `ledgers/{id}`; missing → `NotFound`.
+    /// 2. If `created_at_ms` is already set, return it.
+    /// 3. CAS the same meta with `created_at_ms=now`, preserving `orphan_marked`.
+    /// 4. Retry up to 16 times on version conflict.
+    ///
+    /// Returns the timestamp present after the call. Failure: `NotFound` or
+    /// `VersionConflict` after retries.
+    pub fn stamp_created_at_if_missing(&self, ledger_id: LedgerId) -> OlResult<u64> {
+        let key = self.ledgers_key(ledger_id);
+        for _ in 0..16 {
+            let Some((raw, ver)) = self.get_raw(&key)? else {
+                return Err(OlError::NotFound(ledger_id));
+            };
+            let extras = extras_from_raw(&raw);
+            if let Some(created) = extras.0 {
+                return Ok(created);
+            }
+            let meta = decode(&raw, ver)?;
+            let created = unix_now_ms();
+            let bytes = encode_with_extras(&meta, Some(created), extras.1)?;
+            match self.cas_raw(&key, ver, bytes) {
+                Ok(_) => return Ok(created),
+                Err(OlError::VersionConflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(OlError::VersionConflict(ledger_id))
     }
 
     /// Check local cache, then Oxia, for an orphan mark.
@@ -253,6 +302,44 @@ impl OxiaLedgerMetaStore {
         Ok(out)
     }
 
+    /// Full scan of LedgerMeta aging fields for orphan reconcile.
+    ///
+    /// Steps:
+    /// 1. Unbounded range-scan `{prefix}ledgers/`; keep keys under that prefix
+    ///    (Oxia slash-aware order).
+    /// 2. Decode extras (`created_at_ms`, `orphan_marked`) and CLOSED state.
+    ///
+    /// Failure: Oxia errors or undecodable meta abort the scan so reconcile cannot
+    /// treat a partial listing as complete.
+    pub fn list_ledger_gc_views(&self) -> OlResult<Vec<LedgerGcView>> {
+        let min = self.full(&format!("{}/", ol_kv::LEDGERS));
+        let rows = self
+            .kv
+            .range_sync(&min, "")
+            .map_err(|e| OlError::Internal(e.to_string()))?;
+        let mut out = Vec::new();
+        for (k, raw, _) in rows {
+            if !k.starts_with(&min) {
+                continue;
+            }
+            let Some(Ok(id)) = k.strip_prefix(&min).map(str::parse) else {
+                continue;
+            };
+            let extras = extras_from_raw(&raw);
+            let closed = decode(&raw, 0)
+                .map(|m| matches!(m.state, MetaState::Closed))
+                .map_err(|e| OlError::Internal(format!("ledger {id} meta decode failed: {e}")))?;
+            out.push(LedgerGcView {
+                ledger_id: id,
+                created_at_ms: extras.0,
+                orphan_marked: extras.1 == Some(true),
+                closed,
+            });
+        }
+        out.sort_by_key(|v| v.ledger_id);
+        Ok(out)
+    }
+
     /// Best-effort versioned delete of one key when present.
     fn delete_key_if_present(&self, key: &str) -> OlResult<()> {
         if let Some((_, ver)) = self.get_raw(key)? {
@@ -264,15 +351,16 @@ impl OxiaLedgerMetaStore {
     /// Delete LedgerMeta and orphan mark for `ledger_id` (best-effort versioned delete).
     ///
     /// Steps:
-    /// 1. If `led/{id}` exists, `delete_sync` at its version (ignore NotFound).
-    /// 2. If `orphan/{id}` exists, delete it; remove from local cache.
+    /// 1. If `ledgers/{id}` exists, decode and drop by-bookie index rows.
+    /// 2. Version-delete `ledgers/{id}` (ignore NotFound).
+    /// 3. If `orphan/{id}` exists, delete it; remove from local cache.
     pub fn delete_ledger_records(&self, ledger_id: LedgerId) -> OlResult<()> {
-        if let Some((raw, ver)) = self.get_raw(&self.led_key(ledger_id))? {
+        if let Some((raw, ver)) = self.get_raw(&self.ledgers_key(ledger_id))? {
             if let Ok(meta) = decode(&raw, ver) {
                 self.drop_bookie_index(&meta);
             }
         }
-        self.delete_key_if_present(&self.led_key(ledger_id))?;
+        self.delete_key_if_present(&self.ledgers_key(ledger_id))?;
         self.delete_key_if_present(&self.orphan_key(ledger_id))?;
         self.orphans.lock().remove(&ledger_id);
         Ok(())
@@ -284,7 +372,8 @@ impl OxiaLedgerMetaStore {
             for bookie in &frag.ensemble {
                 let key = self.full(&format!(
                     "{}/{bookie}/{}",
-                    ol_kv::IDX_BY_BOOKIE, meta.ledger_id
+                    ol_kv::IDX_BY_BOOKIE,
+                    meta.ledger_id
                 ));
                 let _ = self.cas_raw(&key, 0, Vec::new());
             }
@@ -297,7 +386,8 @@ impl OxiaLedgerMetaStore {
             for bookie in &frag.ensemble {
                 let key = self.full(&format!(
                     "{}/{bookie}/{}",
-                    ol_kv::IDX_BY_BOOKIE, meta.ledger_id
+                    ol_kv::IDX_BY_BOOKIE,
+                    meta.ledger_id
                 ));
                 let _ = self.delete_key_if_present(&key);
             }
@@ -465,23 +555,23 @@ impl LedgerMetaStore for OxiaLedgerMetaStore {
     /// Load LedgerMeta for `ledger_id` from Oxia.
     ///
     /// Steps:
-    /// 1. `get_raw(led_key)`.
+    /// 1. `get_raw(ledgers_key)`.
     /// 2. Missing → `NotFound`; present → [`decode`] with store version.
     fn get(&self, ledger_id: LedgerId) -> OlResult<LedgerMeta> {
-        match self.get_raw(&self.led_key(ledger_id))? {
+        match self.get_raw(&self.ledgers_key(ledger_id))? {
             Some((raw, ver)) => decode(&raw, ver),
             None => Err(OlError::NotFound(ledger_id)),
         }
     }
 
-    /// Create-if-absent LedgerMeta (CAS expect version `0`).
+    /// Create-if-absent LedgerMeta on `ledgers/{id}`.
     ///
     /// Steps:
-    /// 1. Reject if key already exists (`AlreadyExists`).
+    /// 1. Reject if the key already exists (`AlreadyExists`).
     /// 2. Force `meta_version = 1`, [`encode`], CAS at expect `0`.
     /// 3. On Ok set returned version; VersionConflict → `AlreadyExists`.
     fn create(&self, meta: LedgerMeta) -> OlResult<LedgerMeta> {
-        let key = self.led_key(meta.ledger_id);
+        let key = self.ledgers_key(meta.ledger_id);
         if self.get_raw(&key)?.is_some() {
             return Err(OlError::AlreadyExists(meta.ledger_id));
         }
@@ -508,7 +598,7 @@ impl LedgerMetaStore for OxiaLedgerMetaStore {
     ///
     /// Invariant: Oxia version becomes the authoritative `meta_version` on success.
     fn compare_and_swap(&self, expected_version: u64, meta: LedgerMeta) -> OlResult<LedgerMeta> {
-        let key = self.led_key(meta.ledger_id);
+        let key = self.ledgers_key(meta.ledger_id);
         let current = match self.get_raw(&key)? {
             Some((raw, ver)) => decode(&raw, ver)?,
             None => return Err(OlError::NotFound(meta.ledger_id)),
@@ -599,6 +689,24 @@ mod tests {
         let meta = decode(raw, 2).unwrap();
         assert_eq!(meta.state, MetaState::Open);
         assert_eq!(meta.last_entry_id, 4);
+    }
+
+    #[test]
+    fn extras_from_legacy_native_open_without_timestamp() {
+        let raw = br#"{
+            "ledger_id":1000,
+            "quorum":{"e":3,"qw":3,"qa":2},
+            "state":"Open",
+            "last_entry_id":-1,
+            "fragments":[{"first_entry_id":0,"ensemble":["bookie-2"]}],
+            "master_key":[111,112,101,110],
+            "meta_version":565173
+        }"#;
+        assert_eq!(extras_from_raw(raw), (None, None));
+        let meta = decode(raw, 565173).unwrap();
+        assert_eq!(meta.state, MetaState::Open);
+        let stamped = encode_with_extras(&meta, Some(42), None).unwrap();
+        assert_eq!(extras_from_raw(&stamped), (Some(42), None));
     }
 
     #[test]

@@ -57,7 +57,8 @@ pub mod err_tag {
 
 /// Relative keys under the OL Oxia prefix.
 pub mod kv {
-    pub const LED: &str = "led";
+    /// OL LedgerMeta prefix (`ledgers/{id}`).
+    pub const LEDGERS: &str = "ledgers";
     pub const ORPHAN: &str = "orphan";
     pub const NEXT_LEDGER_ID: &str = "next-ledger-id";
     /// Bookie→ledger index prefix under the OL root: `idx/by-bookie/{bookie}/{ledger}`.

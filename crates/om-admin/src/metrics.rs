@@ -137,6 +137,10 @@ pub mod broker {
     pub const LEASE_RENEW_FAIL: &str = "om_lease_renew_fail_total";
     pub const IDEMPOTENT_HIT: &str = "om_idempotent_hit_total";
     pub const ORPHAN_MARKED: &str = "om_orphan_marked_total";
+    /// Unreferenced OL ledgers observed by the full Index reconcile job.
+    pub const ORPHAN_PENDING: &str = "om_orphan_pending";
+    /// Index ledger ids with no OL LedgerMeta, from the same reconcile job.
+    pub const INDEX_LEDGER_MISSING_OL: &str = "om_index_ledger_missing_ol";
     pub const TRIM_DELETED: &str = "om_trim_deleted_total";
     pub const LEDGER_ROLLS: &str = "om_ledger_rolls_total";
     pub const BOOKIE_KNOWN: &str = "om_bookie_known";

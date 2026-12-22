@@ -8,3 +8,4 @@ tmp/
 # Process artifacts (see docs/README.md): keep local only
 docs/zh/usage/ops/records/
 docs/en/usage/ops/records/
+.orphan-diag

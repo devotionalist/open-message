@@ -5,13 +5,21 @@
 ## 原则
 
 - **禁止**抽样 Index 导出后直接删盘。  
-- 主路径：`MarkOrphan` → 全量对账 → OL GC。
+- 主路径：`MarkOrphan` → 全量 Index∪prep 对账 → OL GC（grace 默认 1h，leader 每 60s）。
+- 已挂链本与 `/om/prep/` 中的后继不得删。
 
-## 步骤
+## 自动路径
+
+1. 确认 AutoRecovery leader：`openledger_ar_auditor_leader == 1`。
+2. 看 leader 日志 `orphan GC tick`（`listed` / `reaped` / `skipped`）。
+3. Broker 日志 `orphan reconcile marked unreferenced ledgers`；首次成功后 `/metrics` 出现 `om_orphan_pending` 与 `om_index_ledger_missing_ol`。
+4. OPEN 且缺 `created_at_ms` 的 LedgerMeta 由对账先补时间戳，满 grace 后再 MarkOrphan。
+5. `oxia client list` 用无上界终点 `-e ''`，再按前缀过滤。浅终点如 `prefix~` 在 slash-aware 顺序下会得到空列表。
+
+## 手工按 topic 标记（仍可用）
 
 ```bash
 TOKEN=dev-token
-# 对疑似未挂链 ledger 候选做对账标记
 kubectl -n open-message exec broker-0 -- wget -qO- \
   --header="Authorization: Bearer $TOKEN" \
   --header="Content-Type: application/json" \
@@ -19,4 +27,4 @@ kubectl -n open-message exec broker-0 -- wget -qO- \
   http://127.0.0.1:8080/admin/v1/topics/public/default/demo/orphans/reconcile
 ```
 
-验证：响应 `marked`；`/metrics` 中 `om_orphan_marked_total` 增加；挂链 ledger 不会出现在 orphans。
+验证：响应 `marked`；挂链 ledger 不会出现在 orphans；grace 过后 `orphan/` 计数下降。

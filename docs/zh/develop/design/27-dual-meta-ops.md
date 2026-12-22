@@ -26,11 +26,11 @@ OM Metadata（Ownership / Index / Cursor / Node）与 OL Metadata（LedgerMeta /
 | 检查 | 指标 / 动作 |
 |---|---|
 | Index 中每个 `ledgerId` 在 OL 有 Meta | `index_ledger_missing_ol`；告警；禁止 trim 误伤 |
-| OL 有 Meta 但 Index 无引用且超 grace | 走 [22](./22-orphan-gc.md) MarkOrphan/对账删 |
+| OL 有 Meta 但 Index 与 prep 均无引用且超 grace | 走 [22](./22-orphan-gc.md) MarkOrphan/对账删 |
 | Index.`openLedgerId` 在 OL 非 OPEN/IN_RECOVERY | Owner 触发 Create+Cas 或 Recover 补偿 |
 | `openStateHint` ≠ OL state | 仅指标；权威永远是 OL |
 
-导出 Index 引用集必须 **全量同世代**（禁止抽样当删除依据）。
+导出引用集必须是 **全量 Index ∪ 全量 prep**，同世代二次确认（禁止抽样当删除依据）。
 
 ## 3. 分面故障（runbook + chaos）
 
@@ -45,7 +45,8 @@ Chaos 场景建议：OM-only / OL-only / 双挂（落 `test/chaos`，对照 [31]
 ## 4. 部署策略
 
 - 允许同 Oxia 集群、**必须** key 前缀隔离（`/om/` vs `/open-ledger/`）。  
-- 版本与扩容：**耦合变更窗口**（先扩容 Meta 后端，再滚 Broker / openledgerd）。  
+- LedgerMeta 只使用 `/open-ledger/ledgers/{id}`。Broker 与 OL 只读写这一套键。  
+- 版本与扩容：**耦合变更窗口**（先扩容 Meta 后端，再滚 Broker / openledgerd）。
 - 禁止「只备份其中一套 Meta」当完整灾难恢复。
 
 ## 5. 验收

@@ -39,6 +39,8 @@ pub mod fail {
     pub const PARTITION_SHRINK: &str = "partition shrink not allowed";
     /// [`Broker::ensure_physical_topic`] called with a non-physical leaf.
     pub const NOT_PHYSICAL: &str = "ensure physical topic requires partition leaf";
+    /// Attach refused because OL already MarkOrphaned this ledger (design 22).
+    pub const ORPHAN_ATTACH: &str = "refuse attach of orphan-marked ledger";
 }
 
 /// Topic / bundle defaults.
@@ -109,6 +111,10 @@ pub mod env {
     pub const E1_LOSS_POLICY: &str = "OM_E1_LOSS_POLICY";
     /// Seconds to wait for the original E=1 bookie before marking the ledger lost (`0` = never).
     pub const E1_LOST_AFTER_SECS: &str = "OM_E1_LOST_AFTER_SECS";
+    /// Seconds between full Index orphan reconcile passes (default 60).
+    pub const ORPHAN_RECONCILE_SECS: &str = "OM_ORPHAN_RECONCILE_SECS";
+    /// Grace before unreferenced OL ledgers may be MarkOrphaned (default 1h).
+    pub const ORPHAN_RECONCILE_GRACE_MS: &str = "OM_ORPHAN_RECONCILE_GRACE_MS";
     pub const DEFAULT_ADVERTISE_SUFFIX: &str = ":6650";
     pub const PERSIST_IDEM_TRUE: &str = "true";
     pub const PERSIST_IDEM_ONE: &str = "1";

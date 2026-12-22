@@ -171,7 +171,7 @@ Broker Admin 仍在 `ADMIN_ADDR`（`:8080`）。指标口与 Admin 同进程、�
 
 租户 / namespace / topic 维度走单独 scrape：`GET /metrics/topics`，label 为 `tenant`、`namespace`、`topic`（不含 `ledgerId` / `subscription`）。每 Broker 报本机见过的 topic，以及本机仍持有 Ownership 但已卸载的 topic（积压来自 durable cursor，避免 unload 后 ns/tenant `backlog_messages` 掉成 0）。Grafana 按 label 求和。该 scrape job 必须 `honor_labels`，否则 K8s 附加的 `namespace` 会盖掉 OM namespace。Admin JSON 补齐吞吐、`backlogMessages`、cursor：`omctl topics stats`（逻辑名汇总物理分区）、`omctl namespaces stats`、`omctl tenants stats`。`/metrics/topics` 另报 `om_topic_backlog_messages`、ns/tenant consume bytes，以及每 topic 的 ledger 链长 / CLOSED 数 / OPEN id / OPEN LAC / OPEN 条数（`om_topic_ledgers`、`om_topic_closed_ledgers`、`om_topic_open_ledger_id`、`om_topic_open_lac`、`om_topic_open_entries`；ns/tenant 合计 `om_ns_ledgers` / `om_tenant_ledgers`）。OPEN id 是 gauge 的值。全量 `ledgerId` 列表与 `subscription` 仍只在 Admin 按需查询。
 
-对账 gauge（`om_index_ledger_missing_ol`、`om_orphan_pending`）等对账任务落地后再由该任务暴露；Broker **不得**用 0 冒充。underreplicated 刮 OL，不在 Broker 重做一套。
+对账 gauge（`om_index_ledger_missing_ol`、`om_orphan_pending`）由全量对账任务在首次成功后暴露；Broker **不得**用 0 冒充。underreplicated 刮 OL，不在 Broker 重做一套。
 
 实现名以 `crates/om-admin` 的 Prometheus 常量为准（如 `om_produce_requests_total`、`om_failover_duration_seconds`、`om_proxy_connections`）。已落地全量系列、看板与告警目录见 [observability.md](../../usage/ops/observability.md)。
 

@@ -15,6 +15,7 @@ mod ns_policy;
 mod ownership;
 mod oxia_store;
 mod partition;
+mod prepared;
 mod schema;
 mod tenant;
 mod types;
@@ -39,6 +40,7 @@ pub use ns_policy::*;
 pub use ownership::*;
 pub use oxia_store::{OxiaKv, OxiaStore};
 pub use partition::*;
+pub use prepared::*;
 pub use schema::*;
 pub use tenant::*;
 pub use types::*;
@@ -88,6 +90,26 @@ pub trait RawStore: Send + Sync {
     ///
     /// Steps: scan keys with the given prefix → return logical key strings.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Scan keys and values under `prefix`.
+    ///
+    /// Purpose: full Index / prepared reconcile must finish quickly enough that
+    /// two snapshots can match on a live cluster.
+    ///
+    /// Steps: default lists keys then `get`s each; backends that can range-scan
+    /// values override this. Missing keys are skipped. Any other error fails
+    /// the scan so callers cannot treat a partial listing as complete.
+    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>, u64)>> {
+        let keys = self.list_prefix(prefix).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            match self.get(&key).await {
+                Ok((value, version)) => out.push((key, value, version)),
+                Err(Error::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Injectable clock for lease expiry (tests may freeze time).

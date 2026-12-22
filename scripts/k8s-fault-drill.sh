@@ -11,9 +11,9 @@ REPORT_DIR="${FAULT_DRILL_OUT:-$ROOT/tmp/ops-records}"
 REPORT="${REPORT_DIR}/fault-drill-$(date +%Y-%m-%d).md"
 PF_LOG=/tmp/faultdrill-pf.log
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
-# Local oxia CLI + OL LedgerMeta key (deployed oxia image / om_ol::kv::LED).
+# Local oxia CLI + OL LedgerMeta key (deployed oxia image / om_ol::kv::LEDGERS).
 OXIA_BIN=/oxia/bin/oxia
-OL_LED_PREFIX=/open-ledger/led
+OL_LED_PREFIX=/open-ledger/ledgers
 OM_IDX_PREFIX=/om/idx
 PARTITION_INFIX=-partition-
 mkdir -p "$REPORT_DIR"

@@ -83,4 +83,13 @@ impl RawStore for MemoryStore {
             .cloned()
             .collect())
     }
+
+    /// Steps: lock → filter prefix → clone key, value, and version.
+    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>, u64)>> {
+        let g = self.data.lock();
+        Ok(g.iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, e)| (k.clone(), e.value.clone(), e.version))
+            .collect())
+    }
 }

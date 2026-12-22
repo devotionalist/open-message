@@ -101,7 +101,7 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 | `GET .../ledgers/orphans` | **已实现**（OL MarkOrphan 列表） |
 | `POST .../ledgers/{id}/delete` | **已实现**（`?confirm=delete`；经 OL Client Delete，禁扫盘） |
 
-跨机 Load / 自动 orphan 对账仍属后续里程碑。自动 trim 调度见 [41](./41-trim.md)。
+跨机 Load 仍属后续。Broker 启动后周期做全量 Index∪prep 对账并 MarkOrphan 超 grace 且无引用的 OL 本；Admin 按 topic 的 candidate reconcile 仍保留。自动 trim 调度见 [41](./41-trim.md)。
 
 ---
 

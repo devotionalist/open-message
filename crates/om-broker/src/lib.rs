@@ -16,6 +16,7 @@ mod loadmgr;
 mod managed;
 mod meta_store;
 mod metrics;
+mod orphan_reconcile;
 mod quota;
 mod server;
 mod topic;
@@ -74,6 +75,10 @@ pub struct Config {
     pub rebalance_cooldown: Duration,
     /// E=1 continue-service policy (default on; `E > 1` unchanged).
     pub e1_loss: E1LossPolicy,
+    /// Full Index orphan reconcile period.
+    pub orphan_reconcile_every: Duration,
+    /// Aging window before unreferenced OL ledgers may be MarkOrphaned.
+    pub orphan_reconcile_grace_ms: u64,
 }
 
 impl Default for Config {
@@ -100,6 +105,10 @@ impl Default for Config {
             max_bundles_per_broker: 32,
             rebalance_cooldown: Duration::from_secs(30),
             e1_loss: E1LossPolicy::default(),
+            orphan_reconcile_every: Duration::from_secs(
+                crate::orphan_reconcile::DEFAULT_RECONCILE_SECS,
+            ),
+            orphan_reconcile_grace_ms: crate::orphan_reconcile::DEFAULT_RECONCILE_GRACE_MS,
         }
     }
 }
@@ -217,6 +226,12 @@ pub fn env_config() -> Config {
     }
     if let Some(secs) = env_parse::<u64>(env::E1_LOST_AFTER_SECS) {
         c.e1_loss.lost_after = Duration::from_secs(secs);
+    }
+    if let Some(secs) = env_parse::<u64>(env::ORPHAN_RECONCILE_SECS) {
+        c.orphan_reconcile_every = Duration::from_secs(secs.max(1));
+    }
+    if let Some(ms) = env_parse::<u64>(env::ORPHAN_RECONCILE_GRACE_MS) {
+        c.orphan_reconcile_grace_ms = ms;
     }
     c
 }

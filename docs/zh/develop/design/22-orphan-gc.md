@@ -40,7 +40,7 @@
 1. **禁止**以「抽样 / 部分 shard 导出」的引用集做差集删除。  
 2. **默认禁止**把 orphan **挂回** Index；新主发现旧 OPEN 已 CLOSED 时 **一律 Create L_new** 再 Cas Index。  
 3. 删除路径优先认 **`MarkOrphan`**（写路径产生的确定性信号）。  
-4. 对账删除（无 MarkOrphan 的残留）仅允许：`R = 全量 Index 快照（带 routingEpoch / 导出世代）`，`orphan = 候选 \ R`，且 **二次全量确认** 同一世代；任一代不一致则中止。  
+4. 对账删除（无 MarkOrphan 的残留）仅允许：`R = 全量 Index 快照 ∪ 全量 prep 后继快照`，`orphan = 候选 \ R`，且 **二次全量确认** 同一世代；两次快照不一致则立即重试，三次仍不一致才中止。禁止抽样。Index / prep 全量必须一次 range 带回 value，不得逐 key get，否则扫描窗口过长，活集群上两次快照几乎总会不一致。预创建后继不在 Index 上，必须计入 `R`，否则会误标仍由 Owner 持有的后继。
 5. GC 与任何「挂回」若保留为运维例外：须先 CAS OL Meta `claimedByTopic`，GC 只删 `orphanMarked && !claimed`（默认实现可不提供挂回）。
 
 ## 4. 判定流程
@@ -56,6 +56,8 @@ B. 对账路径（收 MarkOrphan 遗漏）
    4. 二次同世代确认仍无引用
    5. CAS OL Meta orphanMarked=true（若尚未）→ 再走 A
 ```
+
+OPEN 且缺 `createdAtMs` 时不得立刻 MarkOrphan（年龄未知，可能仍在挂链窗口）。对账先 CAS 补上 `createdAtMs=now`，满 grace 且二次全量仍无引用后再 MarkOrphan。CLOSED 且缺时间戳按已过 grace 处理。当前 Create 路径会写 `createdAtMs`；缺戳记的 OPEN 本是历史残留。
 
 **禁止**：仅因「某 Broker 本地不知该 id」就删。
 
@@ -78,7 +80,7 @@ B. 对账路径（收 MarkOrphan 遗漏）
 | 阶段 | 交付 |
 |---|---|
 | M1 | Admin MarkOrphan / 按 id Delete；演练 |
-| M2 | 自动：MarkOrphan 主路径 + 全量对账路径；指标 `orphan_pending` / `orphan_deleted` |
+| M2 | 自动：MarkOrphan 主路径 + 全量对账路径；指标 `orphan_pending` / `index_ledger_missing_ol`。对账任务首次成功前 Broker **不得**输出这两项的假 0 |
 | M3 | 与 Offload / trim 联动 |
 
 ## 8. 验收

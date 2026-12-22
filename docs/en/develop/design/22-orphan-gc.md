@@ -40,7 +40,7 @@ Root cause is almost always **cross-system non-atomicity**: pre-create or roll C
 1. **Ban** using “sampled / partial shard export” reference sets for set-diff delete.  
 2. **By default ban** re-attaching orphan **back** into Index; when new owner finds old OPEN already CLOSED, **always Create L_new** then Cas Index.  
 3. Delete path prefers recognizing **`MarkOrphan`** (deterministic signal from write path).  
-4. Reconciliation delete (residue without MarkOrphan) only allowed when: `R = full Index snapshot (with routingEpoch / export generation)`, `orphan = candidates \ R`, and **second full confirmation** of same generation; any generation mismatch aborts.  
+4. Reconciliation delete (residue without MarkOrphan) only allowed when: `R = full Index snapshot ∪ full prepared-successor snapshot`, `orphan = candidates \ R`, and **second full confirmation** of same generation; mismatched snapshots retry immediately and abort only after three mismatches. Sampling is banned. Full Index / prepared listing must return values in one range scan, not a get per key, otherwise the scan window is long enough that two snapshots almost always differ on a live cluster. A prepared successor is off Index and must be in `R`, otherwise reconcile would mark a successor the Owner still holds.
 5. If GC and any “re-attach” remain as ops exceptions: must first CAS OL Meta `claimedByTopic`; GC only deletes `orphanMarked && !claimed` (default impl may not provide re-attach).
 
 ## 4. Judgment flow
@@ -56,6 +56,8 @@ B. Reconciliation path (catch MarkOrphan misses)
    4. Second same-gen confirm still unreferenced
    5. CAS OL Meta orphanMarked=true (if not yet) → then A
 ```
+
+An OPEN ledger missing `createdAtMs` must not be MarkOrphaned immediately (age unknown; it may still be inside the attach window). Reconcile first CAS-fills `createdAtMs=now`, then MarkOrphans only after grace and a second full snapshot still shows no reference. CLOSED rows missing a timestamp are treated as past grace. Current Create writes `createdAtMs`; OPEN rows without a stamp are historical leftovers.
 
 **Banned**: delete just because “some Broker locally does not know that id.”
 
@@ -78,7 +80,7 @@ Reconciliation aging needs timestamps: OL `LedgerMeta` should have `createdAt` (
 | Phase | Deliverable |
 |---|---|
 | M1 | Admin MarkOrphan / Delete by id; drills |
-| M2 | Auto: MarkOrphan primary path + full reconciliation path; metrics `orphan_pending` / `orphan_deleted` |
+| M2 | Auto: MarkOrphan primary path + full reconciliation path; metrics `orphan_pending` / `index_ledger_missing_ol`. Until the first successful reconcile pass, Broker **must not** emit fake zeros for those series |
 | M3 | Coordinate with Offload / trim |
 
 ## 8. Acceptance

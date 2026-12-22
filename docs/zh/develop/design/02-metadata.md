@@ -29,7 +29,7 @@
 | **RoutingTable** | `meta/routing` | `epoch`；`numShards`；`shards[]` | 协调分片 / 固定配置片 |
 | **BookieCreateCapacity** | `meta/bookie-create` | `writableHighwater`（Create 准入高水位，[07 §4.1](./07-multitenancy.md)） | 单 key |
 
-**不在本仓**：`led/{ledgerId}` LedgerMeta、bookie registry、underreplicated 队列 → **open-ledger Metadata**。
+**不在本仓**：`ledgers/{ledgerId}` LedgerMeta、bookie registry、underreplicated 队列 → **open-ledger Metadata**。
 
 路由：`shardId = hash(partitionKey) mod N` 或 consistent hash；节点缓存 `routingEpoch`，遇 `ErrWrongShard` 拉新表。
 
@@ -190,7 +190,7 @@ flowchart LR
 | 单 CAS 同时改「关旧本 + 挂新本」 | 只在 **LedgerMeta 与 Index 同一套 KV** 时可能；现已拆成 open-ledger Meta + 本仓 Index，**无法跨系统原子** |
 | **预创建 → 挂链切写 → 旧本排空后 Close + 补偿** | **已定**：正确性靠「Index 为逻辑真相、未挂链 ledger 可 GC」；Create 与 Close 都不堵新写入 |
 
-**预先创建（已定）**：Owner 在当前 OPEN 本仍可写时，后台 `OL.Create` 下一本后继。后继 **不**写入 Index，也 **不**接受 Append。禁止把 Create 放到写路径上才做。
+**预先创建（已定）**：Owner 在当前 OPEN 本仍可写时，后台 `OL.Create` 下一本后继。后继 **不**写入 Index，也 **不**接受 Append。禁止把 Create 放到写路径上才做。Idle topic（OPEN 尚无 entry）**不**预创建，避免每 topic 常驻一本未挂链后继。Owner 把当前后继 id 发布到 `/om/prep/{tenant}/{ns}/{topic}`，供全量对账当作活引用；挂链或 Unload 后删除该键。
 
 **正常路径（优雅滚本）**
 

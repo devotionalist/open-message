@@ -323,7 +323,7 @@ Prometheus `up` reports whether scrape succeeded.
 
 ## 10. Explicitly absent
 
-Until the reconcile job lands, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`. Broker must not emit `0` as a stand-in.  
+Until the first successful full reconcile pass, there is **no** scrape series for `om_index_ledger_missing_ol` / `om_orphan_pending`. Broker must not emit `0` as a stand-in. After that pass the job writes the real counts.  
 The `ledgerId` list and `subscription` detail stay on Admin. `/metrics/topics` reports per-topic chain length, OPEN id, and OPEN LAC, and does not use `ledgerId` as a label. Default `/metrics` still has no topic labels.
 
 ## 11. Logs / tracing

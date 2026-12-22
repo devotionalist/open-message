@@ -29,7 +29,7 @@ Every record also has a common envelope field **`version` (Cas monotonic +1)**; 
 | **RoutingTable** | `meta/routing` | `epoch`; `numShards`; `shards[]` | coordinator shard / fixed config shard |
 | **BookieCreateCapacity** | `meta/bookie-create` | `writableHighwater` (Create-admission high-water, [07 §4.1](./07-multitenancy.md)) | single key |
 
-**Not in this repo**: `led/{ledgerId}` LedgerMeta, bookie registry, underreplicated queue → **open-ledger Metadata**.
+**Not in this repo**: `ledgers/{ledgerId}` LedgerMeta, bookie registry, underreplicated queue → **open-ledger Metadata**.
 
 Routing: `shardId = hash(partitionKey) mod N` or consistent hash; nodes cache `routingEpoch`, refresh table on `ErrWrongShard`.
 
@@ -183,7 +183,7 @@ flowchart LR
 | Single CAS updates “close old + attach new” together | Only possible when **LedgerMeta and Index share one KV**; now split into open-ledger Meta + this repo’s Index → **cannot be atomic across systems** |
 | **Pre-create → attach/switch writes → drain then Close old + compensation** | **Decided**: correctness via “Index is logical truth; unattached ledgers can be GC’d”; neither Create nor Close stalls new writes |
 
-**Pre-create (decided)**: while the current OPEN ledger is still writable, the Owner background-`OL.Create`s the successor. The successor is **not** written to Index and does **not** accept Append. Create must not run on the write path.
+**Pre-create (decided)**: while the current OPEN ledger is still writable, the Owner background-`OL.Create`s the successor. The successor is **not** written to Index and does **not** accept Append. Create must not run on the write path. An idle topic whose OPEN ledger still has no entries does **not** pre-create, so each topic does not hold an unused unattached successor. The Owner publishes the current successor id at `/om/prep/{tenant}/{ns}/{topic}` so full reconcile treats it as a live reference; attach or unload deletes that key.
 
 **Happy path (graceful roll)**
 

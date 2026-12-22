@@ -1,4 +1,4 @@
-//! Native Oxia [`RawStore`] via [`oxia-client`](https://github.com/oxia-db/oxia-client-rust) 0.2.
+//! Native Oxia [`RawStore`] via [`oxia-client`](https://github.com/oxia-db/oxia-client-rust) 0.3.
 //!
 //! The client is single-threaded (compio). Calls from Tokio go through a channel
 //! to a dedicated bridge thread, same pattern as open-ledger's OxiaCoord.
@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use oxia::{OxiaClient, OxiaError};
 
 use crate::{Error, RawStore, Result};
@@ -216,6 +217,31 @@ impl RawStore for OxiaStore {
         .await
         .map_err(|e| Error::Other(e.into()))?
     }
+
+    /// Scan keys and values under `prefix` in one unbounded range.
+    ///
+    /// Steps:
+    /// 1. Range-scan from `full(prefix)` with an unbounded end.
+    /// 2. Keep rows whose key still starts with the full prefix.
+    /// 3. Strip the store prefix and return logical key, value, and version.
+    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>, u64)>> {
+        let s = self.clone();
+        let min = self.full(prefix);
+        let strip = self.prefix.clone();
+        tokio::task::spawn_blocking(move || {
+            let rows = s.kv.range_sync(&min, "")?;
+            Ok(rows
+                .into_iter()
+                .filter(|(k, _, _)| k.starts_with(&min))
+                .filter_map(|(k, v, ver)| {
+                    k.strip_prefix(&strip)
+                        .map(|logical| (logical.to_string(), v, ver))
+                })
+                .collect())
+        })
+        .await
+        .map_err(|e| Error::Other(e.into()))?
+    }
 }
 
 /// Map Oxia client errors onto metadata [`Error`].
@@ -244,6 +270,34 @@ mod tests {
 /// True when an Oxia error means the client session is gone and must be rebuilt.
 fn session_dead(err: &Error) -> bool {
     err.to_string().to_ascii_lowercase().contains("session")
+}
+
+/// Collect a range scan via stream so large prefixes are not bound by the 30s
+/// `.await` collect timeout (full Index / LedgerMeta reconcile).
+///
+/// Steps:
+/// 1. Open `range_scan(min, max).stream()`.
+/// 2. Pull every record; map key/value/version.
+/// 3. Map Oxia errors through [`map_err`].
+async fn collect_range_scan(
+    client: &OxiaClient,
+    min: String,
+    max: String,
+) -> Result<Vec<(String, Vec<u8>, u64)>> {
+    let mut stream = client
+        .range_scan(min, max)
+        .stream()
+        .await
+        .map_err(map_err)?;
+    let mut out = Vec::new();
+    while let Some(r) = stream.try_next().await.map_err(map_err)? {
+        out.push((
+            r.key,
+            r.value.unwrap_or_default().to_vec(),
+            r.version.version_id.max(0) as u64,
+        ));
+    }
+    Ok(out)
 }
 
 /// Reconnect `OxiaClient` after session death. Retries until success.
@@ -348,38 +402,10 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                     let _ = resp.send(out);
                 }
                 Req::Range { min, max, resp } => {
-                    let mut out = client
-                        .range_scan(min.clone(), max.clone())
-                        .await
-                        .map(|recs| {
-                            recs.into_iter()
-                                .map(|r| {
-                                    (
-                                        r.key,
-                                        r.value.unwrap_or_default().to_vec(),
-                                        r.version.version_id.max(0) as u64,
-                                    )
-                                })
-                                .collect()
-                        })
-                        .map_err(map_err);
+                    let mut out = collect_range_scan(&client, min.clone(), max.clone()).await;
                     if out.as_ref().err().is_some_and(session_dead) {
                         client = reconnect_client(&addr).await;
-                        out = client
-                            .range_scan(min, max)
-                            .await
-                            .map(|recs| {
-                                recs.into_iter()
-                                    .map(|r| {
-                                        (
-                                            r.key,
-                                            r.value.unwrap_or_default().to_vec(),
-                                            r.version.version_id.max(0) as u64,
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .map_err(map_err);
+                        out = collect_range_scan(&client, min, max).await;
                     }
                     let _ = resp.send(out);
                 }

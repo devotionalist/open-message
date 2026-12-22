@@ -323,7 +323,7 @@ Prometheus 自身序列 `up` 表示 scrape 是否成功。
 
 ## 10. 明确不导出
 
-对账任务落地前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。Broker 不得用 0 冒充。  
+全量对账首次成功前，**没有** `om_index_ledger_missing_ol` / `om_orphan_pending` scrape 系列。Broker 不得用 0 冒充。首次成功后由对账任务写入真实计数。  
 `ledgerId` 列表与 `subscription` 明细走 Admin。`/metrics/topics` 只报每 topic 的链长、OPEN id 与 OPEN LAC，不把 `ledgerId` 做成 label。默认 `/metrics` 仍不含 topic label。
 
 ## 11. 日志 / 追踪

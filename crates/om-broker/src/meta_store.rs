@@ -77,6 +77,17 @@ impl RawStore for MeteredRawStore {
             .observe_meta(meta_op::LIST, start.elapsed(), out.as_ref().err());
         out
     }
+
+    /// Time one Meta prefix value scan and record success or a classified error.
+    ///
+    /// Steps: same observe path as [`Self::list_prefix`] with `op="list"`.
+    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>, u64)>> {
+        let start = Instant::now();
+        let out = self.inner.scan_prefix(prefix).await;
+        self.metrics
+            .observe_meta(meta_op::LIST, start.elapsed(), out.as_ref().err());
+        out
+    }
 }
 
 /// Map a metadata error onto a scrape `code`, or `None` when the miss is expected.

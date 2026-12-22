@@ -11,7 +11,7 @@ use prometheus::{
     Counter, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
     Opts, Registry, TextEncoder,
 };
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Latency buckets covering sub-millisecond produce through multi-second failover.
@@ -147,6 +147,10 @@ pub struct BrokerMetrics {
     last_cursor_cas: AtomicU64,
     last_tokio_busy_us: AtomicU64,
     last_tokio_park: AtomicU64,
+    orphan_pending: IntGauge,
+    index_ledger_missing_ol: IntGauge,
+    /// False until the first successful full reconcile; scrape must omit the gauges.
+    reconcile_published: AtomicBool,
 }
 
 impl BrokerMetrics {
@@ -433,6 +437,17 @@ impl BrokerMetrics {
             last_cursor_cas: AtomicU64::new(0),
             last_tokio_busy_us: AtomicU64::new(0),
             last_tokio_park: AtomicU64::new(0),
+            orphan_pending: IntGauge::new(
+                names::ORPHAN_PENDING,
+                "Unreferenced OL ledgers from the full Index reconcile job",
+            )
+            .expect("orphan_pending"),
+            index_ledger_missing_ol: IntGauge::new(
+                names::INDEX_LEDGER_MISSING_OL,
+                "Index ledger ids missing OL meta from the full reconcile job",
+            )
+            .expect("index_ledger_missing_ol"),
+            reconcile_published: AtomicBool::new(false),
         };
         m.up.set(1);
         register(&registry, &m);
@@ -882,6 +897,24 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
 /// Purpose: Keep JSON `stats` counters and Prometheus series in lockstep for
 /// orphan/trim/roll events that already increment Broker atomics.
 impl BrokerMetrics {
+    /// Purpose: Publish reconcile gauges after a successful full Index scan.
+    ///
+    /// Steps: store pending / missing counts, then mark the job as published so
+    /// the next scrape emits the series. Do not call this with fake zeros before
+    /// the job has run.
+    pub fn publish_reconcile(&self, orphan_pending: i64, index_ledger_missing_ol: i64) {
+        self.orphan_pending.set(orphan_pending);
+        self.index_ledger_missing_ol.set(index_ledger_missing_ol);
+        if !self.reconcile_published.swap(true, Ordering::Relaxed) {
+            let _ = self
+                .registry
+                .register(Box::new(self.orphan_pending.clone()));
+            let _ = self
+                .registry
+                .register(Box::new(self.index_ledger_missing_ol.clone()));
+        }
+    }
+
     /// Mirror the Broker `orphan_marked` atomic onto Prometheus after a scrape snapshot.
     pub fn sync_orphan_marked(&self, total: u64) {
         let current = self.orphan_marked.get();
@@ -976,8 +1009,8 @@ mod tests {
             labels::CODE,
             err::QUOTA_EXCEEDED
         )));
-        assert!(!text.contains("om_index_ledger_missing_ol"));
-        assert!(!text.contains("om_orphan_pending"));
+        assert!(!text.contains(names::INDEX_LEDGER_MISSING_OL));
+        assert!(!text.contains(names::ORPHAN_PENDING));
         assert!(text.contains(names::TOKIO_WORKERS), "{text}");
         assert!(text.contains(names::TOKIO_LIVE_TASKS), "{text}");
     }

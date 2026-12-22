@@ -675,6 +675,22 @@ impl RemoteOl {
         self.inner.metas.mark_orphan(ledger_id).map_err(map_err)
     }
 
+    /// Stamp `created_at_ms` when LedgerMeta has no create time.
+    ///
+    /// Steps: blocking [`OxiaLedgerMetaStore::stamp_created_at_if_missing`].
+    /// Does not MarkOrphan. Used by full Index reconcile so OPEN rows with
+    /// unknown age can start the grace clock.
+    pub async fn stamp_created_at_if_missing(&self, ledger_id: u64) -> Result<u64> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            inner
+                .metas
+                .stamp_created_at_if_missing(ledger_id)
+                .map_err(map_err)
+        })
+        .await
+    }
+
     /// Orphan check: local set first, then Oxia.
     ///
     /// Steps:
@@ -693,6 +709,14 @@ impl RemoteOl {
     pub async fn list_orphans(&self) -> Result<Vec<u64>> {
         let inner = Arc::clone(&self.inner);
         blocking(move || inner.metas.list_orphans().map_err(map_err)).await
+    }
+
+    /// Full LedgerMeta aging scan for orphan reconcile.
+    ///
+    /// Steps: blocking [`OxiaLedgerMetaStore::list_ledger_gc_views`].
+    pub async fn list_ledger_gc_views(&self) -> Result<Vec<crate::LedgerGcView>> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.metas.list_ledger_gc_views().map_err(map_err)).await
     }
 
     /// Force-delete: fence/close → bookie delete_ledger → drop Oxia meta/orphan.
