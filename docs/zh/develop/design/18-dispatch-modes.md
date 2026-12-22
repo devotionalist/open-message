@@ -69,6 +69,7 @@ flowchart TB
 | Ack | **Cumulative**（可个别实现成对最新位点 cumulative） |
 | 位点 | 单 cursor；markDelete 前移 |
 | 故障 | Consumer 断 → 等重连；Broker 切主 → 新主从 CursorStore 续 |
+| ackTimeout | 未确认超过 `OM_ACK_TIMEOUT_MS`：停推，从累计 mark **按序**重投给**同一**消费者；不要求新的 Flow；不是 Ack |
 
 适用：严格单活处理、简单流水线。
 
@@ -81,6 +82,7 @@ flowchart TB
 | 顺序 | 与 Exclusive 相同（全局有序） |
 | Ack | Cumulative |
 | 故障 | Active 断 → 选下一 standby，从同一 cursor 续；未 ack 重投 |
+| ackTimeout | 与 Exclusive 相同：按序重投给**当前 active**；处理超时**不**切 standby |
 
 适用：有序 + 消费端 HA。
 
@@ -102,7 +104,7 @@ stateDiagram-v2
 | 顺序 | **无全局顺序**；同消息只给一个 Consumer |
 | Ack | **Individual**（必须）；禁止 cumulative |
 | 位点 | 单 cursor：`markDelete` + `individualAcks` 空洞；连续前缀合并 |
-| 重投 | Nack / ackTimeout → 可给**另一** Consumer |
+| 重投 | Nack / ackTimeout → 可给**另一** Consumer（单条） |
 | 故障 | Consumer 断 → 其未 ack 进入 pending 重投队列 |
 
 适用：任务队列、水平扩消费能力。
@@ -188,7 +190,7 @@ loop:
 | Cumulative ack | 支持 | **禁止** |
 | Individual ack | 可选（实现可只 cumulative） | **必须** |
 | Nack | 可致乱序（有序模式慎用） | 进入 redelivery |
-| ackTimeout | 未确认重投 | 同左 |
+| ackTimeout | 从累计 mark 按序重投给同一消费者 / 当前 active；**不**当 Ack，**不**因超时切 Failover | 单条重投，可给另一 Consumer |
 | DLQ / Retry letter | **默认关闭**。消费端显式开启后，由 **客户端 SDK** 在重投超过 `maxRedeliverCount` 时把原消息写入事先创建的 DLQ topic，再 Ack 原订阅。Broker **不**自动建 DLQ topic、**不**在 Nack 超限时写死信 | 同左 |
 
 ### 5.1 客户端 DLQ（已定）
@@ -234,6 +236,7 @@ loop:
 | Consumer 断（Shared） | 未 ack → redelivery 给他人 |
 | Consumer 断（Key_Shared） | 其 key 范围改派；先等未确认或超时 |
 | Active 断（Failover） | 切 standby，同 cursor |
+| ackTimeout（Exclusive / Failover） | 从累计 mark 按序重投给同一消费者 / 当前 active；不切 standby |
 | Broker 切主 | 新主重建 Dispatcher；从 CursorStore 恢复；inflight 全重投（at-least-once） |
 | 慢消费者 | permits=0 不再派；Shared 不影响他人 |
 
@@ -260,6 +263,7 @@ loop:
 - Subscribe：`ensure_cursor` 从 CursorStore 恢复 / 按 `initialPosition`（Earliest|Latest）创建；`seed_read_head(markDelete)`。
 - Produce：`poke` 该 topic 下 **全部** subscription dispatcher。
 - Dispatcher 对托管账本做有界预取（默认 32 条，`OM_DISPATCH_PREFETCH`），与 Produce pipeline 对称，避免每条消息串行等一次 Bookie Read RTT。
+- **ackTimeout**（`OM_ACK_TIMEOUT_MS`，默认 30000；`0` 关闭）：Shared / Key_Shared 对超时未确认 entry 单条重投；Exclusive / Failover 把读头回绕到内存累计 mark，按日志顺序重投给同一消费者或当前 active。有序重投不要求新的 Flow（首次投递已扣 permits）。超时不是确认，Failover 不因处理超时切主。
 - OL 读走异步 `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。
 - Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
 - DLQ：Broker 只累计并回传 `redelivery`；写 DLQ / Ack 原消息由开启了 DLQ 的 SDK 完成。详见 §5.1。

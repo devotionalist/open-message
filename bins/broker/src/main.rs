@@ -16,6 +16,7 @@
 //!   PERSIST_IDEM             persist idempotency keys (`1`/`true`)
 //!   OM_ROLL_MAX_ENTRIES      size roll (default 100000; `0` disables)
 //!   ROLL_EVERY               time roll seconds (`0` / unset disables)
+//!   OM_ACK_TIMEOUT_MS        unacked redelivery timeout (default 30000; `0` disables)
 //!   RUST_LOG                 tracing filter
 //!   OM_TOKIO_CONSOLE         `1` serves tokio-console (default off)
 //!   OM_TOKIO_CONSOLE_ADDR    tokio-console listen (default `127.0.0.1:6669`)

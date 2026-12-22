@@ -45,7 +45,8 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 ### 3.2 Failover (M2)
 
 - Multiple Consumers on the same sub; Broker picks active (connect order/priority).  
-- Active dies → another instance takes over; still one cursor.
+- Active dies → another instance takes over; still one cursor.  
+- ackTimeout: after unacked timeout, replay in order from the cumulative mark to the current active; do not switch standby ([18](./18-dispatch-modes.md)).
 
 ### 3.3 Shared / Key_Shared (M3)
 

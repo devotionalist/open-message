@@ -45,7 +45,8 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 ### 3.2 Failover（M2）
 
 - 多 Consumer 挂同一 sub；Broker 选 active（连接序/优先级）。  
-- Active 挂 → 另一实例接管；cursor 仍是一份。
+- Active 挂 → 另一实例接管；cursor 仍是一份。  
+- ackTimeout：未确认超时后从累计 mark 按序重投给当前 active，不切 standby（[18](./18-dispatch-modes.md)）。
 
 ### 3.3 Shared / Key_Shared（M3）
 

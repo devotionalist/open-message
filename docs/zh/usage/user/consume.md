@@ -53,7 +53,7 @@ Subscribe(topic, subscription, mode, initialPosition)
 | Ack | 确认处理完成；位点可前移 / 记入 individual 集合 |
 | 未 Ack 断连 | 消息可对其他消费者重投（Shared）或对同一 cursor 重投（Exclusive/Failover） |
 | Nack | Broker 入重投队列并增加 `redelivery`；**默认一直重投** |
-| ackTimeout | SDK 侧超时后发 Nack；Broker 以 Nack 路径重投 |
+| ackTimeout | 超过 Broker `OM_ACK_TIMEOUT_MS` 仍未 Ack：Shared / Key_Shared 单条重投；Exclusive / Failover 从累计位点按序重投给同一消费者或当前 active。超时不是确认成功 |
 
 ## 4.1 死信队列（DLQ）
 

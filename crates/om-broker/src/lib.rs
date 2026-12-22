@@ -79,6 +79,9 @@ pub struct Config {
     pub orphan_reconcile_every: Duration,
     /// Aging window before unreferenced OL ledgers may be MarkOrphaned.
     pub orphan_reconcile_grace_ms: u64,
+    /// Unacked delivery timeout (`None` disables). Exclusive/Failover rewind to the
+    /// cumulative mark; Shared/Key_Shared redeliver the timed-out entry.
+    pub ack_timeout: Option<Duration>,
 }
 
 impl Default for Config {
@@ -109,6 +112,7 @@ impl Default for Config {
                 crate::orphan_reconcile::DEFAULT_RECONCILE_SECS,
             ),
             orphan_reconcile_grace_ms: crate::orphan_reconcile::DEFAULT_RECONCILE_GRACE_MS,
+            ack_timeout: crate::dispatcher::ack_timeout_from_env(),
         }
     }
 }
@@ -130,6 +134,7 @@ pub struct BrokerDeps {
 /// 6. Size roll `OM_ROLL_MAX_ENTRIES` (default [`keys::env::DEFAULT_ROLL_MAX_ENTRIES`]; `0` disables) and time roll `ROLL_EVERY` seconds.
 /// 7. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
 /// 8. Optional `NUM_BUNDLES` and `BUNDLE_MAP_VERSION` (`1`/`v1` or `2`/`v2`; default v2).
+/// 9. Unacked timeout `OM_ACK_TIMEOUT_MS` (default 30000; `0` disables).
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();

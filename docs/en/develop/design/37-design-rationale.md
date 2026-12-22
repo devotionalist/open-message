@@ -185,6 +185,14 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: An existing cluster must rebind PVCs into the new namespace; bookie registry addresses change from `*.open-ledger.svc` to `*.open-message.svc`.  
 5. **Acceptance**: no workload-bearing `open-ledger` namespace; `OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`; produce/consume smoke passes.
 
+### 8.3.1 Ordered-mode ackTimeout rewinds to the cumulative mark
+
+1. **Problem**: If an Exclusive / Failover consumer stays connected and never Acks, a missing Broker timeout stalls the partition; copying Shared per-entry redelivery would break partition order.  
+2. **Choice**: On timeout, stop pushing and replay in log order from the in-memory cumulative mark to the same consumer or current active. Authority: [18](./18-dispatch-modes.md).  
+3. **Rejected**: No timeout on ordered modes; switching Failover standby on processing timeout; treating timeout as Ack.  
+4. **Cost**: Processing slower than the timeout causes redelivery (at-least-once); apps must be idempotent.  
+5. **Acceptance**: Exclusive without Ack receives the same payloads in order after timeout with `redelivery>=1`; Failover redelivery stays on the original active and standby receives nothing.
+
 ### 8.4 Client-side DLQ (off by default; topic pre-created)
 
 1. **Problem**: A poison message that redelivers forever stalls ordered consume; a Broker default `{topic}-dlq` is ambiguous when the topic is missing or unsubscribed.  

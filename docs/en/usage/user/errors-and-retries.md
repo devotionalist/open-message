@@ -54,6 +54,6 @@ See [delivery-semantics.md](./delivery-semantics.md), [produce.md](./produce.md)
 
 ## 5. Consume-side retry
 
-- Processing failure: Nack / leave unacked until timeout redelivery (per SDK). With DLQ off, redelivery continues; when DLQ is on, overflow is written by the client to a pre-created DLQ topic.  
+- Processing failure: Nack / leave unacked until Broker ackTimeout redelivery. Exclusive / Failover replay in order to the same consumer or current active; Shared may redeliver to another consumer. With DLQ off, redelivery continues; when DLQ is on, overflow is written by the client to a pre-created DLQ topic.
 - Business must be idempotent, or store a dedupe key.  
 - Under Shared, redelivery may go to another Consumer.

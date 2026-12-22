@@ -69,6 +69,7 @@ flowchart TB
 | Ack | **Cumulative** (individual may be implemented as cumulative to latest position) |
 | Position | Single cursor; markDelete advances |
 | Failure | Consumer disconnect → wait reconnect; Broker failover → new owner resumes from CursorStore |
+| ackTimeout | Unacked past `OM_ACK_TIMEOUT_MS`: stop pushing, redeliver **in order** from the cumulative mark to the **same** consumer; no new Flow required; not an Ack |
 
 Use: strict single-active processing, simple pipelines.
 
@@ -81,6 +82,7 @@ Use: strict single-active processing, simple pipelines.
 | Order | Same as Exclusive (global order) |
 | Ack | Cumulative |
 | Failure | Active disconnect → pick next standby; resume same cursor; unacked redelivered |
+| ackTimeout | Same as Exclusive: ordered redelivery to the **current active**; processing timeout does **not** switch standby |
 
 Use: ordered + consume-side HA.
 
@@ -102,7 +104,7 @@ stateDiagram-v2
 | Order | **No global order**; each message to only one Consumer |
 | Ack | **Individual** (required); cumulative banned |
 | Position | Single cursor: `markDelete` + `individualAcks` holes; contiguous prefix merge |
-| Redelivery | Nack / ackTimeout → may go to **another** Consumer |
+| Redelivery | Nack / ackTimeout → may go to **another** Consumer (per entry) |
 | Failure | Consumer disconnect → its unacked enter pending redelivery queue |
 
 Use: task queues, horizontal consume scale-out.
@@ -188,7 +190,7 @@ loop:
 | Cumulative ack | Supported | **Banned** |
 | Individual ack | Optional (impl may only cumulative) | **Required** |
 | Nack | May disorder (use carefully in ordered modes) | Enters redelivery |
-| ackTimeout | Unacked redelivery | Same |
+| ackTimeout | Ordered replay from the cumulative mark to the same consumer / current active; **not** an Ack; timeout does **not** switch Failover | Per-entry redelivery; may go to another Consumer |
 | DLQ / Retry letter | **Off by default**. When the consumer enables DLQ, the **client SDK** writes the original message to a pre-created DLQ topic after `maxRedeliverCount`, then Acks the original subscription. The Broker does **not** auto-create a DLQ topic and does **not** write dead letters on Nack overflow | Same |
 
 ### 5.1 Client-side DLQ (decided)
@@ -234,6 +236,7 @@ Unprocessed DLQ messages stay on the DLQ topic subscription backlog; those ledge
 | Consumer disconnect (Shared) | Unacked → redelivery to others |
 | Consumer disconnect (Key_Shared) | Its key ranges reassigned; wait unacked or timeout first |
 | Active disconnect (Failover) | Switch standby, same cursor |
+| ackTimeout (Exclusive / Failover) | Ordered replay from the cumulative mark to the same consumer / current active; do not switch standby |
 | Broker ownership change | New owner rebuilds Dispatcher; restore from CursorStore; all inflight redelivered (at-least-once) |
 | Slow consumer | permits=0 no more dispatch; Shared does not affect others |
 
@@ -256,6 +259,7 @@ All four modes are **fully delivered**; M1/M2 Dispatcher reserves `mode` and fil
 ### 9.1 Implementation notes (Broker)
 
 - Dispatcher prefetch of managed-ledger entries is bounded (default 32, `OM_DISPATCH_PREFETCH`), matching the produce pipeline so consume does not wait one Bookie Read RTT per message.
+- **ackTimeout** (`OM_ACK_TIMEOUT_MS`, default 30000; `0` disables): Shared / Key_Shared redeliver a timed-out unacked entry; Exclusive / Failover rewind the read head to the in-memory cumulative mark and replay in log order to the same consumer or current active. Ordered replay does not require a new Flow (the first delivery already consumed permits). Timeout is not an ack; Failover does not switch on processing timeout.
 - OL reads use async `read_entry_async` (same path as `append_entry_async`); the consume hot path must not `spawn_blocking` a sync read.
 - Wire `Nack` → dispatcher redelivery queue; mode conflict → `IncompatibleSubscriptionMode`.
 - DLQ: the Broker only increments and returns `redelivery`; writing the DLQ and Acking the original is done by an SDK that enabled DLQ. See §5.1.

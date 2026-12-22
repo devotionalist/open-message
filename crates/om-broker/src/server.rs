@@ -1172,7 +1172,12 @@ impl Broker {
             .await
             .unwrap_or(mark);
         // Create the dispatcher.
-        let disp = Dispatcher::new(Arc::clone(&rt.ml), mode, Arc::clone(&self.metrics));
+        let disp = Dispatcher::new(
+            Arc::clone(&rt.ml),
+            mode,
+            Arc::clone(&self.metrics),
+            self.cfg.ack_timeout,
+        );
         disp.bind_ttl(
             &rt.name.tenant,
             &rt.name.namespace,
@@ -4225,6 +4230,7 @@ impl Broker {
                             let pos = position_from_json(cum);
                             if let Some(sr) = &sr {
                                 sr.disp.ack_cumulative_pending(pos.clone());
+                                sr.disp.note_cumulative_ack(pos.clone());
                             }
                             self.quota.release_acked_cumulative(
                                 &tn.as_str(),

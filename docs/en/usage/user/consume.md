@@ -53,7 +53,7 @@ Whether an existing subscription’s start can be changed: follow SDK/release no
 | Ack | Processing done; cursor may advance / record in individual set |
 | Disconnect without Ack | Message may redeliver to another consumer (Shared) or same cursor (Exclusive/Failover) |
 | Nack | Broker redelivery queue; increments `redelivery`; **keeps redelivering by default** |
-| ackTimeout | SDK times out then sends Nack |
+| ackTimeout | Still unacked after Broker `OM_ACK_TIMEOUT_MS`: Shared / Key_Shared redeliver that entry; Exclusive / Failover replay in order from the cumulative mark to the same consumer or current active. Timeout is not a successful Ack |
 
 ## 4.1 Dead-letter queue (DLQ)
 

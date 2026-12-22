@@ -103,11 +103,11 @@ pub(crate) fn expand_stored_delivered(
         .collect())
 }
 
-/// Default Shared/Key_Shared ack timeout (design 18); `0` via env disables.
+/// Default unacked ack timeout for every subscribe mode (design 18); `0` via env disables.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Read `OM_ACK_TIMEOUT_MS` (milliseconds). Missing → [`DEFAULT_ACK_TIMEOUT`]; `0` → disabled.
-fn ack_timeout_from_env() -> Option<Duration> {
+pub(crate) fn ack_timeout_from_env() -> Option<Duration> {
     match std::env::var(broker_env::ACK_TIMEOUT_MS) {
         Ok(v) => match v.parse::<u64>() {
             Ok(0) => None,
@@ -151,7 +151,13 @@ struct DispState {
     pending: HashMap<(u64, u64), Instant>,
     /// Authoritative redelivery count per `(ledger, entry)` until ack (design 18 §5.1).
     redelivery_counts: HashMap<(u64, u64), u32>,
-    /// Subscription read head (markDelete); next dispatch is after this position.
+    /// In-memory cumulative mark for Exclusive / Failover (may lead durable CursorStore).
+    mark_delete: Position,
+    /// When the current Exclusive / Failover unacked window started; `None` if fully acked.
+    ordered_unacked_since: Option<Instant>,
+    /// After an ordered timeout rewind, bump `redelivery` for entries through this position.
+    ordered_redeliver_until: Option<Position>,
+    /// Last delivered position; next ledger dispatch is after this.
     read_head: Position,
     read_started: bool,
     /// Last ledger position successfully read into [`Self::prefetch`] (may lead `read_head`).
@@ -248,7 +254,7 @@ pub struct Dispatcher {
     state: Mutex<DispState>,
     notify: tokio::sync::Notify,
     stopped: std::sync::atomic::AtomicBool,
-    /// When set, Shared/Key_Shared pending older than this is redelivered (design 18 ackTimeout).
+    /// When set, unacked deliveries older than this are redelivered (design 18 ackTimeout).
     ack_timeout: Option<Duration>,
     /// Max ledger entries held in the prefetch queue (pipeline depth).
     prefetch_depth: usize,
@@ -275,9 +281,19 @@ impl Dispatcher {
     /// Steps:
     /// 1. Default empty `mode` to `"Exclusive"`; mode is fixed for this subscription.
     /// 2. Initialize empty consumer list, `active=0`, Shared round-robin at 0, empty pending/redelivery.
-    /// 3. Read head starts unset (`read_started=false`) until [`Self::seed_read_head`].
-    /// 4. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
-    pub fn new(ml: Arc<ManagedLedger>, mode: &str, metrics: Arc<BrokerMetrics>) -> Arc<Self> {
+    /// 3. Read head and ordered `mark_delete` start unset until [`Self::seed_read_head`].
+    /// 4. Store `ack_timeout` (`None` disables unacked redelivery).
+    /// 5. Spawn [`Self::loop_run`] on a Tokio task and return the shared `Arc`.
+    pub fn new(
+        ml: Arc<ManagedLedger>,
+        mode: &str,
+        metrics: Arc<BrokerMetrics>,
+        ack_timeout: Option<Duration>,
+    ) -> Arc<Self> {
+        let empty = Position {
+            ledger_id: 0,
+            entry_id: -1,
+        };
         let d = Arc::new(Self {
             ml,
             metrics,
@@ -292,15 +308,12 @@ impl Dispatcher {
                 rr: 0,
                 pending: HashMap::new(),
                 redelivery_counts: HashMap::new(),
-                read_head: Position {
-                    ledger_id: 0,
-                    entry_id: -1,
-                },
+                mark_delete: empty.clone(),
+                ordered_unacked_since: None,
+                ordered_redeliver_until: None,
+                read_head: empty.clone(),
                 read_started: false,
-                fetch_head: Position {
-                    ledger_id: 0,
-                    entry_id: -1,
-                },
+                fetch_head: empty,
                 fetch_started: false,
                 prefetch: std::collections::VecDeque::new(),
                 redelivery: std::collections::VecDeque::new(),
@@ -308,7 +321,7 @@ impl Dispatcher {
             }),
             notify: tokio::sync::Notify::new(),
             stopped: std::sync::atomic::AtomicBool::new(false),
-            ack_timeout: ack_timeout_from_env(),
+            ack_timeout,
             prefetch_depth: dispatch_prefetch_depth(),
             ttl: Mutex::new(None),
         });
@@ -360,18 +373,21 @@ impl Dispatcher {
     /// Purpose: Seed the read head from CursorStore `markDelete` (Subscribe path).
     ///
     /// Steps:
-    /// 1. Under lock, set `read_head` / `fetch_head` to `mark` and both started flags
-    ///    so the next entry is strictly after `mark` (entry_id+1, or ledger roll).
-    /// 2. Drop any stale prefetch (subscription restore must not deliver past mark).
+    /// 1. Under lock, set `read_head` / `fetch_head` / ordered `mark_delete` to `mark`
+    ///    and both started flags so the next entry is strictly after `mark`.
+    /// 2. Clear ordered unacked timers and any stale prefetch / rewind window.
     /// 3. Wake the loop.
     ///
     /// Call once when the subscription runtime is created / restored.
     pub fn seed_read_head(&self, mark: Position) {
         let mut st = self.state.lock();
+        st.mark_delete = mark.clone();
         st.read_head = mark.clone();
         st.read_started = true;
         st.fetch_head = mark;
         st.fetch_started = true;
+        st.ordered_unacked_since = None;
+        st.ordered_redeliver_until = None;
         st.prefetch.clear();
         drop(st);
         self.notify.notify_one();
@@ -427,6 +443,7 @@ impl Dispatcher {
         } else {
             bind.flush
                 .enqueue(&bind.tenant, &bind.ns, &bind.topic, &bind.sub, pos.clone());
+            self.note_cumulative_ack(pos.clone());
         }
         bind.quota.release_acked_entry(
             &format!("{}/{}/{}", bind.tenant, bind.ns, bind.topic),
@@ -592,11 +609,42 @@ impl Dispatcher {
         retain_counts_after_cumulative(&mut st.redelivery_counts, &pos);
     }
 
+    /// Purpose: Record an Exclusive / Failover cumulative ack so timeout rewind uses the new mark.
+    ///
+    /// Steps:
+    /// 1. Ignore Shared / Key_Shared (those modes keep individual pending).
+    /// 2. If `pos` is after the in-memory `mark_delete`, advance the mark and drop
+    ///    redelivery counts at or before `pos`.
+    /// 3. When `read_head` is no longer after the mark, clear the unacked timer and
+    ///    any ordered replay window.
+    /// 4. When a prefix was acked but later deliveries remain unacked, restart the
+    ///    timer so a live consumer is not rewound immediately after a partial ack.
+    ///
+    /// Does not write CursorStore; the caller still enqueues [`CursorFlusher`].
+    pub fn note_cumulative_ack(&self, pos: Position) {
+        let mut st = self.state.lock();
+        if !is_ordered_mode(&st.mode) {
+            return;
+        }
+        if om_metadata::position_after(&pos, &st.mark_delete) {
+            st.mark_delete = pos.clone();
+            retain_counts_after_cumulative(&mut st.redelivery_counts, &pos);
+        }
+        if !ordered_has_unacked(&st) {
+            st.ordered_unacked_since = None;
+            st.ordered_redeliver_until = None;
+            return;
+        }
+        if st.ordered_unacked_since.is_some() {
+            st.ordered_unacked_since = Some(Instant::now());
+        }
+    }
+
     /// Purpose: Background loop that drains available entries until stopped.
     ///
     /// Steps:
     /// 1. Wake on 500ms tick or [`Self::poke`] / flow / produce notify.
-    /// 2. Sweep Shared/Key_Shared ackTimeout pending into the redelivery queue.
+    /// 2. Sweep ackTimeout: Shared/Key_Shared pending, or Exclusive/Failover ordered rewind.
     /// 3. Prefetch ledger entries up to [`Self::prefetch_depth`], then dispatch until idle.
     async fn loop_run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -616,17 +664,26 @@ impl Dispatcher {
         }
     }
 
-    /// Purpose: Move Shared/Key_Shared pending past [`Self::ack_timeout`] onto redelivery.
+    /// Purpose: Redeliver unacked messages that exceeded [`Self::ack_timeout`].
     ///
     /// Steps:
-    /// 1. If ackTimeout disabled or mode is Exclusive/Failover, return.
-    /// 2. Under lock, collect `(ledger, entry)` older than the timeout and remove from pending.
-    /// 3. Read each entry from the managed ledger; push [`Delivered`] with redelivery+1.
+    /// 1. If ackTimeout is disabled, return.
+    /// 2. Exclusive / Failover: when the ordered unacked window is older than the
+    ///    timeout, rewind to the in-memory cumulative mark and redeliver in log order
+    ///    to the same Exclusive consumer or current Failover active. Do not switch standby.
+    /// 3. Shared / Key_Shared: collect pending entries older than the timeout, read
+    ///    each from the managed ledger, and push [`Delivered`] onto the redelivery queue.
+    ///
+    /// Timeout is **not** an ack: the durable cursor stays put until the client acks.
     async fn sweep_ack_timeout(&self) {
         let Some(timeout) = self.ack_timeout else {
             return;
         };
         let mode = self.state.lock().mode.clone();
+        if is_ordered_mode(&mode) {
+            self.sweep_ordered_ack_timeout(timeout);
+            return;
+        }
         if mode != modes::SHARED && mode != modes::KEY_SHARED {
             return;
         }
@@ -660,15 +717,46 @@ impl Dispatcher {
         }
     }
 
+    /// Purpose: Rewind Exclusive / Failover dispatch to the cumulative mark after ackTimeout.
+    ///
+    /// Steps:
+    /// 1. Under lock, return unless there is an unacked window older than `timeout`.
+    /// 2. Save the current `read_head` as the replay ceiling so later deliveries can
+    ///    bump `redelivery`.
+    /// 3. Reset `read_head` / `fetch_head` to `mark_delete`, drop prefetch / batch tail /
+    ///    single-entry redelivery, and clear the unacked timer (restarted on next deliver).
+    /// 4. Wake the loop. Failover `active` is unchanged.
+    ///
+    /// No durable cursor write: timeout redelivery is at-least-once, not success.
+    fn sweep_ordered_ack_timeout(&self, timeout: Duration) {
+        let mut st = self.state.lock();
+        let Some(since) = st.ordered_unacked_since else {
+            return;
+        };
+        if Instant::now().duration_since(since) < timeout {
+            return;
+        }
+        if !ordered_has_unacked(&st) {
+            st.ordered_unacked_since = None;
+            return;
+        }
+        rewind_ordered_unacked(&mut st);
+        drop(st);
+        self.notify.notify_one();
+    }
+
     /// Purpose: Deliver at most one message (redelivery, batch tail, or ledger) to a consumer.
     ///
     /// Steps:
-    /// 1. Under lock, ensure consumers exist and at least one has permits.
+    /// 1. Under lock, ensure consumers exist and at least one has permits, unless an
+    ///    Exclusive / Failover ackTimeout replay is in progress (original delivery
+    ///    already consumed those permits).
     /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else pop a prefetched ledger entry
     ///    (filling the prefetch window first when empty).
     /// 3. If ledger/redelivery payload is packed or headed, expand: deliver first, queue rest on `batch_tail`.
     /// 4. Advance `read_head` when taking a new ledger entry (before draining `batch_tail`).
-    /// 5. Pick consumer (Key_Shared hashes `orderingKey`, else `partitionKey`, else payload); decrement permit.
+    /// 5. Pick consumer (Key_Shared hashes `orderingKey`, else `partitionKey`, else payload); decrement permit
+    ///    except for an ordered timeout replay of an already-delivered entry.
     /// 6. Shared pending stays keyed by `(ledger, entry)` for the whole packed entry.
     /// 7. `send().await` [`Delivered`] (backpressure; no spawn).
     async fn dispatch_one(&self) -> bool {
@@ -682,7 +770,7 @@ impl Dispatcher {
                     let Some(active) = st.active_consumer() else {
                         return false;
                     };
-                    if active.lock().permits <= 0 {
+                    if active.lock().permits <= 0 && !ordered_replay_open(&st) {
                         return false;
                     }
                 }
@@ -727,6 +815,7 @@ impl Dispatcher {
                     entry_id: d.entry_id as i64,
                 };
                 st.read_started = true;
+                finish_ordered_replay_if_done(&mut st);
             }
             return true;
         }
@@ -786,10 +875,11 @@ impl Dispatcher {
         let tx = {
             let mut st = self.state.lock();
             let mode = st.mode.clone();
+            let replay_delivery = is_ordered_mode(&mode) && ordered_entry_in_replay(&st, lid, eid);
             let chosen = match mode.as_str() {
-                modes::EXCLUSIVE | modes::FAILOVER => {
-                    st.active_consumer().filter(|c| c.lock().permits > 0)
-                }
+                modes::EXCLUSIVE | modes::FAILOVER => st
+                    .active_consumer()
+                    .filter(|c| c.lock().permits > 0 || replay_delivery),
                 modes::KEY_SHARED => pick_key_shared(&st, route_hash),
                 _ => pick_shared(&mut st),
             };
@@ -799,11 +889,13 @@ impl Dispatcher {
             };
             let tx = {
                 let mut g = c.lock();
-                if g.permits <= 0 {
+                if g.permits <= 0 && !replay_delivery {
                     st.requeue_undelivered(src, d);
                     return false;
                 }
-                g.permits -= 1;
+                if !replay_delivery {
+                    g.permits -= 1;
+                }
                 g.started = true;
                 if let Some(c) = st.redelivery_counts.get(&(lid, eid)).copied() {
                     d.redelivery = c;
@@ -818,18 +910,23 @@ impl Dispatcher {
                 ledger_id: lid,
                 entry_id: eid as i64,
             };
-            if mode == modes::EXCLUSIVE || mode == modes::FAILOVER {
+            if is_ordered_mode(&mode) {
                 for x in st.values() {
                     let mut g = x.lock();
                     g.started = true;
                     g.read = pos.clone();
                 }
+                note_ordered_delivery(&mut st, lid, eid, d.batch_index, &mut d);
             } else {
                 st.pending.insert((lid, eid), Instant::now());
             }
             tx
         };
         let _ = tx.send(d).await;
+        {
+            let mut st = self.state.lock();
+            finish_ordered_replay_if_done(&mut st);
+        }
         true
     }
 
@@ -1098,6 +1195,118 @@ fn fnv1a32(data: &[u8]) -> u32 {
     h
 }
 
+/// True for Exclusive / Failover, which redeliver by rewinding to the cumulative mark.
+fn is_ordered_mode(mode: &str) -> bool {
+    mode == modes::EXCLUSIVE || mode == modes::FAILOVER
+}
+
+/// True when Exclusive / Failover has delivered past the in-memory cumulative mark.
+fn ordered_has_unacked(st: &DispState) -> bool {
+    st.read_started && om_metadata::position_after(&st.read_head, &st.mark_delete)
+}
+
+/// True while Exclusive / Failover still has timeout-replay entries (or packed tail) to send.
+fn ordered_replay_open(st: &DispState) -> bool {
+    let Some(until) = st.ordered_redeliver_until.as_ref() else {
+        return false;
+    };
+    !st.batch_tail.is_empty()
+        || !st.read_started
+        || om_metadata::position_after(until, &st.read_head)
+        || st.read_head == *until
+}
+
+/// True when `(lid, eid)` is inside the current ordered timeout replay window.
+fn ordered_entry_in_replay(st: &DispState, lid: u64, eid: u64) -> bool {
+    let Some(until) = st.ordered_redeliver_until.as_ref() else {
+        return false;
+    };
+    let pos = Position {
+        ledger_id: lid,
+        entry_id: eid as i64,
+    };
+    om_metadata::position_after(&pos, &st.mark_delete) && !om_metadata::position_after(&pos, until)
+}
+
+/// Purpose: Drop the ordered replay ceiling once the previous `read_head` has been fully delivered.
+///
+/// Packed entries keep the ceiling until [`DispState::batch_tail`] no longer holds that entry.
+fn finish_ordered_replay_if_done(st: &mut DispState) {
+    let Some(until) = st.ordered_redeliver_until.as_ref() else {
+        return;
+    };
+    if !st.batch_tail.is_empty() {
+        return;
+    }
+    if st.read_started && !om_metadata::position_after(until, &st.read_head) {
+        st.ordered_redeliver_until = None;
+    }
+}
+
+/// Purpose: Record an Exclusive / Failover delivery for ackTimeout and ordered replay counts.
+///
+/// Steps:
+/// 1. Start the unacked timer on the first delivery after a fully-acked window.
+/// 2. During a timeout replay, bump the per-entry redelivery count once (first
+///    sub-message of a packed entry) and stamp it on `d`.
+/// 3. Clear the replay ceiling after delivering the previous `read_head`.
+fn note_ordered_delivery(
+    st: &mut DispState,
+    lid: u64,
+    eid: u64,
+    batch_index: Option<u32>,
+    d: &mut Delivered,
+) {
+    if st.ordered_unacked_since.is_none() {
+        st.ordered_unacked_since = Some(Instant::now());
+    }
+    let pos = Position {
+        ledger_id: lid,
+        entry_id: eid as i64,
+    };
+    let Some(until) = st.ordered_redeliver_until.clone() else {
+        if let Some(c) = st.redelivery_counts.get(&(lid, eid)).copied() {
+            d.redelivery = c;
+        }
+        return;
+    };
+    let in_replay = om_metadata::position_after(&pos, &st.mark_delete)
+        && !om_metadata::position_after(&pos, &until);
+    if in_replay && batch_index.unwrap_or(0) == 0 {
+        let prev = st
+            .redelivery_counts
+            .get(&(lid, eid))
+            .copied()
+            .unwrap_or(d.redelivery)
+            .max(d.redelivery);
+        let next = prev.saturating_add(1);
+        st.redelivery_counts.insert((lid, eid), next);
+        d.redelivery = next;
+    } else if let Some(c) = st.redelivery_counts.get(&(lid, eid)).copied() {
+        d.redelivery = c;
+    }
+}
+
+/// Purpose: Reset Exclusive / Failover read state to the cumulative mark for ordered replay.
+///
+/// Steps:
+/// 1. Remember the current `read_head` as [`DispState::ordered_redeliver_until`].
+/// 2. Point `read_head` and `fetch_head` at `mark_delete` so the next fetch is the
+///    first unacked entry.
+/// 3. Drop prefetch, packed `batch_tail`, and the single-entry redelivery queue.
+/// 4. Clear `ordered_unacked_since` so the next delivery starts a new timeout window.
+fn rewind_ordered_unacked(st: &mut DispState) {
+    st.ordered_redeliver_until = Some(st.read_head.clone());
+    st.read_head = st.mark_delete.clone();
+    st.read_started = true;
+    st.fetch_head = st.mark_delete.clone();
+    st.fetch_started = true;
+    st.prefetch.clear();
+    st.batch_tail.clear();
+    st.redelivery.clear();
+    st.ordered_unacked_since = None;
+}
+
 /// Keep only pending entries strictly after `pos` (ledger then entry order).
 fn retain_pending_after_cumulative(pending: &mut HashMap<(u64, u64), Instant>, pos: &Position) {
     pending.retain(|&(lid, eid), _| {
@@ -1153,6 +1362,7 @@ mod tests {
             ml,
             mode,
             Arc::new(crate::metrics::BrokerMetrics::new()),
+            ack_timeout_from_env(),
         ))
     }
 
@@ -1272,5 +1482,157 @@ mod tests {
         let st = d.state.lock();
         assert_eq!(st.len(), 1);
         assert!(Arc::ptr_eq(&st.cons[0], &b));
+    }
+
+    #[test]
+    fn ordered_timeout_rewind_returns_to_cumulative_mark() {
+        let mut st = DispState {
+            mode: modes::EXCLUSIVE.into(),
+            cons: vec![],
+            active: 0,
+            rr: 0,
+            pending: HashMap::new(),
+            redelivery_counts: HashMap::new(),
+            mark_delete: Position {
+                ledger_id: 7,
+                entry_id: 1,
+            },
+            ordered_unacked_since: Some(Instant::now()),
+            ordered_redeliver_until: None,
+            read_head: Position {
+                ledger_id: 7,
+                entry_id: 4,
+            },
+            read_started: true,
+            fetch_head: Position {
+                ledger_id: 7,
+                entry_id: 6,
+            },
+            fetch_started: true,
+            prefetch: std::collections::VecDeque::new(),
+            redelivery: std::collections::VecDeque::new(),
+            batch_tail: std::collections::VecDeque::new(),
+        };
+        rewind_ordered_unacked(&mut st);
+        assert_eq!(st.read_head.entry_id, 1);
+        assert_eq!(st.fetch_head.entry_id, 1);
+        assert_eq!(
+            st.ordered_redeliver_until.as_ref().map(|p| p.entry_id),
+            Some(4)
+        );
+        assert!(st.ordered_unacked_since.is_none());
+        assert!(!ordered_has_unacked(&st));
+    }
+
+    #[test]
+    fn ordered_replay_bumps_redelivery_once_per_entry() {
+        let mut st = DispState {
+            mode: modes::FAILOVER.into(),
+            cons: vec![],
+            active: 0,
+            rr: 0,
+            pending: HashMap::new(),
+            redelivery_counts: HashMap::new(),
+            mark_delete: Position {
+                ledger_id: 3,
+                entry_id: 0,
+            },
+            ordered_unacked_since: None,
+            ordered_redeliver_until: Some(Position {
+                ledger_id: 3,
+                entry_id: 2,
+            }),
+            read_head: Position {
+                ledger_id: 3,
+                entry_id: 0,
+            },
+            read_started: true,
+            fetch_head: Position {
+                ledger_id: 3,
+                entry_id: 0,
+            },
+            fetch_started: true,
+            prefetch: std::collections::VecDeque::new(),
+            redelivery: std::collections::VecDeque::new(),
+            batch_tail: std::collections::VecDeque::new(),
+        };
+        let mut first = Delivered {
+            ledger_id: 3,
+            entry_id: 1,
+            payload: bytes::Bytes::from_static(b"a"),
+            header: MessageHeader::default(),
+            redelivery: 0,
+            batch_index: Some(0),
+        };
+        note_ordered_delivery(&mut st, 3, 1, Some(0), &mut first);
+        assert_eq!(first.redelivery, 1);
+        let mut second = first.clone();
+        second.batch_index = Some(1);
+        note_ordered_delivery(&mut st, 3, 1, Some(1), &mut second);
+        assert_eq!(second.redelivery, 1);
+        let mut last = Delivered {
+            ledger_id: 3,
+            entry_id: 2,
+            payload: bytes::Bytes::from_static(b"b"),
+            header: MessageHeader::default(),
+            redelivery: 0,
+            batch_index: None,
+        };
+        note_ordered_delivery(&mut st, 3, 2, None, &mut last);
+        assert_eq!(last.redelivery, 1);
+        st.read_head = Position {
+            ledger_id: 3,
+            entry_id: 2,
+        };
+        finish_ordered_replay_if_done(&mut st);
+        assert!(st.ordered_redeliver_until.is_none());
+        assert!(!ordered_replay_open(&st));
+    }
+
+    #[test]
+    fn ordered_replay_stays_open_for_packed_tail() {
+        let mut st = DispState {
+            mode: modes::EXCLUSIVE.into(),
+            cons: vec![],
+            active: 0,
+            rr: 0,
+            pending: HashMap::new(),
+            redelivery_counts: HashMap::new(),
+            mark_delete: Position {
+                ledger_id: 3,
+                entry_id: 0,
+            },
+            ordered_unacked_since: None,
+            ordered_redeliver_until: Some(Position {
+                ledger_id: 3,
+                entry_id: 1,
+            }),
+            read_head: Position {
+                ledger_id: 3,
+                entry_id: 1,
+            },
+            read_started: true,
+            fetch_head: Position {
+                ledger_id: 3,
+                entry_id: 1,
+            },
+            fetch_started: true,
+            prefetch: std::collections::VecDeque::new(),
+            redelivery: std::collections::VecDeque::new(),
+            batch_tail: std::collections::VecDeque::from([Delivered {
+                ledger_id: 3,
+                entry_id: 1,
+                payload: bytes::Bytes::from_static(b"tail"),
+                header: MessageHeader::default(),
+                redelivery: 1,
+                batch_index: Some(1),
+            }]),
+        };
+        finish_ordered_replay_if_done(&mut st);
+        assert!(ordered_replay_open(&st));
+        assert!(ordered_entry_in_replay(&st, 3, 1));
+        st.batch_tail.clear();
+        finish_ordered_replay_if_done(&mut st);
+        assert!(st.ordered_redeliver_until.is_none());
     }
 }

@@ -54,7 +54,7 @@ Send 超时
 
 ## 5. 消费侧重试
 
-- 处理失败：可 Nack / 不 Ack 等超时重投（以 SDK 为准）。未开启 DLQ 时会一直重投；开启后超限由客户端写入事先创建的 DLQ topic。  
+- 处理失败：可 Nack / 不 Ack 等 Broker ackTimeout 重投。Exclusive / Failover 超时后按序重投给同一消费者或当前 active；Shared 可投给另一消费者。未开启 DLQ 时会一直重投；开启后超限由客户端写入事先创建的 DLQ topic。
 
 - 业务须幂等，或去重键入库。  
 - Shared 下重投可能到另一 Consumer。

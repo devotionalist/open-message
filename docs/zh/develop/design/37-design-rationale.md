@@ -186,6 +186,14 @@
 4. **代价**：已有集群要把 PVC 重绑到新命名空间；Bookie 注册地址从 `*.open-ledger.svc` 换成 `*.open-message.svc`。  
 5. **验收**：`kubectl get ns` 无业务依赖的 `open-ledger`；`OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`；produce/consume 冒烟通过。
 
+### 8.3.1 有序模式 ackTimeout 按累计位点回绕
+
+1. **问题**：Exclusive / Failover 消费者连着却不 Ack 时，若 Broker 不重投，分区会一直卡住；若按 Shared 那样单条抽起重投，会破坏分区内顺序。  
+2. **选型**：超时后停推，从内存累计 mark 按日志顺序重投给同一消费者或当前 active。权威在 [18](./18-dispatch-modes.md)。  
+3. **放弃**：有序模式不做超时；超时即切 Failover standby；把超时当成 Ack。  
+4. **代价**：处理慢于超时会重复投递（at-least-once）；业务须幂等。  
+5. **验收**：Exclusive 不 Ack 等到超时后按原顺序再收到且 `redelivery>=1`；Failover 重投仍到原 active，standby 不收。
+
 ### 8.4 客户端 DLQ（默认关，先建 topic）
 
 1. **问题**：毒消息若无限重投，有序订阅会卡住；Broker 默认写 `{topic}-dlq` 则未建 topic / 未订阅时行为含糊。  
