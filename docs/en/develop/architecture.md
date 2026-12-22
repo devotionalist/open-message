@@ -785,7 +785,7 @@ partitioned: persistent://{tenant}/{namespace}/{topic}-partition-{i}
 ### 16.2 Bundle (scheduling unit)
 
 - Namespace 32-bit hash space divided into multiple **bundles** (half-open intervals).  
-- `bundle(topic) = hash(full topic name) ∈ [start, end)`; **each partition name hashes separately**, so partitions can scatter across bundles/brokers.  
+- **v2 (default)**: `bundle = (hash(logical topic name) + partition index) mod N`, so sibling partitions of one logical topic stride across bundles/brokers. Legacy **v1** hashes the physical full name (partition suffixes can collapse). See [05](./design/05-routing-bundle.md).
 - **Ownership key = bundleID** (not a single topic): one Unload migrates all loaded topics in the interval.  
 - Bundle count limits “how many brokers one namespace can spread across”; too few → hotspots; too many → ownership metadata bloat.
 

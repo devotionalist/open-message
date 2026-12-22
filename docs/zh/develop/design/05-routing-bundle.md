@@ -8,26 +8,31 @@
 
 - **Bundle** 作为 ownership 单位 → 迁移粒度粗于单 topic，摊薄 Meta 与卸载抖动。  
 - **Partition** 作为并行单位 → 单流写瓶颈时水平拆，而不搬账本。  
-- Lookup 只读 Ownership(bundle) → O(1) 分片点查，可缓存。
+- Lookup 只读 Ownership(bundle) → O(1) 分片点查，可缓存。  
+- **v2 映射**（逻辑名 hash + 分区号顺延）→ 同一逻辑 topic 的 `{name}-partition-{i}` 不再因 FNV-1a 尾字节不扩散而塌进同一 bundle；3 分区 / 4 bundle 时固定占 3 个不同 bundle。放弃「只换 murmur3 / 只给 FNV 加 finalizer」：独立哈希仍有约 1/4 概率让 3 分区落在同一 Broker。放弃改物理名：Proxy / index / cursor 已绑定 `{logical}-partition-{i}`。
 
 ## 2. 模型
 
 ```text
 Tenant / Namespace
   └── Bundle = hash range [start, end)   // ownership key
-        └── Topics whose hash(fullName) ∈ range
-              └── Partitioned topic = { name-partition-0..N-1 }  // 各自 hash、可跨 bundle
+        └── Topics whose bundle index is versioned (see below)
+              └── Partitioned topic = { name-partition-0..N-1 }  // v2: hash(logical)+i，可跨 bundle
                     └── each partition: ManagedLedger + ledgers
 ```
 
-- `hash`：稳定 32-bit（如 murmur3）；升级算法需版本化，禁止默默变更。  
+- `hash`：稳定 32-bit FNV-1a；升级算法或映射需版本化，禁止默默变更。  
+- **映射版本**（`BUNDLE_MAP_VERSION`，全集群 Broker 必须一致）：  
+  - **v1（遗留）**：`bundle = range(FNV-1a(tenant/ns/{physical leaf}))`。  
+  - **v2（默认）**：物理名 `{logical}-partition-{i}` → `idx = (range(FNV-1a(tenant/ns/{logical})) + i) mod NUM_BUNDLES`；无分区后缀的 leaf 视为 `i=0`。`NUM_BUNDLES=1` 仍为全区间。  
+- 切换 v1→v2 会重映射已有物理 topic 的 bundle；须先停写、Unload 旧 bundle，再按新映射 Acquire。禁止滚动中混跑两种版本。  
 - **单一模型**：每个逻辑 topic 至少 1 个物理分区；物理名永远 `{logical}-partition-{i}`（默认 N=1 → 仅 `…-partition-0`）。**不**再保留「逻辑名即物理名」的非分区岔路。  
 - 分区数变更（M2+）：只影响新生产路由；旧 partition 保留至消费完（禁止瞬时丢 partition 数据）。
 
 ## 3. Lookup 正常路径
 
 1. Client → 任意 Broker：`Lookup(topic)`。  
-2. `b = bundle(namespace, hash(topic))`。  
+2. `b = bundle(namespace, topic)`（按当前 `BUNDLE_MAP_VERSION`）。  
 3. `GetOwner(b)`；若无主且策略允许 → 本 Broker `TryAcquire(b)`（懒加载）。  
 4. 返回 `{brokerAddr, epoch}`；Client 连 owner。  
 5. 非 owner 收到 Produce → `NotOwner` + 可选 hint。
@@ -102,10 +107,10 @@ RTO：秒～数十秒级（Recover 链尾 ledger + 加载热 topic）。
 
 | 项 | 现状 |
 |---|---|
-| 固定 N bundle | **已实现**：`NUM_BUNDLES`（默认 4）；topic→bundle = FNV-1a(`tenant/ns/topic`) |
+| 固定 N bundle | **已实现**：`NUM_BUNDLES`（默认 4）；默认 **v2** `BUNDLE_MAP_VERSION=2`：FNV-1a(`tenant/ns/{logical}`) 后按分区号顺延；`=1` 保留遗留物理名哈希 |
 | 无主选主 | **已实现**：Serving 节点中 **owned 最少**（并列取 id 字典序最小）才可 `try_acquire`；Lookup 对非优选返回其 advertise |
 | 密度告警 | **已实现**：topic 密度 + 半自动 unload 告警 |
 | 半自动 Unload | **已实现**：renew 环内若超 `MAX_BUNDLES_PER_BROKER` 或 `local > cluster_min+1`（带冷却）Unload 一个 bundle |
 | LoadManager↔Broker 控制面 | **已做（Admin HTTP 转发）**：`POST .../load?broker=` → 查 NodeStore `admin_http` → 对端本地 `/load`（`X-OM-Load-Forwarded` 防环）；**不**引入专用 gRPC |
-| Topic PUT hop | 非 least-loaded 返回 409 `preferredBroker`；调用方可 hop 重试 |
+| Topic PUT hop | 非 least-loaded 返回 409 `preferredBroker`；调用方可 hop 重试。多分区 ensure 由接到请求的 Broker 按物理分区 Admin PUT 转发到该分区 owner（`X-OM-Load-Forwarded` 防环） |
 | 分区元数据 | **已实现**：`part/` Meta；`PUT/GET .../partitions`；SDK 自动发现 N（Go/Rust） |

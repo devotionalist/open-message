@@ -1,6 +1,6 @@
 //! Topic naming: `tenant/namespace/topic` and hash→bundle ownership routing.
 
-use om_metadata::bundle_id_for_topic;
+use om_metadata::{bundle_id_for_topic_version, BundleMapVersion};
 
 /// Fully-qualified topic identity used for ownership, index, and wire frames.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -46,8 +46,15 @@ impl TopicName {
 
     /// Purpose: Ownership bundle id for this topic under a fixed namespace bundle count.
     ///
-    /// Steps: delegate to [`om_metadata::bundle_id_for_topic`] with the FQ name and `num_bundles`.
-    pub fn bundle_id(&self, num_bundles: u32) -> String {
-        bundle_id_for_topic(&self.tenant, &self.namespace, &self.topic, num_bundles)
+    /// Steps: delegate to [`om_metadata::bundle_id_for_topic_version`] with the FQ name,
+    /// `num_bundles`, and mapping `version` (design/05 v1 hash vs v2 logical+stride).
+    pub fn bundle_id(&self, num_bundles: u32, version: BundleMapVersion) -> String {
+        bundle_id_for_topic_version(
+            &self.tenant,
+            &self.namespace,
+            &self.topic,
+            num_bundles,
+            version,
+        )
     }
 }

@@ -575,6 +575,11 @@ async fn topic_put(
     if !auth_ok(&b, &headers) {
         return unauthorized();
     }
+    let already_forwarded = headers
+        .get(admin::FORWARD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == admin::FORWARD_VALUE)
+        .unwrap_or(false);
     if let Some(base) = path.strip_suffix(paths::TOPIC_PARTITIONS_SUFFIX) {
         let n = q
             .get(admin::QUERY_N)
@@ -582,7 +587,8 @@ async fn topic_put(
             .unwrap_or(1);
         let n = if n <= 0 { 1 } else { n };
         return topic_write_result(
-            b.ensure_partitioned_topic(base, n).await,
+            b.ensure_partitioned_topic_inner(base, n, already_forwarded)
+                .await,
             json!({ (admin::PARTITIONS): n }),
         );
     }
@@ -606,7 +612,7 @@ async fn topic_put(
         };
     }
     topic_write_result(
-        b.ensure_topic(&path).await,
+        b.ensure_topic_inner(&path, already_forwarded).await,
         json!({ (admin::CREATED): true, "topic": path }),
     )
 }

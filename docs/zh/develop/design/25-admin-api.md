@@ -38,7 +38,7 @@
 | `PUT .../namespaces/{tenant}/{ns}` | 策略：persistence E/Qw/Qa、retention、quota、`MinBookies`（写入 Meta 与本机 quota 缓存；Create 读缓存，[07 §4.1](./07-multitenancy.md)） |
 | `DELETE .../namespaces/{tenant}/{ns}` | 删 ns（有 topic/ownership 时 409；`?force=true` 级联） |
 | `PUT .../topics/{topic}` | 建逻辑 topic（默认 N=1，物理 `{topic}-partition-0`） |
-| `PUT .../topics/{topic}/partitions?n=N` | 持久化分区元数据并 ensure `{topic}-partition-{0..N-1}`（N≥1）；禁止缩小 N |
+| `PUT .../topics/{topic}/partitions?n=N` | 持久化分区元数据并 ensure `{topic}-partition-{0..N-1}`（N≥1）；禁止缩小 N。各物理分区可 hop 到其 bundle owner |
 | `GET .../topics/{topic}/partitions` | 读分区数 `{ "partitions": N }`（缺省/未写 meta 为 `1`） |
 | `DELETE .../topics/{topic}` | 删逻辑 topic 下全部物理分区 Index，并清 `part/`、该 topic 的 `cur/`、schema 与 `idem/`。`force` 时对链上每本先 `OL Delete`，失败再 `MarkOrphan`。也可直接删 `{topic}-partition-{i}` |
 | `DELETE .../topics/{topic}/subscriptions/{sub}` | 删除 durable 订阅：停本地 dispatcher，删主 cursor 与按 ledger 拆分的 AckSet。CloseConsumer **不**走这条路径 |
@@ -97,7 +97,7 @@ Admin HTTP **服务只由 Broker 提供**。值班与脚本入口是 `omctl`（�
 | `GET .../topics/{topic}/internalStats` | **已实现**（按需返回有序 `ledgers[]`；逻辑名展开物理分区；entries/size 待 OL 暴露） |
 | `GET .../brokers` | **已实现**（NodeStore） |
 | `POST .../load` | **已实现**（本机 Acquire）；`?broker=` → **Admin HTTP 转发**到目标机本地 load（NodeStore `admin_http`；防环头 `X-OM-Load-Forwarded`） |
-| Topic PUT 选主 | **已实现**：非 least-loaded → **409** JSON `preferredBroker` / `preferredAddr`（客户端可 hop 重试） |
+| Topic PUT 选主 | **已实现**：非 least-loaded → **409** JSON `preferredBroker` / `preferredAddr`（客户端可 hop 重试）。多分区创建由接收 Broker 按物理分区转发到 owner |
 | `GET .../ledgers/orphans` | **已实现**（OL MarkOrphan 列表） |
 | `POST .../ledgers/{id}/delete` | **已实现**（`?confirm=delete`；经 OL Client Delete，禁扫盘） |
 

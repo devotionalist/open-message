@@ -22,8 +22,9 @@ mod types;
 pub use ackset::AckSet;
 pub use bookie_create::bookie_create_key;
 pub use bundle::{
-    bundle_id_for_topic, bundle_ids, fnv1a32, format_bundle_id, DEFAULT_NUM_BUNDLES,
-    FULL_RANGE_BUNDLE,
+    bundle_id_for_topic, bundle_id_for_topic_version, bundle_ids, bundle_index_for_topic, fnv1a32,
+    format_bundle_id, BundleMapVersion, BUNDLE_MAP_V1, BUNDLE_MAP_V2, DEFAULT_BUNDLE_MAP_VERSION,
+    DEFAULT_NUM_BUNDLES, FULL_RANGE_BUNDLE,
 };
 pub use constants::{
     backend, defaults as meta_defaults, env as meta_env, kv as meta_kv, open_hint,

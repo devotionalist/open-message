@@ -8,26 +8,31 @@ Parent doc: §16. Principles: [00-principles.md](./00-principles.md).
 
 - **Bundle** as ownership unit → migration coarser than single topic; amortizes Meta and unload jitter.  
 - **Partition** as parallelism unit → split horizontally when a single stream write bottlenecks, without moving ledgers.  
-- Lookup only reads Ownership(bundle) → O(1) sharded point lookup, cacheable.
+- Lookup only reads Ownership(bundle) → O(1) sharded point lookup, cacheable.  
+- **v2 mapping** (logical-name hash + partition stride) → sibling `{name}-partition-{i}` leaves no longer collapse into one bundle because FNV-1a does not avalanche a trailing index byte; 3 partitions / 4 bundles occupy 3 distinct bundles. Rejected “switch to murmur3 / add an FNV finalizer only”: independent hashes still leave ~1/4 of 3-partition topics on one Broker. Rejected renaming physical topics: Proxy / index / cursor already bind `{logical}-partition-{i}`.
 
 ## 2. Model
 
 ```text
 Tenant / Namespace
   └── Bundle = hash range [start, end)   // ownership key
-        └── Topics whose hash(fullName) ∈ range
-              └── Partitioned topic = { name-partition-0..N-1 }  // each hashes; may span bundles
+        └── Topics whose bundle index is versioned (see below)
+              └── Partitioned topic = { name-partition-0..N-1 }  // v2: hash(logical)+i; may span bundles
                     └── each partition: ManagedLedger + ledgers
 ```
 
-- `hash`: stable 32-bit (e.g. murmur3); algorithm upgrades must be versioned; silent change forbidden.  
+- `hash`: stable 32-bit FNV-1a; algorithm or mapping upgrades must be versioned; silent change forbidden.  
+- **Mapping version** (`BUNDLE_MAP_VERSION`; every Broker in the cluster must agree):  
+  - **v1 (legacy)**: `bundle = range(FNV-1a(tenant/ns/{physical leaf}))`.  
+  - **v2 (default)**: physical `{logical}-partition-{i}` → `idx = (range(FNV-1a(tenant/ns/{logical})) + i) mod NUM_BUNDLES`; an unsuffixed leaf uses `i=0`. `NUM_BUNDLES=1` remains the full range.  
+- Switching v1→v2 remaps existing physical topics; stop writes, Unload old bundles, then Acquire under the new map. Do not mix versions in one rolling cluster.  
 - **Single model**: every logical topic has ≥1 physical partition; physical names are always `{logical}-partition-{i}` (default N=1 → only `…-partition-0`). There is **no** separate “logical name = physical ML” path.  
 - Partition-count change (M2+): only affects new produce routing; old partitions retained until consumed (forbidden to instantly drop partition data).
 
 ## 3. Lookup happy path
 
 1. Client → any Broker: `Lookup(topic)`.  
-2. `b = bundle(namespace, hash(topic))`.  
+2. `b = bundle(namespace, topic)` (current `BUNDLE_MAP_VERSION`).  
 3. `GetOwner(b)`; if no owner and policy allows → this Broker `TryAcquire(b)` (lazy load).  
 4. Return `{brokerAddr, epoch}`; Client connects to owner.  
 5. Non-owner receiving Produce → `NotOwner` + optional hint.
@@ -102,10 +107,10 @@ Policy: over quota Unload heaviest; forbid back-and-forth moves without cool-dow
 
 | Item | Status |
 |---|---|
-| Fixed N bundles | **Done**: `NUM_BUNDLES` (default 4); topic→bundle = FNV-1a(`tenant/ns/topic`) |
+| Fixed N bundles | **Done**: `NUM_BUNDLES` (default 4); default **v2** `BUNDLE_MAP_VERSION=2`: FNV-1a(`tenant/ns/{logical}`) then stride by partition index; `=1` keeps legacy physical-name hash |
 | Unowned placement | **Done**: least owned among Serving (tie → smallest broker id) may `try_acquire`; Lookup returns preferred advertise otherwise |
 | Density alerts | **Done**: topic density + semi-auto unload alerts |
 | Semi-auto Unload | **Done**: renew loop unloads one bundle when over `MAX_BUNDLES_PER_BROKER` or `local > cluster_min+1` (with cool-down) |
 | LoadManager↔Broker control | **Done (Admin HTTP forward)**: `POST .../load?broker=` → NodeStore `admin_http` → peer local `/load` (`X-OM-Load-Forwarded` anti-loop); **no** dedicated gRPC |
-| Topic PUT hop | Non least-loaded returns 409 `preferredBroker`; caller may hop and retry |
+| Topic PUT hop | Non least-loaded returns 409 `preferredBroker`; caller may hop and retry. Multi-partition ensure forwards each physical shard Admin PUT to that shard owner (`X-OM-Load-Forwarded` anti-loop) |
 | Partition metadata | **Done**: Meta `part/`; `PUT/GET .../partitions`; SDK discovers N (Go/Rust) |

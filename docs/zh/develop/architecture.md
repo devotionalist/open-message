@@ -786,7 +786,7 @@ partitioned: persistent://{tenant}/{namespace}/{topic}-partition-{i}
 ### 16.2 Bundle（调度单位）
 
 - Namespace 的 32-bit hash 空间划为多个 **bundle**（半开区间）。  
-- `bundle(topic) = hash(完整 topic 名) ∈ [start, end)`；**partition 名各自 hash**，故分区可打散到不同 bundle/broker。  
+- **v2（默认）**：`bundle = (hash(逻辑 topic 名) + 分区号) mod N`，同一逻辑 topic 的分区顺延到不同 bundle/broker。遗留 **v1** 对物理全名做 hash（分区后缀可能塌缩）。详见 [05](./design/05-routing-bundle.md)。
 - **Ownership 的 key = bundleID**（不是单个 topic）：一次 Unload 迁移区间内所有已加载 topic。  
 - Bundle 数限制「一个 namespace 能铺到多少 broker」；过少热点、过多 ownership 元数据膨胀。
 

@@ -37,6 +37,22 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 
+/// Parse `not preferred:{brokerId}:{advertise}` from an ownership redirect error.
+///
+/// Steps: strip [`fail::NOT_PREFERRED`] prefix; split broker id and remaining addr.
+fn parse_preferred_redirect(err: &anyhow::Error) -> Option<(String, String)> {
+    let msg = err.to_string();
+    let rest = msg.strip_prefix(&format!("{}:", fail::NOT_PREFERRED))?;
+    let mut parts = rest.splitn(2, ':');
+    let id = parts.next().unwrap_or("").to_string();
+    let addr = parts.next().unwrap_or("").to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some((id, addr))
+    }
+}
+
 /// Locally held ownership lease for one namespace bundle.
 struct OwnedBundle {
     tenant: String,
@@ -609,9 +625,16 @@ impl Broker {
         self.meta.list_indexes().await
     }
 
+    /// Purpose: Bundle id for `tn` under this broker's `NUM_BUNDLES` and mapping version.
+    ///
+    /// Steps: [`TopicName::bundle_id`] with config `num_bundles` and `bundle_map_version`.
+    fn topic_bundle_id(&self, tn: &TopicName) -> String {
+        tn.bundle_id(self.cfg.num_bundles, self.cfg.bundle_map_version)
+    }
+
     /// True when this broker holds the ownership lease for `tn`'s bundle.
     pub(crate) fn owns_topic_bundle(&self, tn: &TopicName) -> bool {
-        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bundle_id = self.topic_bundle_id(tn);
         let bk = owned_key(&tn.tenant, &tn.namespace, &bundle_id);
         self.owned.lock().contains_key(&bk)
     }
@@ -862,7 +885,7 @@ impl Broker {
         if self.status.lock().as_str() != status::SERVING {
             anyhow::bail!("{}", fail::DRAINING);
         }
-        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bundle_id = self.topic_bundle_id(tn);
         let bk = owned_key(&tn.tenant, &tn.namespace, &bundle_id);
         if let Some(o) = self.owned.lock().get(&bk) {
             return Ok(o.epoch);
@@ -1006,7 +1029,7 @@ impl Broker {
             name: tn.clone(),
             ml,
             subs: Mutex::new(HashMap::new()),
-            bundle: tn.bundle_id(self.cfg.num_bundles),
+            bundle: self.topic_bundle_id(tn),
             epoch,
             last_roll: Mutex::new(std::time::Instant::now()),
         });
@@ -1263,11 +1286,23 @@ impl Broker {
     /// Steps:
     /// 1. Parse the logical base topic name.
     /// 2. CAS-write Meta `part/{tenant}/{ns}/{topic}` to `n` (clamp ≥1; refuse shrink; no-op if equal).
-    /// 3. For `i` in `0..n`, build `{topic}-partition-{i}` and [`Self::get_or_load_topic`].
+    /// 3. For `i` in `0..n`, [`Self::ensure_physical_topic`] on `{topic}-partition-{i}`
+    ///    (local load, or Admin hop to the preferred/live owner when this broker cannot acquire).
     /// 4. Stop on the first load/ownership failure (Meta already holds `n` so peers can finish load).
     ///
-    /// Failure: Meta `CasRejected` → shrink refused; ownership/`not preferred` propagate as today.
+    /// Failure: Meta `CasRejected` → shrink refused; ownership errors propagate after hop retries.
+    /// `already_forwarded` refuses a nested hop so a peer cannot bounce the same ensure.
     pub async fn ensure_partitioned_topic(&self, base: &str, n: i32) -> anyhow::Result<()> {
+        self.ensure_partitioned_topic_inner(base, n, false).await
+    }
+
+    /// Same as [`Self::ensure_partitioned_topic`] with the Admin hop-guard flag.
+    pub async fn ensure_partitioned_topic_inner(
+        &self,
+        base: &str,
+        n: i32,
+        already_forwarded: bool,
+    ) -> anyhow::Result<()> {
         let tn = TopicName::parse(base).map_err(|e| anyhow::anyhow!(e))?;
         let n = n.max(1);
         self.meta
@@ -1280,12 +1315,117 @@ impl Broker {
                 other => other.into(),
             })?;
         for i in 0..n {
-            let pt = TopicName {
-                tenant: tn.tenant.clone(),
-                namespace: tn.namespace.clone(),
-                topic: om_metadata::physical_partition_leaf(&tn.topic, i),
-            };
-            self.get_or_load_topic(&pt).await?;
+            let leaf = om_metadata::physical_partition_leaf(&tn.topic, i);
+            let fqn = format!("{}/{}/{}", tn.tenant, tn.namespace, leaf);
+            self.ensure_physical_topic(&fqn, already_forwarded).await?;
+        }
+        Ok(())
+    }
+
+    /// Purpose: Ensure one physical `{logical}-partition-{i}` is loaded on its bundle owner.
+    ///
+    /// Steps:
+    /// 1. Parse the FQ name; reject a non-physical leaf.
+    /// 2. Try [`Self::get_or_load_topic`] locally (acquires the v2-strided bundle when preferred).
+    /// 3. On `not preferred` / live-owner redirect: if `already_forwarded`, return the error;
+    ///    otherwise PUT the physical topic on the peer Admin (hop guard set) and retry.
+    /// 4. Retry a bounded number of times so a just-acquired peer can finish load.
+    ///
+    /// Failure: parse errors, hop-loop, remote Admin failure, or exhausted retries.
+    pub async fn ensure_physical_topic(
+        &self,
+        topic: &str,
+        already_forwarded: bool,
+    ) -> anyhow::Result<()> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if !om_metadata::is_physical_partition_leaf(&tn.topic) {
+            anyhow::bail!("{}", fail::NOT_PHYSICAL);
+        }
+        const ATTEMPTS: usize = 8;
+        let mut last_err = None;
+        for attempt in 0..ATTEMPTS {
+            match self.get_or_load_topic(&tn).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    if let Some((pref_id, _)) = parse_preferred_redirect(&e) {
+                        if already_forwarded || pref_id == self.cfg.broker_id {
+                            return Err(e);
+                        }
+                        if self.cfg.admin_addr.is_empty() {
+                            return Err(e);
+                        }
+                        self.forward_ensure_physical(&pref_id, topic).await?;
+                        return Ok(());
+                    }
+                    last_err = Some(e);
+                    if attempt + 1 < ATTEMPTS {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", fail::UNAVAILABLE)))
+    }
+
+    /// Purpose: Ask `target_id` Admin to load one physical topic (design/05 create hop).
+    ///
+    /// Steps:
+    /// 1. Resolve the peer NodeStore record and Admin base (same rules as load forward).
+    /// 2. PUT `/admin/v1/topics/{physical}` with `X-OM-Load-Forwarded` and optional Bearer.
+    /// 3. Map non-2xx / transport errors to anyhow with the response body.
+    async fn forward_ensure_physical(&self, target_id: &str, topic: &str) -> anyhow::Result<()> {
+        use crate::keys::admin;
+        let rec = self.meta.get_node(target_id).await.map_err(|e| match e {
+            om_metadata::Error::NotFound => {
+                anyhow::anyhow!("{}: {target_id}", admin::REMOTE_UNAVAILABLE)
+            }
+            other => other.into(),
+        })?;
+        if rec.value.status != status::SERVING {
+            anyhow::bail!(
+                "{}: {target_id} status={}",
+                admin::REMOTE_UNAVAILABLE,
+                rec.value.status
+            );
+        }
+        let base = rec
+            .value
+            .admin_http
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if rec.value.addr.is_empty() {
+                    None
+                } else {
+                    Some(derive_admin_http(&rec.value.addr, ":8080"))
+                }
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: {target_id} missing admin_http",
+                    admin::REMOTE_UNAVAILABLE
+                )
+            })?;
+        let url = format!("{}{}", base.trim_end_matches('/'), om_admin::topic(topic));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        let mut req = client
+            .put(&url)
+            .header(admin::FORWARD_HEADER, admin::FORWARD_VALUE);
+        if !self.cfg.auth_token.is_empty() {
+            req = req.header(
+                admin::AUTHORIZATION,
+                format!("{}{}", admin::BEARER_PREFIX, self.cfg.auth_token),
+            );
+        }
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!("{}: forward to {target_id}: {e}", admin::REMOTE_UNAVAILABLE)
+        })?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("remote ensure {target_id} HTTP {status}: {body}");
         }
         Ok(())
     }
@@ -1716,10 +1856,25 @@ impl Broker {
 
     /// Purpose: Ensure a logical topic exists with the default single physical shard (Admin PUT).
     ///
-    /// Steps: delegate to [`Self::ensure_partitioned_topic`] with `n=1`
+    /// Steps: if `topic` is already a physical leaf, [`Self::ensure_physical_topic`];
+    /// otherwise [`Self::ensure_partitioned_topic`] with `n=1`
     /// (`{topic}-partition-0` only — no separate non-partitioned physical name).
     pub async fn ensure_topic(&self, topic: &str) -> anyhow::Result<()> {
-        self.ensure_partitioned_topic(topic, 1).await
+        self.ensure_topic_inner(topic, false).await
+    }
+
+    /// Same as [`Self::ensure_topic`] with the Admin hop-guard flag.
+    pub async fn ensure_topic_inner(
+        &self,
+        topic: &str,
+        already_forwarded: bool,
+    ) -> anyhow::Result<()> {
+        let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
+        if om_metadata::is_physical_partition_leaf(&tn.topic) {
+            return self.ensure_physical_topic(topic, already_forwarded).await;
+        }
+        self.ensure_partitioned_topic_inner(topic, 1, already_forwarded)
+            .await
     }
 
     /// Load topic index, treating missing as `None`.
@@ -2157,7 +2312,7 @@ impl Broker {
         use crate::keys::topic_stats as ts;
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
         let now = self.meta.clock.now_unix_milli();
-        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bundle_id = self.topic_bundle_id(&tn);
         let owner = match self
             .meta
             .lookup(&tn.tenant, &tn.namespace, &bundle_id)
@@ -2264,7 +2419,7 @@ impl Broker {
     /// 5. Other acquire failures → `"unavailable"`.
     pub async fn lookup(&self, topic: &str) -> anyhow::Result<String> {
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
-        let bundle_id = tn.bundle_id(self.cfg.num_bundles);
+        let bundle_id = self.topic_bundle_id(&tn);
         let now = self.meta.clock.now_unix_milli();
         let hb_grace_ms = (self.cfg.lease_ttl.as_millis() as i64).saturating_mul(2);
         let live_owner = match self

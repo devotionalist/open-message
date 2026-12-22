@@ -37,6 +37,8 @@ pub mod fail {
     pub const FENCED: &str = "fenced";
     /// Admin PUT partitions with `n` smaller than stored count (v1: shrink forbidden).
     pub const PARTITION_SHRINK: &str = "partition shrink not allowed";
+    /// [`Broker::ensure_physical_topic`] called with a non-physical leaf.
+    pub const NOT_PHYSICAL: &str = "ensure physical topic requires partition leaf";
 }
 
 /// Topic / bundle defaults.
@@ -73,6 +75,8 @@ pub mod env {
     pub const FAULT_INJECT: &str = "OM_FAULT_INJECT";
     /// Fixed namespace bundle count for topic→ownership routing (design/05).
     pub const NUM_BUNDLES: &str = "NUM_BUNDLES";
+    /// Topic→bundle mapping version (`1`/`v1` legacy, `2`/`v2` logical+stride; default v2).
+    pub const BUNDLE_MAP_VERSION: &str = "BUNDLE_MAP_VERSION";
     /// Soft density cap; over this LoadManager semi-auto unloads (design/05).
     pub const MAX_BUNDLES_PER_BROKER: &str = "MAX_BUNDLES_PER_BROKER";
     /// Cool-down between semi-auto unloads (seconds).

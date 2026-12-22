@@ -38,7 +38,7 @@ Changing a path or field name is an ops-contract break and must update `om-admin
 | `PUT .../namespaces/{tenant}/{ns}` | Policy: persistence E/Qw/Qa, retention, quota, `MinBookies` (writes Meta and the local quota cache; Create reads the cache, [07 §4.1](./07-multitenancy.md)) |
 | `DELETE .../namespaces/{tenant}/{ns}` | Delete ns (409 if topics/ownership remain; `?force=true` cascades) |
 | `PUT .../topics/{topic}` | Create logical topic (default N=1, physical `{topic}-partition-0`) |
-| `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused |
+| `PUT .../topics/{topic}/partitions?n=N` | Persist partition metadata and ensure `{topic}-partition-{0..N-1}` (N≥1); shrink of N is refused. Each physical shard may hop to its bundle owner |
 | `GET .../topics/{topic}/partitions` | Read partition count `{ "partitions": N }` (missing meta → `1`) |
 | `DELETE .../topics/{topic}` | Delete all physical partition indexes under the logical topic and clear `part/`, that topic's `cur/` keys, schema, and `idem/`. With `force`, `OL Delete` each remaining chain id and `MarkOrphan` on failure. Or delete `{topic}-partition-{i}` directly |
 | `DELETE .../topics/{topic}/subscriptions/{sub}` | Delete a durable subscription: stop the local dispatcher and delete the main cursor plus per-ledger AckSet keys. CloseConsumer does **not** take this path |
@@ -97,7 +97,7 @@ The Admin HTTP **service lives only on Broker**. On-call and scripts use `omctl`
 | `GET .../topics/{topic}/internalStats` | **Implemented** (on-demand ordered `ledgers[]`; logical names expand physical partitions; entries/size pending OL) |
 | `GET .../brokers` | **Implemented** (NodeStore) |
 | `POST .../load` | **Implemented** (local Acquire); `?broker=` → **Admin HTTP forward** to peer local load (NodeStore `admin_http`; `X-OM-Load-Forwarded` anti-loop) |
-| Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (clients may hop/retry) |
+| Topic PUT placement | **Implemented**: non least-loaded → **409** JSON `preferredBroker` / `preferredAddr` (clients may hop/retry). Multi-partition create forwards each physical shard to its owner |
 | `GET .../ledgers/orphans` | **Implemented** (OL MarkOrphan list) |
 | `POST .../ledgers/{id}/delete` | **Implemented** (`?confirm=delete`; via OL Client Delete; no disk scan) |
 

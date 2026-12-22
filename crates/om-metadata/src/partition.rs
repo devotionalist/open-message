@@ -19,12 +19,27 @@ pub fn physical_partition_leaf(logical_topic: &str, index: i32) -> String {
     format!("{logical_topic}{}{index}", meta_kv::PARTITION_NAME_INFIX)
 }
 
+/// Split a physical leaf `{logical}-partition-{i}` into `(logical, i)`.
+///
+/// Steps:
+/// 1. Split on the last [`meta_kv::PARTITION_NAME_INFIX`].
+/// 2. Require a non-empty logical prefix and a non-negative decimal index.
+/// 3. Return `None` when the leaf is not a physical shard name.
+pub fn split_physical_partition_leaf(topic_leaf: &str) -> Option<(&str, i32)> {
+    let (logical, idx) = topic_leaf.rsplit_once(meta_kv::PARTITION_NAME_INFIX)?;
+    if logical.is_empty() {
+        return None;
+    }
+    let index: i32 = idx.parse().ok()?;
+    if index < 0 {
+        return None;
+    }
+    Some((logical, index))
+}
+
 /// True when `topic_leaf` looks like `{name}-partition-{i}` (physical shard name).
 pub fn is_physical_partition_leaf(topic_leaf: &str) -> bool {
-    topic_leaf
-        .rsplit_once(meta_kv::PARTITION_NAME_INFIX)
-        .and_then(|(_, idx)| idx.parse::<i32>().ok())
-        .is_some()
+    split_physical_partition_leaf(topic_leaf).is_some()
 }
 
 impl Store {
@@ -117,6 +132,11 @@ mod tests {
         assert!(is_physical_partition_leaf("orders-partition-0"));
         assert!(!is_physical_partition_leaf("orders"));
         assert!(!is_physical_partition_leaf("orders-partition-"));
+        assert_eq!(
+            split_physical_partition_leaf("orders-partition-2"),
+            Some(("orders", 2))
+        );
+        assert_eq!(split_physical_partition_leaf("orders-partition--1"), None);
     }
 
     #[tokio::test]

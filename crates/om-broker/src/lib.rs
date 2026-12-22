@@ -66,6 +66,8 @@ pub struct Config {
     pub create_ratio_pct: u32,
     /// Fixed number of hash ranges per namespace (design/05); default 4.
     pub num_bundles: u32,
+    /// Topic→bundle mapping version (design/05); default v2 logical hash + partition stride.
+    pub bundle_map_version: om_metadata::BundleMapVersion,
     /// Soft density cap for semi-auto unload (design/05 `max_bundles_per_broker`).
     pub max_bundles_per_broker: u32,
     /// Minimum seconds between semi-auto rebalance unloads.
@@ -94,6 +96,7 @@ impl Default for Config {
             min_bookies: 1,
             create_ratio_pct: om_ol::DEFAULT_CREATE_RATIO_PCT,
             num_bundles: om_metadata::DEFAULT_NUM_BUNDLES,
+            bundle_map_version: om_metadata::BundleMapVersion::default(),
             max_bundles_per_broker: 32,
             rebalance_cooldown: Duration::from_secs(30),
             e1_loss: E1LossPolicy::default(),
@@ -117,6 +120,7 @@ pub struct BrokerDeps {
 /// 5. Optional overrides: `AUTH_TOKEN`, `OL_E` / `OL_QW` / `OL_QA`, `MIN_BOOKIES`, `MIN_BROKERS`, `MIN_BOOKIE_CREATE_RATIO_PCT`, `PERSIST_IDEM`.
 /// 6. Size roll `OM_ROLL_MAX_ENTRIES` (default [`keys::env::DEFAULT_ROLL_MAX_ENTRIES`]; `0` disables) and time roll `ROLL_EVERY` seconds.
 /// 7. When `OM_METRICS_ADDR` is unset, listen on [`om_admin::DEFAULT_BROKER_METRICS_ADDR`]; empty disables.
+/// 8. Optional `NUM_BUNDLES` and `BUNDLE_MAP_VERSION` (`1`/`v1` or `2`/`v2`; default v2).
 pub fn env_config() -> Config {
     use keys::env;
     let mut c = Config::default();
@@ -177,6 +181,11 @@ pub fn env_config() -> Config {
     }
     if let Some(n) = env_parse::<u32>(env::NUM_BUNDLES) {
         c.num_bundles = n.max(1);
+    }
+    if let Ok(v) = std::env::var(env::BUNDLE_MAP_VERSION) {
+        if let Some(ver) = om_metadata::BundleMapVersion::parse(&v) {
+            c.bundle_map_version = ver;
+        }
     }
     if let Some(n) = env_parse::<u32>(env::MAX_BUNDLES_PER_BROKER) {
         c.max_bundles_per_broker = n.max(1);
