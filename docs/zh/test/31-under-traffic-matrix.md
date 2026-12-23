@@ -111,6 +111,7 @@
 | 大量并发查找不把元数据打满 | 并发 Lookup 全成功（`M-L1`） | 已通过 |
 | 加压中动态加 Shared / Key_Shared | 生产中途加人，最终 unique 覆盖（`M-ST2`） | 已通过 |
 | 只压写入看 QPS | 仅调参看吞吐 | 辅助（不能单独算压力通过） |
+| 吞吐基线（固定形状） | 100 万条 / 256B / BatchSend 128 / 3 分区 / conc=8 / pipeline=32 / linger 5ms / 经 Proxy；脚本 `scripts/k8s-stress-baseline.sh`。默认 `k8s-stress.sh` 不算这条基线 | 辅助（对标历史约 8 万 qps） |
 
 **压力小结**：门禁要求的「完整接口 + 读写抽干」与上表 Shared/Nack、Lookup、动态加人专项均已通过。
 
@@ -202,8 +203,11 @@ OM_SKIP_BUILD=1 DRILL_DURATION=4m OM_MSG_COUNT=4000 ./scripts/k8s-client-api-gat
 # 接口：四种订阅模式 + P0 边界（OM_SCENARIO=all）
 OM_MATRIX_SECTION=modes ./scripts/k8s-scenario-matrix.sh
 
-# 压力：写入 + 消费抽干
+# 压力：写入 + 消费抽干（门禁短压测，不是 8 万 qps 基线）
 OM_STRESS_MODE=incluster OM_CONSUME=1 ./scripts/k8s-stress.sh
+
+# 吞吐基线：100 万 / 256B / batch 128 / 3 分区 / conc=8 / pipeline=32 / linger 5ms / Proxy
+./scripts/k8s-stress-baseline.sh
 
 # 故障：持续流量演练
 OM_SKIP_BUILD=1 ./scripts/k8s-fault-drill.sh

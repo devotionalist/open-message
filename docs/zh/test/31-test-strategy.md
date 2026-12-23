@@ -157,6 +157,23 @@ cargo test -p om-wire -p om-broker -p om-proxy -p om-metadata -p om-ol -p om-tes
 
 ## 6. 压力测试（Stress / Load）
 
+### 6.0 吞吐基线（固定形状）
+
+对标历史约 **8 万 msg/s** 的 produce 数字时，必须用同一形状，禁止拿默认 `k8s-stress.sh`（单条 Send、单分区、2 万条）去比。
+
+| 项 | 固定值 |
+|---|---|
+| 条数 | **1000000** |
+| 大小 | **256 B** |
+| 发送 | **BatchSend**，一批 **128** 条，`linger` **5 ms** |
+| 分区 | **3** |
+| 并发 | `conc=8`，`pipeline=32` |
+| 入口 | **Proxy**（in-cluster `omstress`） |
+| 消费 | 默认 **produce + consume 抽干**（`OM_CONSUME=1`） |
+
+入口：`scripts/k8s-stress-baseline.sh`。  
+`scripts/k8s-stress.sh` 与 `k8s-client-api-gate.sh` 仍是门禁短压测（正确性 / 抽干），不是这条吞吐基线。
+
 ### 6.1 定义
 
 在目标拓扑上加压，验证**性能与背压行为**符合 [30](../develop/design/30-engineering-quality.md) / 设计天花板，而非「打挂即过」。

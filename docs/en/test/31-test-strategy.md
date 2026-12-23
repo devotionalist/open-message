@@ -157,6 +157,23 @@ Authoritative scenarios: this doc’s fault layer + [27](../develop/design/27-du
 
 ## 6. Stress / Load tests
 
+### 6.0 Throughput baseline (fixed shape)
+
+When comparing to the historical **~80k msg/s** produce figure, use this exact shape. Do not compare against default `k8s-stress.sh` (single Send, one partition, 20k messages).
+
+| Item | Fixed value |
+|---|---|
+| Count | **1000000** |
+| Size | **256 B** |
+| Send | **BatchSend**, **128** messages per batch, linger **5 ms** |
+| Partitions | **3** |
+| Concurrency | `conc=8`, `pipeline=32` |
+| Entry | **Proxy** (in-cluster `omstress`) |
+| Consume | Default **produce + drain consume** (`OM_CONSUME=1`) |
+
+Entry point: `scripts/k8s-stress-baseline.sh`.  
+`scripts/k8s-stress.sh` and `k8s-client-api-gate.sh` remain the short gate stress (correctness / drain), not this throughput baseline.
+
 ### 6.1 Definition
 
 Load the target topology to verify **performance and backpressure behavior** match [30](../develop/design/30-engineering-quality.md) / design ceilings — not “crash it and pass”.

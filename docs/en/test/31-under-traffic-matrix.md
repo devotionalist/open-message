@@ -107,6 +107,7 @@ Automation: `bins/omscenario` (`OM_SCENARIO`) + `scripts/k8s-scenario-matrix.sh`
 | Lookup storm does not melt Meta | Concurrent Lookups all succeed (`M-L1`) | Pass |
 | Dynamic Shared / Key_Shared under stress | Add consumers mid-produce; unique cover (`M-ST2`) | Pass |
 | Produce-only QPS knobs | Tuning only | Aux (not a stress Pass alone) |
+| Throughput baseline (fixed shape) | 1e6 msgs / 256B / BatchSend 128 / 3 partitions / conc=8 / pipeline=32 / linger 5ms / via Proxy; `scripts/k8s-stress-baseline.sh`. Default `k8s-stress.sh` is not this baseline | Aux (compare to historical ~80k qps) |
 
 ---
 
@@ -191,6 +192,7 @@ Split:
 ```bash
 OM_MATRIX_SECTION=modes ./scripts/k8s-scenario-matrix.sh
 OM_STRESS_MODE=incluster OM_CONSUME=1 ./scripts/k8s-stress.sh
+./scripts/k8s-stress-baseline.sh
 OM_SKIP_BUILD=1 ./scripts/k8s-fault-drill.sh
 OM_MATRIX_SECTION=fault ./scripts/k8s-scenario-matrix.sh
 ./scripts/k8s-broker-scale-lb.sh

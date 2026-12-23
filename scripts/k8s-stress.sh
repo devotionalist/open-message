@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Single-partition stress baseline (design/31 §6).
+# Short gate stress (design/31 §6A): default single Send, one partition, 20k.
+# Throughput baseline (~80k shape) is scripts/k8s-stress-baseline.sh (design/31 §6.0).
 # Prefers in-cluster omstress (no port-forward RTT). Falls back to host port-forward.
 # Results → tmp/ops-records/ (gitignored).
 set -euo pipefail
