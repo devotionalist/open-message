@@ -1,0 +1,11 @@
+# Local Oxia HA + Bookie overlay for namespace open-message.
+# Images stay *:local with imagePullPolicy Never (see vendored manifests).
+#
+#   kubectl apply -k deploy/local-ol
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: open-message
+resources:
+  - ../k8s/open-ledger
+patches:
+  - path: patch-bookie-dns.yaml

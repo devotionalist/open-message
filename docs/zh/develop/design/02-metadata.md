@@ -179,6 +179,7 @@ flowchart LR
 
 - 每 shard = 独立复制组（Raft-like）；**同 key 线性化，异 key 并行**。  
 - API：`Get` / `Cas(expectVersion)` / `Delete`。  
+- `expectVersion == 0` 表示 create-if-absent。Oxia 分片上第一条记录的 `version_id` 可以是 `0`，适配层对外暴露 `version_id + 1`，避免把已存在记录的更新误当成创建。  
 - 禁止跨 key 事务；跨 key 用有序步骤 + 幂等补偿。
 
 ### 3.1 滚本算法（已定：预创建后继 → 挂链切写 → 旧本排空后自动 Close，禁止跨系统单 CAS）
@@ -404,12 +405,18 @@ Metadata 适配层（本仓 · 同一 Store 接口）
 | 为何唯一生产 | 为大规模 meta 设计；与 Pulsar 元数据演进同向；**放弃 OpenKV** 以免双 Meta gRPC 栈 |
 | 客户端 | 官方 / 社区 Oxia client。session 死亡（`session no longer exists`）时桥线程重建 client 并重试该请求一次 |
 | 加分 | Watch、session/TTL（抢主权威仍 Cas + epoch） |
+| 数据面 HA | **3** 个 data server；namespace `default` 的 `replicationFactor=3`、`initialShardCount=3`。任一 server 丢失后仍可 Get/Cas |
+| Coordinator | 独立 Deployment **1** 副本。集群配置放 ConfigMap；集群状态用 `--metadata=configmap` 持久化，重启后可恢复。官方 Kubernetes 资源模型即单 coordinator。数据 Get/Cas 在 server 副本上，不经 coordinator |
+| 客户端拨号 | 仍用 headless `oxia.<ns>.svc.cluster.local:6648`。Service 只选 data server，不选 coordinator |
+| 禁止当生产拓扑 | `oxia standalone` / 单 server。standalone 数据目录与 cluster `/data/db`+`/data/wal` 不兼容，切换须重建 Meta PVC 并让 Bookie / Broker 重新登记 |
+
+Coordinator 本阶段不是 raft 三副本：coordinator 重启窗口内已分配 shard 的读写可继续，新的 shard 调度要等 coordinator 回来。多故障域（跨节点）由生产集群节点数保证；单节点 Colima 只能验证进程级 HA，见 [32](./32-operations.md) 与 local-k8s。
 
 ### 9.3 本地部署
 
-- 默认 profile：部署 **Oxia**；`METADATA_BACKEND=oxia`。  
+- 默认 profile：部署 **Oxia HA**（coordinator×1 + server×3，RF=3）；`METADATA_BACKEND=oxia`。  
 - 单测：`METADATA_BACKEND=memory`（不部署 Meta 集群）。  
-- 数据盘跟 Oxia 节点走（hostPath / PVC）。细则见 [deploy/local-k8s.md](../../test/deploy/local-k8s.md)。
+- 数据盘跟 Oxia server 走（hostPath / PVC）。客户端地址保持 `OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`。细则见 [deploy/local-k8s.md](../../test/deploy/local-k8s.md)。
 
 ### 9.4 不选作主路径 / 终态
 

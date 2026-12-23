@@ -258,6 +258,16 @@
 4. **代价**：工作区启用 `tokio_unstable`；console / OTLP 多一组可选依赖；Bytes 改动触及 wire / Broker / Proxy。  
 5. **验收**：Broker `/metrics` 列出 `om_tokio_workers`；未设 `OM_TOKIO_CONSOLE` 与 `OTEL_EXPORTER_OTLP_ENDPOINT` 时进程仍只打日志；`cargo test -p om-wire --test turmoil_partition` 通过。
 
+### 8.11 Oxia 三副本 Meta
+
+1. **问题**：`oxia standalone` 只有一个 Meta 进程。杀掉 `oxia-0` 后 Ownership / Cursor / Bookie registry 全部不可用，不满足 02「持久 + HA」和 32「Meta 法定人数」。  
+2. **选型**：按 Oxia 官方 Kubernetes 模型部署 coordinator×1 + data server×3，`replicationFactor=3`、`initialShardCount=3`。客户端仍拨 `oxia:6648`。Coordinator 状态用 ConfigMap。权威在 [02 §9.2](./02-metadata.md)。  
+3. **放弃**：继续 standalone；RF=1 只加空副本；把 coordinator 放进 `oxia` Service 让客户端误连 admin 口。  
+4. **代价**：standalone PVC 不能原地升级，切换会丢现有 Meta，Bookie / Broker 须重新登记；本阶段 coordinator 仍是 1 副本；单节点 Colima 不能当作跨节点 HA 证据。  
+5. **验收**：`oxia-coordinator` 与 `oxia-0/1/2` Ready；`oxia admin dataserver list` 见 3 节点；删掉一个 server 后经 Proxy 冒烟仍 PASS。
+
+Oxia 分片第一条记录的 `version_id` 可以为 `0`。适配层对外使用 `version_id + 1`，因为本仓 `Cas(expect=0)` 表示 create-if-absent。否则已存在记录无法再更新，NodeStore 心跳会一直 `version conflict`。
+
 ---
 
 ## 9. 相关文档

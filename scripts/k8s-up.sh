@@ -6,7 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT="$(cd "$ROOT/.." && pwd)"
 cd "$ROOT"
 
-CTX="${OM_DOCKER_CTX:-/tmp/om-docker-ctx-$$}"
+# Colima Docker cannot see macOS /tmp; keep the build context under the repo.
+CTX="${OM_DOCKER_CTX:-$ROOT/tmp/om-docker-ctx-$$}"
 cleanup() { rm -rf "$CTX"; }
 trap cleanup EXIT
 
@@ -24,19 +25,31 @@ docker build -f "$CTX/open-message/Dockerfile" -t open-message:local "$CTX"
 echo "==> import into k3s (colima)"
 docker save open-message:local | colima ssh -- sudo k3s ctr images import -
 
-echo "==> apply open-ledger into namespace open-message"
-if [[ -d "$PARENT/open-ledger/deploy/overlays/open-message" ]]; then
-  kubectl apply -k "$PARENT/open-ledger/deploy/overlays/open-message"
-  kubectl -n open-message rollout status statefulset/oxia --timeout=180s
-  kubectl -n open-message rollout status statefulset/bookie --timeout=240s
-  # Older OM deploys kept Oxia/Bookie in open-ledger. Overlay apply does not
-  # delete that live namespace, so drop it after workloads run in open-message.
-  if kubectl get ns open-ledger >/dev/null 2>&1; then
-    echo "==> delete leftover namespace open-ledger"
-    kubectl delete ns open-ledger --wait=true --timeout=180s
+echo "==> apply Oxia HA + Bookie into namespace open-message"
+# Use OM vendored manifests so a sibling standalone Oxia overlay cannot
+# overwrite the 3-server Meta cluster.
+OXIA_REBUILT=0
+if kubectl -n open-message get sts oxia >/dev/null 2>&1; then
+  if kubectl -n open-message get sts oxia -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q standalone; then
+    echo "==> replace standalone Oxia with coordinator + 3 servers (Meta PVC rebuilt)"
+    kubectl -n open-message delete sts oxia --wait=true --timeout=120s
+    kubectl -n open-message delete pvc data-oxia-0 --ignore-not-found --wait=true
+    OXIA_REBUILT=1
   fi
-else
-  echo "skip OL overlay: $PARENT/open-ledger/deploy/overlays/open-message missing" >&2
+fi
+kubectl apply -k "$ROOT/deploy/local-ol"
+kubectl -n open-message rollout status deploy/oxia-coordinator --timeout=180s
+kubectl -n open-message rollout status statefulset/oxia --timeout=240s
+if [[ "$OXIA_REBUILT" == "1" ]]; then
+  echo "==> Meta rebuilt; restart Bookie to re-register"
+  kubectl -n open-message rollout restart statefulset/bookie
+fi
+kubectl -n open-message rollout status statefulset/bookie --timeout=240s
+# Older OM deploys kept Oxia/Bookie in open-ledger. Overlay apply does not
+# delete that live namespace, so drop it after workloads run in open-message.
+if kubectl get ns open-ledger >/dev/null 2>&1; then
+  echo "==> delete leftover namespace open-ledger"
+  kubectl delete ns open-ledger --wait=true --timeout=180s
 fi
 
 echo "==> apply manifests"

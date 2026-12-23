@@ -1,5 +1,6 @@
-# Pull published Hub images and place Oxia / Bookie / Broker / Proxy in
+# Pull published Hub images and place Oxia HA / Bookie / Broker / Proxy in
 # namespace open-message. Oxia key prefixes stay /om/ and /open-ledger/.
+# Oxia is coordinator + 3 data servers (RF=3); clients still dial oxia:6648.
 #
 #   kubectl apply -k deploy/hub
 apiVersion: kustomize.config.k8s.io/v1beta1

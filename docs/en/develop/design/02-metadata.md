@@ -171,7 +171,9 @@ flowchart LR
 ## 3. Single-shard concurrency model
 
 - Each shard = independent replication group (Raft-like); **same key linearized, different keys parallel**.  
-- API: `Get` / `Cas(expectVersion)` / `Delete`.  
+- API: `Get` / `Cas(expectVersion)` / `Delete`.
+- `expectVersion == 0` means create-if-absent. The first record on an Oxia shard can have `version_id == 0`; the adapter exposes `version_id + 1` so an update of an existing record is not treated as a create.  
+- `expectVersion == 0` means create-if-absent. The first record on an Oxia shard can have `version_id == 0`; the adapter exposes `version_id + 1` so an update of an existing record is not treated as a create.  
 - No cross-key transactions; cross-key uses ordered steps + idempotent compensation.
 
 ### 3.1 Roll-ledger algorithm (decided: pre-create successor → attach and switch writes → drain then auto-Close old; forbid single cross-system CAS)
@@ -397,12 +399,18 @@ Production backend (Oxia) must pass:
 | Why sole production | designed for large-scale meta; aligned with Pulsar metadata evolution; **OpenKV abandoned** to avoid dual Meta gRPC stacks |
 | Client | official / community Oxia client. On session death (`session no longer exists`) the bridge thread rebuilds the client and retries that request once |
 | Extras | Watch, session/TTL (Acquire authority still Cas + epoch) |
+| Data-plane HA | **3** data servers; namespace `default` uses `replicationFactor=3` and `initialShardCount=3`. Get/Cas still work after any one server is lost |
+| Coordinator | Separate Deployment, **1** replica. Cluster config lives in a ConfigMap; cluster status is persisted with `--metadata=configmap` so a restart can recover. That is the official Kubernetes resource model. Data Get/Cas run on server replicas, not through the coordinator |
+| Client dial | Still the headless `oxia.<ns>.svc.cluster.local:6648`. The Service selects data servers only, not the coordinator |
+| Forbidden as production topology | `oxia standalone` / a single server. Standalone data dirs are incompatible with cluster `/data/db` + `/data/wal`; switching rebuilds Meta PVCs and requires Bookie / Broker to re-register |
+
+The coordinator is not a 3-replica raft in this stage: during a coordinator restart, already assigned shards keep serving reads and writes; new shard scheduling waits until the coordinator is back. Cross-node fault domains come from production node count. Single-node Colima can only prove process-level HA; see [32](./32-operations.md) and local-k8s.
 
 ### 9.3 Local deploy
 
-- Default profile: deploy **Oxia**; `METADATA_BACKEND=oxia`.  
+- Default profile: deploy **Oxia HA** (coordinator×1 + server×3, RF=3); `METADATA_BACKEND=oxia`.  
 - Unit tests: `METADATA_BACKEND=memory` (do not deploy a Meta cluster).  
-- Data disks follow Oxia nodes (hostPath / PVC). Details: [deploy/local-k8s.md](../../zh/test/deploy/local-k8s.md).
+- Data disks follow Oxia servers (hostPath / PVC). Client address stays `OXIA_ADDR=oxia.open-message.svc.cluster.local:6648`. Details: [deploy/local-k8s.md](../../zh/test/deploy/local-k8s.md).
 
 ### 9.4 Not primary path / not end state
 

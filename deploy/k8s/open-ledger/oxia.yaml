@@ -1,31 +1,196 @@
-# Vendored from open-ledger deploy/k8s/oxia.yaml for Hub one-click install.
-# Single-node Oxia for local k3s (metadata + AutoRecovery coordination).
+# Oxia HA for OM k8s: coordinator + 3 data servers (RF=3).
+# Clients keep dialing oxia.<ns>.svc.cluster.local:6648.
+# Matches Oxia 0.16 flags on oxia/oxia:latest. Design: 02 §9.2.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: oxia-coordinator
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oxia-coordinator
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oxia-coordinator
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oxia-coordinator
+subjects:
+  - kind: ServiceAccount
+    name: oxia-coordinator
+    namespace: open-message
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oxia-cluster
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+data:
+  config.yaml: |
+    namespaces:
+      - name: default
+        initialShardCount: 3
+        replicationFactor: 3
+    servers:
+      - public: oxia-0.oxia.open-message.svc.cluster.local:6648
+        internal: oxia-0.oxia.open-message.svc.cluster.local:6649
+      - public: oxia-1.oxia.open-message.svc.cluster.local:6648
+        internal: oxia-1.oxia.open-message.svc.cluster.local:6649
+      - public: oxia-2.oxia.open-message.svc.cluster.local:6648
+        internal: oxia-2.oxia.open-message.svc.cluster.local:6649
+    allowExtraAuthorities:
+      - oxia.open-message.svc.cluster.local:6648
+---
 apiVersion: v1
 kind: Service
 metadata:
   name: oxia
-  namespace: open-ledger
+  namespace: open-message
   labels:
     app: oxia
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app: oxia
   ports:
     - name: oxia
       port: 6648
       targetPort: oxia
+    - name: internal
+      port: 6649
+      targetPort: internal
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oxia-coordinator
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+spec:
+  selector:
+    app: oxia-coordinator
+  ports:
+    - name: admin
+      port: 6651
+      targetPort: admin
+    - name: internal
+      port: 6649
+      targetPort: internal
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oxia-coordinator
+  namespace: open-message
+  labels:
+    app: oxia-coordinator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oxia-coordinator
+  template:
+    metadata:
+      labels:
+        app: oxia-coordinator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: oxia-coordinator
+      containers:
+        - name: coordinator
+          image: oxia/oxia:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - oxia
+            - coordinator
+            - --cconfig=/oxia/cluster/config.yaml
+            - --metadata=configmap
+            - --k8s-configmap-name=oxia-status
+            - --k8s-namespace=$(POD_NAMESPACE)
+            - --admin-addr=0.0.0.0:6651
+            - --internal-addr=0.0.0.0:6649
+            - --metrics-addr=0.0.0.0:8080
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: admin
+              containerPort: 6651
+            - name: internal
+              containerPort: 6649
+            - name: metrics
+              containerPort: 8080
+          volumeMounts:
+            - name: cluster-config
+              mountPath: /oxia/cluster
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: admin
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: cluster-config
+          configMap:
+            name: oxia-cluster
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: oxia
-  namespace: open-ledger
+  namespace: open-message
   labels:
     app: oxia
 spec:
   serviceName: oxia
-  replicas: 1
+  replicas: 3
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: oxia
@@ -33,6 +198,9 @@ spec:
     metadata:
       labels:
         app: oxia
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
     spec:
       containers:
         - name: oxia
@@ -40,19 +208,39 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - oxia
-            - standalone
-            - --data-dir=/data
+            - server
+            - --public-addr=0.0.0.0:6648
+            - --internal-addr=0.0.0.0:6649
+            - --metrics-addr=0.0.0.0:8080
+            - --wal-dir=/data/wal
+            - --data-dir=/data/db
+            - --db-cache-size-mb=100
           ports:
             - name: oxia
               containerPort: 6648
+            - name: internal
+              containerPort: 6649
+            - name: metrics
+              containerPort: 8080
           volumeMounts:
             - name: data
               mountPath: /data
           readinessProbe:
+            exec:
+              command:
+                - oxia
+                - health
+                - --host
+                - localhost
+                - --port
+                - "6649"
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
             tcpSocket:
               port: oxia
-            initialDelaySeconds: 2
-            periodSeconds: 5
+            initialDelaySeconds: 10
+            periodSeconds: 10
           resources:
             requests:
               cpu: 50m
@@ -68,3 +256,16 @@ spec:
         resources:
           requests:
             storage: 1Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: oxia
+  namespace: open-message
+  labels:
+    app: oxia
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: oxia

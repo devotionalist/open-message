@@ -5,7 +5,7 @@ metadata:
   namespace: open-message
 spec:
   serviceName: broker
-  replicas: 4
+  replicas: 3
   selector:
     matchLabels:
       app: broker

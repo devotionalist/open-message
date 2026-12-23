@@ -4,7 +4,7 @@
 
 Runbook directory: [README.md](../../zh/usage/ops/README.md).  
 Drill requirements in §6; fault scenarios against [31](../../zh/test/31-test-strategy.md). Raw output goes to local `tmp/ops-records/`, not docs.  
-Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** production-equivalent).
+Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** production-equivalent: 3 Oxia servers on single-node Colima prove process failure only, not a cross-node fault domain).
 
 **Purpose**: Turn HA/self-heal design into on-call executable steps; no runbook / no metrics / no Admin → cannot claim “production operable”.
 
@@ -45,7 +45,7 @@ Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** 
 [ ] StorageClass / PVC convention clear (test: om-hostpath; production: separate doc)
 [ ] OM/OL Meta key prefix isolation (/open-message vs /open-ledger)
 [ ] Image versions recorded in release notes
-[ ] Min topology: Proxy×2, Broker×2, Bookie×(Qa requirement), Meta quorum
+[ ] Min topology: Proxy×2, Broker×2, Bookie×(Qa requirement), Oxia coordinator×1 + data server×3 (RF=3)
 ```
 
 ---
@@ -57,7 +57,7 @@ Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** 
 A local / OM cluster places Meta, Bookie, Broker, and Proxy in one Kubernetes namespace `open-message`. OL ledger Meta still uses Oxia prefix `/open-ledger/`, isolated from `/om/`. Do not create a separate `open-ledger` namespace.
 
 ```text
-1. Meta (Oxia/OpenKV) healthy
+1. Meta healthy: Oxia coordinator Ready and 3 data servers Ready (RF=3)
 2. openledgerd (+ AR) registered in OL Meta
 3. Broker registers NodeStore; probes Meta + OL
 4. Proxy; points at Broker service discovery
@@ -69,7 +69,7 @@ A local / OM cluster places Meta, Bookie, Broker, and Proxy in one Kubernetes na
 
 | Component | Ready condition (conceptual) |
 |---|---|
-| Meta | Quorum; read/write probe OK |
+| Meta | coordinator Ready; ≥2 Oxia servers Ready (RF=3 quorum); read/write probe OK |
 | Bookie | cookie/disk writable; gRPC up; visible in registry |
 | Broker | Meta+OL reachable; no “half-loaded external writes” |
 | Proxy | Upstream reachable; frame validation on |

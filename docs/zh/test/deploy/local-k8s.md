@@ -72,7 +72,7 @@ flowchart TB
 | Proxy | Deployment，**2 副本**（滚动时 `maxUnavailable: 0`） | 无状态 |
 | Broker | StatefulSet，≥2 | 可选空Dir（无消息盘） |
 | Bookie / openledgerd | StatefulSet，≥2（M1 可 1） | **PVC → hostPath**（Journal + ledger；见 open-ledger） |
-| **Metadata（二选一）** | **Oxia（默认）** 或 **OpenKV** Gateway+Meta+Storage | **PVC → hostPath**（见 design/02 §9） |
+| **Metadata（默认 Oxia HA）** | coordinator Deployment×1 + data server StatefulSet×3，RF=3；客户端仍拨 `oxia:6648` | 每个 server 一块 **PVC → hostPath**（见 design/02 §9） |
 | Chaos / Traffic | Job/Deployment | 无 |
 
 Broker **不**再跑自研 Meta Pod。  
@@ -129,7 +129,9 @@ reclaimPolicy: Delete
   bookie-0/ledgers
   bookie-1/journal
   bookie-1/ledgers
-  oxia-0/data          # 默认 Meta：Oxia
+  oxia-0/data          # Oxia HA data server
+  oxia-1/data
+  oxia-2/data
   openkv/              # 可选 Meta：OpenKV storage/meta 数据目录
 ```
 
@@ -190,7 +192,7 @@ kubectl apply -k deploy/k8s/
 # 安装 om-hostpath（hostpath CSI 或 local-path）后再 apply StatefulSet
 ```
 
-单节点 kind 足够 M1；M2 quorum / 杀 Bookie 建议 **≥2 worker** 或至少 **多 Bookie 副本同节点不同 PVC**（同节点杀 Pod 仍可测进程故障；杀节点级需多节点）。
+单节点 kind / Colima 足够验证 Oxia 杀一个 data server、Bookie 进程故障；**不能**当作跨节点 Meta HA 证据。M2 杀节点级故障需要多 worker。
 
 ---
 

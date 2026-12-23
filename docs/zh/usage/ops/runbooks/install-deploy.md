@@ -38,7 +38,7 @@
 脚本会：
 
 1. `kubectl apply -k` Hub overlay（`deploy/hub`）  
-2. 按 32 §3.1 等待 Oxia → Bookie → Broker → Proxy Ready  
+2. 按 32 §3.1 等待 Oxia coordinator 与 3 个 data server → Bookie → Broker → Proxy Ready  
 3. 用 Hub 镜像跑 `omexample`，经 Proxy 做 Produce → Consume → Ack  
 
 可覆盖：
@@ -75,7 +75,7 @@ kubectl -n open-message port-forward svc/proxy 6650:6650
 ## 5. 验证
 
 - 端到端收发成功；脚本输出含 `customer-acceptance: PASS`。  
-- `kubectl -n open-message get pods`：oxia / bookie / broker / proxy 均为 Ready。  
+- `kubectl -n open-message get pods`：`oxia-coordinator`、`oxia-0/1/2`、bookie / broker / proxy 均为 Ready。  
 - `index_ledger_missing_ol`（若有）为 0。
 
 ## 6. 事后

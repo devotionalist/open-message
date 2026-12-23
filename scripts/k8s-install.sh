@@ -55,6 +55,18 @@ for line in text.splitlines(True):
 pathlib.Path(path).write_text("".join(out))
 PY
 
+# Standalone Oxia cannot be upgraded in place: data dirs differ from the
+# 3-server cluster. Drop the old StatefulSet/PVC before applying HA manifests.
+OXIA_REBUILT=0
+if kubectl -n "$NS" get sts oxia >/dev/null 2>&1; then
+  if kubectl -n "$NS" get sts oxia -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q standalone; then
+    echo "==> replace standalone Oxia with coordinator + 3 servers (Meta PVC rebuilt)"
+    kubectl -n "$NS" delete sts oxia --wait=true --timeout=120s
+    kubectl -n "$NS" delete pvc data-oxia-0 --ignore-not-found --wait=true
+    OXIA_REBUILT=1
+  fi
+fi
+
 echo "==> apply Hub overlay (images ${HUB_USER}/*:${OM_TAG}/${OL_TAG})"
 kubectl apply -k "$OVERLAY/hub"
 kubectl -n "$NS" delete deploy,svc metakv console --ignore-not-found
@@ -63,7 +75,14 @@ if kubectl get ns open-ledger >/dev/null 2>&1; then
 fi
 
 echo "==> wait Meta / Bookie / Broker / Proxy"
-kubectl -n "$NS" rollout status statefulset/oxia --timeout=180s
+kubectl -n "$NS" rollout status deploy/oxia-coordinator --timeout=180s
+kubectl -n "$NS" rollout status statefulset/oxia --timeout=240s
+if [[ "$OXIA_REBUILT" == "1" ]]; then
+  echo "==> Meta rebuilt; restart Bookie / Broker / Proxy to re-register"
+  kubectl -n "$NS" rollout restart statefulset/bookie
+  kubectl -n "$NS" rollout restart statefulset/broker
+  kubectl -n "$NS" rollout restart deploy/proxy
+fi
 kubectl -n "$NS" rollout status statefulset/bookie --timeout=300s
 kubectl -n "$NS" rollout status statefulset/broker --timeout=240s
 kubectl -n "$NS" rollout status deploy/proxy --timeout=180s

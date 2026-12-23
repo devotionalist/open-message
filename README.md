@@ -164,7 +164,7 @@ cargo test
 Local K8s:
 
 ```bash
-./scripts/k8s-install.sh          # Hub images: jinopen/open-message (+ OL / Oxia)
+./scripts/k8s-install.sh          # Hub images: jinopen/open-message (+ OL / Oxia HA)
 ./scripts/k8s-up.sh               # rebuild local images after code changes
 ./scripts/k8s-customer-accept.sh
 ./scripts/k8s-stress.sh

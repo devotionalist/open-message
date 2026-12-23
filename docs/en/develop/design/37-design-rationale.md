@@ -257,6 +257,16 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 4. **Cost**: Workspace `tokio_unstable`; optional console / OTLP dependencies; Bytes touches wire / Broker / Proxy.  
 5. **Acceptance**: Broker `/metrics` lists `om_tokio_workers`; with `OM_TOKIO_CONSOLE` and `OTEL_EXPORTER_OTLP_ENDPOINT` unset the process only logs; `cargo test -p om-wire --test turmoil_partition` passes.
 
+### 8.11 Three-replica Oxia Meta
+
+1. **Problem**: `oxia standalone` is a single Meta process. Killing `oxia-0` makes Ownership / Cursor / Bookie registry unavailable, which fails 02 “durable + HA” and 32 “Meta quorum”.  
+2. **Choice**: Follow the official Oxia Kubernetes model: coordinator×1 + data server×3, `replicationFactor=3`, `initialShardCount=3`. Clients still dial `oxia:6648`. Coordinator status uses a ConfigMap. Authority: [02 §9.2](./02-metadata.md).  
+3. **Rejected**: Keep standalone; RF=1 with idle extra replicas; putting the coordinator on the `oxia` Service so clients hit the admin port.  
+4. **Cost**: A standalone PVC cannot be upgraded in place; the switch drops existing Meta and Bookie / Broker must re-register; the coordinator stays 1 replica in this stage; single-node Colima is not cross-node HA evidence.  
+5. **Acceptance**: `oxia-coordinator` and `oxia-0/1/2` Ready; `oxia admin dataserver list` shows 3 nodes; Proxy smoke still PASSes after deleting one server.
+
+The first record on an Oxia shard can have `version_id == 0`. The adapter exposes `version_id + 1` because this repo treats `Cas(expect=0)` as create-if-absent. Otherwise an existing record cannot be updated and NodeStore heartbeats stay on `version conflict`.
+
 ---
 
 ## 9. Related docs

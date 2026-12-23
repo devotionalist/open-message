@@ -39,7 +39,7 @@ Images (linux/amd64, **cargo `--release`**, not a `target/debug` test build):
 The script:
 
 1. `kubectl apply -k` the Hub overlay (`deploy/hub`)  
-2. Waits in 32 §3.1 order: Oxia → Bookie → Broker → Proxy Ready  
+2. Waits in 32 §3.1 order: Oxia coordinator and 3 data servers → Bookie → Broker → Proxy Ready  
 3. Runs `omexample` from the Hub image: Produce → Consume → Ack through Proxy  
 
 Overrides:
@@ -76,7 +76,7 @@ kubectl -n open-message port-forward svc/proxy 6650:6650
 ## 5. Verification
 
 - End-to-end produce/consume succeeds; script output contains `customer-acceptance: PASS`.  
-- `kubectl -n open-message get pods`: oxia / bookie / broker / proxy are Ready.  
+- `kubectl -n open-message get pods`: `oxia-coordinator`, `oxia-0/1/2`, bookie / broker / proxy are Ready.  
 - `index_ledger_missing_ol` (if present) is 0.
 
 ## 6. Aftermath

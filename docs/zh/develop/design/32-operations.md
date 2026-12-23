@@ -4,7 +4,7 @@
 
 Runbook 落盘目录：[README.md](../../usage/ops/README.md)。  
 演练要求见本文 §6；故障场景对照 [31](../../test/31-test-strategy.md)。原始输出写本地 `tmp/ops-records/`，不进 docs。  
-本地测试拓扑：[local-k8s.md](../../test/deploy/local-k8s.md)（**非生产等价**）。
+本地测试拓扑：[local-k8s.md](../../test/deploy/local-k8s.md)（**非生产等价**：单节点 Colima 上的 3 个 Oxia server 只证明进程故障，不证明跨节点故障域）。
 
 **目的**：把 HA/自愈设计变成值班可执行步骤；无手册 / 无指标 / 无 Admin 不得宣称「生产可运维」。
 
@@ -45,7 +45,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 [ ] StorageClass / PVC 约定明确（测试：om-hostpath；生产：另册）
 [ ] OM/OL Meta key 前缀隔离（/open-message vs /open-ledger）
 [ ] 镜像版本写入发布记录
-[ ] 最小拓扑：Proxy×2、Broker×2、Bookie×(Qa 要求)、Meta 法定人数
+[ ] 最小拓扑：Proxy×2、Broker×2、Bookie×(Qa 要求)、Oxia coordinator×1 + data server×3（RF=3）
 ```
 
 ---
@@ -57,7 +57,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 本地 / OM 集群把 Meta、Bookie、Broker、Proxy 放在同一 Kubernetes 命名空间 `open-message`。OL 账本 Meta 仍用 Oxia 前缀 `/open-ledger/`，与 `/om/` 隔离。不要再单独建 `open-ledger` 命名空间。
 
 ```text
-1. Meta（Oxia/OpenKV）健康
+1. Meta 健康：Oxia coordinator Ready，且 3 个 data server Ready（RF=3）
 2. openledgerd（+ AR）注册到 OL Meta
 3. Broker 注册 NodeStore；探活 Meta + OL
 4. Proxy；指向 Broker 服务发现
@@ -69,7 +69,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 
 | 组件 | Ready 条件（概念） |
 |---|---|
-| Meta | 法定人数；读写探活成功 |
+| Meta | coordinator Ready；≥2 个 Oxia server Ready（RF=3 法定人数）；读写探活成功 |
 | Bookie | cookie/盘可写；gRPC 通；registry 可见 |
 | Broker | Meta+OL 可连；无「半加载对外写」 |
 | Proxy | 上游可连；帧校验开 |

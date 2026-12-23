@@ -90,7 +90,8 @@ impl OxiaKv {
     /// Blocking put with expected version.
     ///
     /// `expect == 0` means create-only (`expected_record_not_exists`).
-    /// Steps: enqueue `Req::Put` → return new version_id.
+    /// Callers pass the OM version (`Oxia version_id + 1`); see [`om_version`].
+    /// Steps: enqueue `Req::Put` → return new OM version.
     pub fn put_sync(&self, key: &str, expect: u64, value: Vec<u8>) -> Result<u64> {
         self.call(|resp| Req::Put {
             key: key.to_string(),
@@ -244,6 +245,28 @@ impl RawStore for OxiaStore {
     }
 }
 
+/// Map an Oxia `version_id` onto the OM/OL CAS version.
+///
+/// Oxia can assign `version_id == 0` to the first record on a shard. OM treats
+/// CAS expect `0` as create-if-absent, so a stored version of `0` would make
+/// every later update look like a create and fail with `VersionConflict`.
+/// Expose `version_id + 1` so existing records always have version `>= 1`.
+fn om_version(version_id: i64) -> u64 {
+    version_id.max(0) as u64 + 1
+}
+
+/// Convert an OM CAS expect-version back to the Oxia `version_id`.
+///
+/// Returns `None` when `expect == 0` (create-if-absent). Otherwise returns
+/// `expect - 1`, including Oxia version `0`.
+fn oxia_version_id(expect: u64) -> Option<i64> {
+    if expect == 0 {
+        None
+    } else {
+        Some((expect - 1) as i64)
+    }
+}
+
 /// Map Oxia client errors onto metadata [`Error`].
 ///
 /// Steps: `KeyNotFound` → `NotFound`; `UnexpectedVersionId` → `VersionConflict`;
@@ -264,6 +287,15 @@ mod tests {
     #[test]
     fn shard_moved_maps_to_shard_moving() {
         assert!(matches!(map_err(OxiaError::ShardMoved), Error::ShardMoving));
+    }
+
+    #[test]
+    fn oxia_version_zero_maps_to_om_version_one() {
+        assert_eq!(om_version(0), 1);
+        assert_eq!(oxia_version_id(1), Some(0));
+        assert_eq!(oxia_version_id(0), None);
+        assert_eq!(om_version(322), 323);
+        assert_eq!(oxia_version_id(323), Some(322));
     }
 }
 
@@ -294,7 +326,7 @@ async fn collect_range_scan(
         out.push((
             r.key,
             r.value.unwrap_or_default().to_vec(),
-            r.version.version_id.max(0) as u64,
+            om_version(r.version.version_id),
         ));
     }
     Ok(out)
@@ -342,7 +374,7 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                     let mut out = match client.get(key.clone()).await {
                         Ok(rec) => Ok((
                             rec.value.unwrap_or_default().to_vec(),
-                            rec.version.version_id.max(0) as u64,
+                            om_version(rec.version.version_id),
                         )),
                         Err(e) => Err(map_err(e)),
                     };
@@ -351,7 +383,7 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                         out = match client.get(key).await {
                             Ok(rec) => Ok((
                                 rec.value.unwrap_or_default().to_vec(),
-                                rec.version.version_id.max(0) as u64,
+                                om_version(rec.version.version_id),
                             )),
                             Err(e) => Err(map_err(e)),
                         };
@@ -366,22 +398,21 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                 } => {
                     let put_once = |client: &OxiaClient, key: String, value: Vec<u8>| {
                         let mut put = client.put(key, value);
-                        put = if expect == 0 {
-                            put.expected_record_not_exists()
-                        } else {
-                            put.expected_version_id(expect as i64)
+                        put = match oxia_version_id(expect) {
+                            None => put.expected_record_not_exists(),
+                            Some(id) => put.expected_version_id(id),
                         };
                         put
                     };
                     let mut out = put_once(&client, key.clone(), value.clone())
                         .await
-                        .map(|r| r.version.version_id.max(0) as u64)
+                        .map(|r| om_version(r.version.version_id))
                         .map_err(map_err);
                     if out.as_ref().err().is_some_and(session_dead) {
                         client = reconnect_client(&addr).await;
                         out = put_once(&client, key, value)
                             .await
-                            .map(|r| r.version.version_id.max(0) as u64)
+                            .map(|r| om_version(r.version.version_id))
                             .map_err(map_err);
                     }
                     let _ = resp.send(out);
@@ -389,8 +420,8 @@ fn run_bridge(addr: String, rx: Receiver<Req>, ready: SyncSender<std::result::Re
                 Req::Delete { key, expect, resp } => {
                     let del_once = |client: &OxiaClient, key: String| {
                         let mut del = client.delete(key);
-                        if expect != 0 {
-                            del = del.expected_version_id(expect as i64);
+                        if let Some(id) = oxia_version_id(expect) {
+                            del = del.expected_version_id(id);
                         }
                         del
                     };

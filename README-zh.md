@@ -164,7 +164,7 @@ cargo test
 本地 K8s：
 
 ```bash
-./scripts/k8s-install.sh          # Hub 镜像：jinopen/open-message（及 OL / Oxia）
+./scripts/k8s-install.sh          # Hub 镜像：jinopen/open-message（及 OL / Oxia HA）
 ./scripts/k8s-up.sh               # 改代码后重建本地镜像
 ./scripts/k8s-customer-accept.sh
 ./scripts/k8s-stress.sh

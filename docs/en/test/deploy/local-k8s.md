@@ -72,7 +72,7 @@ flowchart TB
 | Proxy | Deployment, **2 replicas** (`maxUnavailable: 0` during roll) | Stateless |
 | Broker | StatefulSet, ≥2 | Optional emptyDir (no message disk) |
 | Bookie / openledgerd | StatefulSet, ≥2 (M1 may be 1) | **PVC → hostPath** (Journal + ledger; see open-ledger) |
-| **Metadata (pick one)** | **Oxia (default)** or **OpenKV** Gateway+Meta+Storage | **PVC → hostPath** (see design/02 §9) |
+| **Metadata (default Oxia HA)** | coordinator Deployment×1 + data server StatefulSet×3, RF=3; clients still dial `oxia:6648` | one **PVC → hostPath** per server (see design/02 §9) |
 | Chaos / Traffic | Job/Deployment | None |
 
 Broker **no longer** runs a home-grown Meta Pod.  
@@ -129,7 +129,9 @@ reclaimPolicy: Delete
   bookie-0/ledgers
   bookie-1/journal
   bookie-1/ledgers
-  oxia-0/data          # default Meta: Oxia
+  oxia-0/data          # Oxia HA data server
+  oxia-1/data
+  oxia-2/data
   openkv/              # optional Meta: OpenKV storage/meta data dirs
 ```
 
@@ -190,7 +192,7 @@ kubectl apply -k deploy/k8s/
 # Install om-hostpath (hostpath CSI or local-path) before applying StatefulSet
 ```
 
-Single-node kind is enough for M1; M2 quorum / kill Bookie suggests **≥2 workers** or at least **multi Bookie replicas on same node with different PVCs** (same-node Pod kill still tests process failure; node-level kill needs multi-node).
+Single-node kind / Colima is enough to kill one Oxia data server or a Bookie process; it is **not** cross-node Meta HA evidence. M2 node-level faults need multiple workers.
 
 ---
 
