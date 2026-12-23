@@ -37,7 +37,7 @@ use std::sync::Arc;
 /// Purpose: Run one broker process until SIGINT/SIGTERM.
 ///
 /// Steps:
-/// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
+/// 1. Build a Tokio runtime with default worker and blocking-pool sizes.
 /// 2. Init JSON tracing from `RUST_LOG`.
 /// 3. Build [`Config`] via [`env_config`]; open metadata + OL from env.
 /// 4. Construct [`Broker`], [`Broker::start`] (wire + renew + admin + metrics).

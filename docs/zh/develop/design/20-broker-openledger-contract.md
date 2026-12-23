@@ -175,7 +175,7 @@ Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Rece
 **LAC 未知不得当空本**：Writer/Meta 的 `last_entry_id=-1` 只表示尚未确认尾；Close 在 LAC 仍为 `-1` 时必须 Fence+Recover 扫描 Bookie 尾，禁止把已有 durable entry 封成 CLOSED `-1`。读路径在 hint 仍为 `-1` 时同样按 Bookie 连续可读 entry 恢复尾，避免 Receipt 已返回却被 Dispatcher 跳过。Writer 槽的 `-1` 不得覆盖 Meta 已写入的 `last_entry_id>=0`。缓存的空尾探测（`-1`）不得在 TTL 内直接返回，必须重新扫描 Bookie。  
 **Qa 早返回**：`append_entry_async`（及 sync `append_entry`）在 Qa 个 journal ack 到达后即可返回，**不必 join 写集中剩余慢副本**；未完成的 Qw RPC 在后台继续，并用 `OPENLEDGER_QW_TAIL`（默认 `max(128, 4×CPU)`，**信号量 permits**，不是 OS 线程）限制仍在飞行的 fanout 数，避免早返回打爆 Bookie。Recover / fence 路径仍 join 全员。
 
-**Produce 并发模型（open-ledger-client）**：Broker 热路径 `RemoteOl::append` → `append_entry_async`，在 **调用方 Tokio runtime** 上 `await` Bookie gRPC（无 `Handle::block_on`、无 mega OS pipe/rpc 池）。并发上限由既有 `OM_SEND_PIPELINE` × 连接数 + Produce `AsyncPool` 承载。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` 仅服务 sync 桥（`PipelineWriter` / 测试），**默认与硬上限均为 `2×CPU`**（策略：专用 OS 池不超过 CPU 两倍）；本地 K8s **不再**设置这两项。Broker/proxy 进程 Tokio：`worker_threads=1×CPU`，`max_blocking_threads=2×CPU`（限制 `spawn_blocking` 膨胀）。`OPENLEDGER_QW_TAIL` 是信号量 permits（可按压测量级如 `512`），不是 OS 线程。
+**Produce 并发模型（open-ledger-client）**：Broker 热路径 `RemoteOl::append` → `append_entry_async`，在 **调用方 Tokio runtime** 上 `await` Bookie gRPC（无 `Handle::block_on`、无 mega OS pipe/rpc 池）。并发上限由既有 `OM_SEND_PIPELINE` × 连接数 + Produce `AsyncPool` 承载。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` 仅服务 sync 桥（`PipelineWriter` / 测试），**默认与硬上限均为 `2×CPU`**（策略：专用 OS 池不超过 CPU 两倍）；本地 K8s **不再**设置这两项。Broker/proxy 进程 Tokio 使用 runtime 默认的 worker / blocking 池大小。`OPENLEDGER_QW_TAIL` 是信号量 permits（可按压测量级如 `512`），不是 OS 线程。
 
 ## 6. 进程与端口（部署）
 

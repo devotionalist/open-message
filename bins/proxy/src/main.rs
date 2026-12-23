@@ -22,7 +22,7 @@ use std::time::Duration;
 /// Purpose: Run the OM proxy process until SIGINT or SIGTERM.
 ///
 /// Steps:
-/// 1. Build a Tokio runtime with OS threads capped (`workers=1×CPU`, blocking=`2×CPU`).
+/// 1. Build a Tokio runtime with default worker and blocking-pool sizes.
 /// 2. Init JSON tracing from `RUST_LOG`.
 /// 3. Normalize `LISTEN_ADDR` (`:port` → `0.0.0.0:port`); read optional `ADVERTISE_ADDR`.
 /// 4. Parse seed `DEFAULT_BROKER`, refresh period, Oxia watch, admin port, auth token.

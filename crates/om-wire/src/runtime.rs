@@ -1,8 +1,8 @@
-//! Process Tokio runtime sized for modest OS thread use.
+//! Process Tokio runtime for Broker and Proxy.
 //!
-//! Policy: dedicated OS thread counts stay ≤ **`2×CPU`**. Async workers use
-//! `1×CPU`; the blocking pool (`spawn_blocking`) is capped at `2×CPU` so meta /
-//! cold OL bridges cannot grow toward Tokio's default hundreds of blocking threads.
+//! Uses Tokio's default multi-thread sizing so worker and blocking pools follow
+//! the runtime defaults. `cpu_count` / `max_os_workers` remain available for
+//! dedicated OS bridge pools that still cap at `2×CPU`.
 
 use std::thread;
 
@@ -21,22 +21,17 @@ pub fn max_os_workers() -> usize {
     cpu_count().saturating_mul(2).max(2)
 }
 
-/// Build the process multi-thread runtime with capped OS threads.
+/// Build the process multi-thread runtime.
 ///
 /// Steps:
-/// 1. Resolve `cpu_count` and `max_os_workers` (= `2×CPU`).
-/// 2. Configure `worker_threads = cpu_count` (async schedulers).
-/// 3. Configure `max_blocking_threads = 2×CPU` (spawn_blocking ceiling).
-/// 4. Enable all drivers; return the runtime for `block_on`.
+/// 1. Create a Tokio multi-thread runtime with default worker and blocking-pool sizes.
+/// 2. Enable all drivers and name worker threads `tokio-rt-worker`.
+/// 3. Return the runtime for `block_on`.
 ///
 /// Failure: panics only if the Tokio builder cannot start (fatal process error).
 pub fn build_capped() -> Runtime {
-    let cpus = cpu_count();
-    let blocking = max_os_workers();
     Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(cpus)
-        .max_blocking_threads(blocking)
         .thread_name("tokio-rt-worker")
         .build()
         .expect("tokio runtime")
