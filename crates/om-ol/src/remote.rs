@@ -87,6 +87,12 @@ impl Inner {
 const LAC_PROBE_TTL: Duration = Duration::from_secs(2);
 /// Hard stop for a contiguous durable-tail scan.
 const LAC_SCAN_CAP: u64 = 1_000_000;
+/// How long [`RemoteOl::append`] retries the same entry id after a transient bookie error.
+const APPEND_RETRY_BUDGET: Duration = Duration::from_secs(8);
+/// First backoff between same-id append retries.
+const APPEND_RETRY_SLEEP_MS: u64 = 20;
+/// Cap on same-id append retry backoff.
+const APPEND_RETRY_SLEEP_MAX_MS: u64 = 400;
 
 /// Production OL adapter: dial openledgerd bookies, CAS LedgerMeta via Oxia.
 #[derive(Clone)]
@@ -311,6 +317,39 @@ impl RemoteOl {
             self.inner.create_ratio_pct.load(Ordering::Relaxed),
         )
     }
+
+    /// Purpose: Refuse Create or roll-attach when too few bookies remain writable.
+    ///
+    /// Steps:
+    /// 1. Count the live writable set and read high-water, ratio, and cluster `min_bookies`.
+    /// 2. Run [`admit_create`] with ensemble size, Qa, and the namespace floor.
+    /// 3. On refusal increment `create_refused` and return `Unavailable`.
+    ///
+    /// Failure: writable count is below `max(E, Qa, min_bookies, ns_min_bookies, ceil(highwater * ratio))`.
+    /// Existing OPEN ledgers keep writing while Qa holds; this check does not close them.
+    pub fn admit_create_capacity(&self, policy: QuorumPolicy, ns_min_bookies: usize) -> Result<()> {
+        // Registry keys can lag a dead bookie until the Oxia session expires.
+        self.inner.pool.drop_unreachable_writable();
+        let n = self.inner.pool.writable_ids().len();
+        let highwater = self.inner.pool.writable_highwater();
+        let min_bookies = self.inner.min_bookies.load(Ordering::Relaxed);
+        let ratio_pct = self.inner.create_ratio_pct.load(Ordering::Relaxed);
+        if let Err(need) = admit_create(
+            n,
+            policy.e.max(1) as usize,
+            policy.qa.max(1) as usize,
+            min_bookies,
+            ns_min_bookies,
+            highwater,
+            ratio_pct,
+        ) {
+            self.inner.create_refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Unavailable(format!(
+                "need {need} writable bookies to create, have {n} (highwater {highwater})"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Map open-ledger-client errors into the broker-facing [`Error`] taxonomy.
@@ -324,6 +363,16 @@ fn map_err(e: open_ledger_client::Error) -> Error {
     match e.kind() {
         ErrorKind::Fenced => Error::Fenced,
         ErrorKind::Unauthorized | ErrorKind::Conflict => Error::Fenced,
+        ErrorKind::NoSuchEntry => match e {
+            open_ledger_client::Error::NoSuchEntry {
+                ledger_id,
+                entry_id,
+            } => Error::NoSuchEntry {
+                ledger_id,
+                entry_id,
+            },
+            other => Error::Other(other.to_string()),
+        },
         _ => {
             let s = e.to_string().to_lowercase();
             if s.contains(err_tag::FENCE) {
@@ -337,6 +386,32 @@ fn map_err(e: open_ledger_client::Error) -> Error {
             }
         }
     }
+}
+
+/// True when an append error may succeed if the same entry id is retried.
+///
+/// Fenced / Sealed mean this writer must stop; retrying would hide a roll.
+fn append_err_retryable(e: &Error) -> bool {
+    !matches!(e, Error::Fenced | Error::Sealed)
+}
+
+/// True when `entry_id` is the last assigned id and no later id is in flight.
+///
+/// Steps: `next_entry == entry_id+1` and no pending/completed id is greater than `entry_id`.
+fn can_rewind_failed_entry(
+    next_entry: u64,
+    entry_id: u64,
+    pending: &BTreeSet<u64>,
+    completed: &BTreeSet<u64>,
+) -> bool {
+    next_entry == entry_id.saturating_add(1)
+        && pending.iter().all(|id| *id <= entry_id)
+        && completed.iter().all(|id| *id <= entry_id)
+}
+
+/// True when a successful append sits past contiguous LAC (a hole is still open).
+fn lac_lags_completed(lac: i64, completed: &BTreeSet<u64>) -> bool {
+    completed.iter().any(|id| (*id as i64) > lac)
 }
 
 /// Run a synchronous OL call off the async runtime.
@@ -372,6 +447,7 @@ impl RemoteOl {
                 qa: policy.qa.max(1),
             };
             q.validate().map_err(|e| Error::Other(e.to_string()))?;
+            inner.pool.drop_unreachable_writable();
             let writable = inner.pool.writable_ids();
             let bookies = inner.pool.conns_arc();
             let ensemble = {
@@ -430,22 +506,29 @@ impl RemoteOl {
     ///
     /// Mirrors design/20: Receipt after Client confirms Qa (not after LAC). Contiguous
     /// LAC still advances so readers catch up when holes fill; produce does not wait.
+    /// A failed add retries the **same** entry id (design 10) so a timeout cannot leave
+    /// a permanent hole that hides later Receipted entries from LAC / close / trim.
     ///
     /// Steps:
     /// 1. Under writers lock: require open slot; assign `entry_id`, insert into `pending`,
-    ///    snapshot meta/LAC/bookie map; drop the lock.
+    ///    snapshot meta; drop the lock.
     /// 2. `await append_entry_async` on this Tokio runtime (true gRPC await; no OS pipe pool).
-    /// 3. On Err remove pending and notify. On Ok, Receipt only if `pending` still held this
-    ///    id (then `advance_lac`) or recover already advanced LAC through it.
-    /// 4. If recover/close already cleared `pending` and LAC does not cover this id, refuse
+    /// 3. On transient Err, refresh the bookie map and retry the same id until
+    ///    [`APPEND_RETRY_BUDGET`]. Fenced / Sealed stop immediately.
+    /// 4. On Ok, Receipt only if `pending` still held this id (then `advance_lac`) or
+    ///    recover already advanced LAC through it.
+    /// 5. On final failure: drop pending; rewind `next_entry` when this id is still last;
+    ///    otherwise keep the hole in `pending` and [`Self::spawn_fill_hole`].
+    /// 6. If recover/close already cleared `pending` and LAC does not cover this id, refuse
     ///    the Receipt. Drop any cached `-1` probe so readers rescan the tail.
     ///
     /// Failure: sealed / missing writer; entry id overflow; append errors; writer reset.
-    /// Invariant: LAC only advances through contiguous completed entry ids.
+    /// Invariant: LAC only advances through contiguous completed entry ids. A failed
+    /// assign must not skip the id while later Receipted entries exist.
     pub async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
         let t0 = Instant::now();
         let inner = Arc::clone(&self.inner);
-        let (entry_id, meta, lac, bookies) = {
+        let (entry_id, meta) = {
             let mut writers = inner.writers.lock();
             let slot = writers
                 .get_mut(&ledger_id)
@@ -458,51 +541,25 @@ impl RemoteOl {
                 .checked_add(1)
                 .ok_or_else(|| Error::Other("entry id overflow".into()))?;
             slot.pending.insert(entry_id);
-            let meta = slot.meta.clone();
-            let lac = slot.lac;
-            // Snapshot Arc: stays valid if reconcile publishes a newer map.
-            let bookies = inner.pool.conns_arc();
-            (entry_id, meta, lac, bookies)
+            (entry_id, slot.meta.clone())
         };
         let queued_us = t0.elapsed().as_micros();
 
         let t_qa = Instant::now();
-        if let Err(e) = append_entry_async(bookies.as_ref(), &meta, entry_id, lac, &payload)
+        if let Err(e) = self
+            .append_same_id(ledger_id, entry_id, &meta, &payload)
             .await
-            .map_err(map_err)
         {
             inner.append_errors.fetch_add(1, Ordering::Relaxed);
             if matches!(e, Error::Fenced) {
                 inner.fenced.fetch_add(1, Ordering::Relaxed);
             }
-            let mut writers = inner.writers.lock();
-            if let Some(slot) = writers.get_mut(&ledger_id) {
-                slot.pending.remove(&entry_id);
-                slot.notify.notify_waiters();
-            }
+            self.abandon_or_fill_hole(ledger_id, entry_id, meta, payload);
             return Err(e);
         }
         let qa_us = t_qa.elapsed().as_micros();
 
-        // Qa durable: release Receipt. Advance contiguous LAC for readers without
-        // blocking this produce on holes (design/20; readable catches up via LAC).
-        {
-            let mut writers = inner.writers.lock();
-            let Some(slot) = writers.get_mut(&ledger_id) else {
-                return Err(Error::Unavailable("writer gone".into()));
-            };
-            if slot.pending.remove(&entry_id) {
-                slot.completed.insert(entry_id);
-                slot.lac = advance_lac(slot.lac, &slot.completed);
-                slot.completed.retain(|id| (*id as i64) > slot.lac);
-                slot.notify.notify_waiters();
-            } else if (entry_id as i64) > slot.lac {
-                // Recover/close cleared pending before LAC covered this id: do not Receipt.
-                return Err(Error::Unavailable(
-                    "writer reset before LAC covered append".into(),
-                ));
-            }
-        }
+        self.finish_append_ok(ledger_id, entry_id)?;
         inner.forget_lac_probe(ledger_id);
         tracing::debug!(
             target: "om_ol::produce_timing",
@@ -516,19 +573,161 @@ impl RemoteOl {
         Ok(entry_id)
     }
 
+    /// Retry `append_entry_async` for one reserved id until Qa, a terminal error, or budget.
+    ///
+    /// Steps:
+    /// 1. Snapshot current writer LAC and a fresh bookie map.
+    /// 2. Await add; return Ok on Qa.
+    /// 3. Fenced / Sealed / closed writer return immediately.
+    /// 4. Other errors sleep with capped backoff and retry until [`APPEND_RETRY_BUDGET`].
+    async fn append_same_id(
+        &self,
+        ledger_id: u64,
+        entry_id: u64,
+        meta: &LedgerMeta,
+        payload: &[u8],
+    ) -> Result<()> {
+        let deadline = Instant::now() + APPEND_RETRY_BUDGET;
+        let mut sleep_ms = APPEND_RETRY_SLEEP_MS;
+        loop {
+            let (lac, open) = {
+                let writers = self.inner.writers.lock();
+                match writers.get(&ledger_id) {
+                    Some(slot) => (slot.lac, slot.open),
+                    None => return Err(Error::Unavailable("no writer".into())),
+                }
+            };
+            if !open {
+                return Err(Error::Sealed);
+            }
+            let bookies = self.inner.pool.conns_arc();
+            match append_entry_async(bookies.as_ref(), meta, entry_id, lac, payload)
+                .await
+                .map_err(map_err)
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if !append_err_retryable(&e) => return Err(e),
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    sleep_ms = sleep_ms.saturating_mul(2).min(APPEND_RETRY_SLEEP_MAX_MS);
+                }
+            }
+        }
+    }
+
+    /// Mark a successful add complete and advance contiguous LAC.
+    ///
+    /// Steps:
+    /// 1. Require the writer slot.
+    /// 2. If `pending` still holds `entry_id`, move it to `completed` and `advance_lac`.
+    /// 3. If recover already covered the id, return Ok without a second Receipt path.
+    /// 4. If pending was cleared and LAC does not cover the id, refuse Receipt.
+    fn finish_append_ok(&self, ledger_id: u64, entry_id: u64) -> Result<()> {
+        let mut writers = self.inner.writers.lock();
+        let Some(slot) = writers.get_mut(&ledger_id) else {
+            return Err(Error::Unavailable("writer gone".into()));
+        };
+        if slot.pending.remove(&entry_id) {
+            slot.completed.insert(entry_id);
+            slot.lac = advance_lac(slot.lac, &slot.completed);
+            slot.completed.retain(|id| (*id as i64) > slot.lac);
+            slot.notify.notify_waiters();
+            Ok(())
+        } else if (entry_id as i64) > slot.lac {
+            Err(Error::Unavailable(
+                "writer reset before LAC covered append".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// After a failed add: rewind the id when it is still last, else fill the hole in background.
+    ///
+    /// Steps:
+    /// 1. If the writer is gone, return.
+    /// 2. When [`can_rewind_failed_entry`], drop pending and restore `next_entry`.
+    /// 3. Otherwise leave `entry_id` in `pending` and [`Self::spawn_fill_hole`] so LAC can
+    ///    catch later Receipted entries (design 20 hole fill).
+    fn abandon_or_fill_hole(
+        &self,
+        ledger_id: u64,
+        entry_id: u64,
+        meta: LedgerMeta,
+        payload: Vec<u8>,
+    ) {
+        let rewind = {
+            let mut writers = self.inner.writers.lock();
+            let Some(slot) = writers.get_mut(&ledger_id) else {
+                return;
+            };
+            if can_rewind_failed_entry(slot.next_entry, entry_id, &slot.pending, &slot.completed) {
+                slot.pending.remove(&entry_id);
+                slot.next_entry = entry_id;
+                slot.notify.notify_waiters();
+                true
+            } else {
+                false
+            }
+        };
+        if !rewind {
+            self.spawn_fill_hole(ledger_id, entry_id, meta, payload);
+        }
+    }
+
+    /// Retry a pipeline hole until Qa or the writer is sealed / fenced.
+    ///
+    /// Steps:
+    /// 1. Clone this handle and `tokio::spawn` a retry loop.
+    /// 2. Call [`Self::append_same_id`] until Ok or Fenced / Sealed.
+    /// 3. On Ok, [`Self::finish_append_ok`] so LAC can pass later completed ids.
+    /// 4. On terminal error, drop pending so Close / Recover can proceed.
+    fn spawn_fill_hole(&self, ledger_id: u64, entry_id: u64, meta: LedgerMeta, payload: Vec<u8>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match this
+                    .append_same_id(ledger_id, entry_id, &meta, &payload)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = this.finish_append_ok(ledger_id, entry_id);
+                        this.inner.forget_lac_probe(ledger_id);
+                        return;
+                    }
+                    Err(e) if !append_err_retryable(&e) => {
+                        let mut writers = this.inner.writers.lock();
+                        if let Some(slot) = writers.get_mut(&ledger_id) {
+                            slot.pending.remove(&entry_id);
+                            slot.notify.notify_waiters();
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(APPEND_RETRY_SLEEP_MAX_MS)).await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Seal after draining in-flight adds; persist closed meta with LAC.
     ///
     /// Steps:
     /// 1. Blocking: if writer exists, reject when `pending` non-empty; take writer LAC
     ///    (else read meta `last_entry_id` or `-1`).
-    /// 2. When that LAC is still `-1`, [`Self::fence_and_recover`] (fence, scan bookie tails,
-    ///    CAS CLOSED at the recovered last, which may still be `-1` if the ledger is empty).
+    /// 2. When that LAC is still `-1`, or completed ids sit past LAC (an unfilled hole),
+    ///    [`Self::fence_and_recover`] so Close cannot seal a short tail over Receipted entries.
     /// 3. Otherwise `close_ledger` at the writer/meta LAC and refresh the slot.
     ///
     /// Failure: pending adds → `Unavailable`; recover / meta CAS / mapping errors.
     /// Invariant: never CAS CLOSED at `-1` without a recover scan of bookie tails.
+    /// Never CAS CLOSED at a LAC that lags a completed pipeline id.
     pub async fn close(&self, ledger_id: u64) -> Result<i64> {
-        let lac = {
+        let (lac, lag) = {
             let inner = Arc::clone(&self.inner);
             blocking(move || {
                 let writers = inner.writers.lock();
@@ -539,19 +738,22 @@ impl RemoteOl {
                             s.pending.len()
                         )));
                     }
-                    Ok(s.lac)
+                    Ok((s.lac, lac_lags_completed(s.lac, &s.completed)))
                 } else {
-                    Ok(inner
-                        .metas
-                        .as_ref()
-                        .get(ledger_id as LedgerId)
-                        .map(|m| m.last_entry_id)
-                        .unwrap_or(-1))
+                    Ok((
+                        inner
+                            .metas
+                            .as_ref()
+                            .get(ledger_id as LedgerId)
+                            .map(|m| m.last_entry_id)
+                            .unwrap_or(-1),
+                        false,
+                    ))
                 }
             })
             .await?
         };
-        if lac < 0 {
+        if lac < 0 || lag {
             return self.fence_and_recover(ledger_id).await;
         }
         let inner = Arc::clone(&self.inner);
@@ -667,6 +869,22 @@ impl RemoteOl {
         Ok(e.payload)
     }
 
+    /// True when every reachable replica confirmed `entry_id` is absent.
+    ///
+    /// Steps:
+    /// 1. [`Self::read`] the entry.
+    /// 2. `Ok` payload → `false` (present).
+    /// 3. [`Error::NoSuchEntry`] → `true` (confirmed absent).
+    /// 4. Any other error propagates so callers do not treat a quorum / transport
+    ///    failure as an empty ledger.
+    pub async fn entry_confirmed_absent(&self, ledger_id: u64, entry_id: u64) -> Result<bool> {
+        match self.read(ledger_id, entry_id).await {
+            Ok(_) => Ok(false),
+            Err(e) if e.is_confirmed_absence() => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Mark orphan locally and persist best-effort on Oxia.
     ///
     /// Steps: insert into local set → [`OxiaLedgerMetaStore::mark_orphan`].
@@ -774,23 +992,29 @@ impl RemoteOl {
     /// Prefer pipeline LAC; else meta. When that hint is still `-1`, scan bookies.
     ///
     /// Steps:
-    /// 1. If a writer slot exists, take `slot.lac`; else blocking `metas.get`.
-    /// 2. If the hint is `>= 0`, return it (writer/meta already know the tail).
-    /// 3. If the hint is still `-1`: reuse any cached probe younger than [`LAC_PROBE_TTL`];
-    ///    after TTL, scan forward from a cached last `>= 0`, otherwise scan from `-1`.
-    /// 4. [`Self::scan_durable_from`] so a stale `-1` cannot hide Receipted entries.
+    /// 1. Snapshot writer `slot.lac` when a writer slot exists.
+    /// 2. Always load meta `last_entry_id` so a stale writer `-1` cannot hide a CLOSED tail.
+    /// 3. Hint is the max of writer LAC and meta last. If hint is `>= 0` and the writer
+    ///    has no completed id past LAC, return it.
+    /// 4. If completed ids sit past LAC, [`Self::scan_durable_from`] from the hint so a
+    ///    filled hole cannot hide Receipted entries behind a stale contiguous LAC.
+    /// 5. If the hint is still `-1`: reuse a cached probe younger than [`LAC_PROBE_TTL`]
+    ///    only when that probe is `>= 0`. A cached `-1` is never reused.
+    /// 6. [`Self::scan_durable_from`] so Receipted entries cannot be reported as an empty ledger.
     ///
     /// Failure: meta missing, or a bookie read that is not a confirmed absence.
     pub async fn last_entry_id(&self, ledger_id: u64) -> Result<i64> {
-        let writer_lac = self
-            .inner
-            .writers
-            .lock()
-            .get(&ledger_id)
-            .map(|slot| slot.lac);
-        let hint = if let Some(lac) = writer_lac {
-            lac
-        } else {
+        let (writer_lac, lac_hole) = {
+            let writers = self.inner.writers.lock();
+            match writers.get(&ledger_id) {
+                Some(slot) => (
+                    Some(slot.lac),
+                    lac_lags_completed(slot.lac, &slot.completed),
+                ),
+                None => (None, false),
+            }
+        };
+        let meta_last = {
             let inner = Arc::clone(&self.inner);
             blocking(move || {
                 Ok(inner
@@ -802,11 +1026,17 @@ impl RemoteOl {
             })
             .await?
         };
-        if hint >= 0 {
+        let hint = writer_lac.unwrap_or(-1).max(meta_last);
+        if hint >= 0 && !lac_hole {
             return Ok(hint);
         }
+        if hint >= 0 && lac_hole {
+            let scanned = self.scan_durable_from(ledger_id, hint).await?;
+            self.inner.remember_lac_probe(ledger_id, scanned);
+            return Ok(scanned);
+        }
         if let Some((cached, at)) = self.inner.cached_lac_probe(ledger_id) {
-            if at.elapsed() < LAC_PROBE_TTL {
+            if cached >= 0 && at.elapsed() < LAC_PROBE_TTL {
                 return Ok(cached);
             }
             if cached >= 0 {
@@ -834,7 +1064,7 @@ impl RemoteOl {
     /// 2. Read until a confirmed absence or [`LAC_SCAN_CAP`].
     /// 3. Return the last successful entry id, or `known_last` when the next id is absent.
     ///
-    /// Failure: a read error that is not [`err_tag::NO_SUCH_ENTRY`] propagates so callers
+    /// Failure: a read error that is not confirmed absence propagates so callers
     /// do not treat an unavailable replica set as an empty ledger.
     async fn scan_durable_from(&self, ledger_id: u64, known_last: i64) -> Result<i64> {
         let mut last = known_last;
@@ -846,7 +1076,7 @@ impl RemoteOl {
         for eid in start..LAC_SCAN_CAP {
             match self.read(ledger_id, eid).await {
                 Ok(_) => last = eid as i64,
-                Err(e) if missing_entry(&e) => return Ok(last),
+                Err(e) if e.is_confirmed_absence() => return Ok(last),
                 Err(e) => return Err(e),
             }
         }
@@ -881,24 +1111,49 @@ impl RemoteOl {
     }
 }
 
-/// True when a bookie read failed because the entry is confirmed absent.
-///
-/// Steps: match [`Error`] display against [`err_tag::NO_SUCH_ENTRY`].
-fn missing_entry(err: &Error) -> bool {
-    err.to_string()
-        .to_lowercase()
-        .contains(err_tag::NO_SUCH_ENTRY)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn missing_entry_matches_client_absence() {
-        let err = Error::Other("ledger 939 entry 1 not on this bookie".into());
-        assert!(missing_entry(&err));
+        let err = Error::NoSuchEntry {
+            ledger_id: 939,
+            entry_id: 1,
+        };
+        assert!(err.is_confirmed_absence());
         let other = Error::Unavailable("dial bookie".into());
-        assert!(!missing_entry(&other));
+        assert!(!other.is_confirmed_absence());
+        let mapped = map_err(open_ledger_client::Error::NoSuchEntry {
+            ledger_id: 939,
+            entry_id: 1,
+        });
+        assert!(mapped.is_confirmed_absence());
+        let quorum = map_err(open_ledger_client::Error::NotEnoughBookies);
+        assert!(!quorum.is_confirmed_absence());
+    }
+
+    #[test]
+    fn failed_append_rewinds_only_when_last() {
+        let pending = BTreeSet::from([4]);
+        let completed = BTreeSet::new();
+        assert!(can_rewind_failed_entry(5, 4, &pending, &completed));
+        let pending_later = BTreeSet::from([4, 5]);
+        assert!(!can_rewind_failed_entry(6, 4, &pending_later, &completed));
+        let completed_later = BTreeSet::from([5]);
+        assert!(!can_rewind_failed_entry(
+            6,
+            4,
+            &BTreeSet::from([4]),
+            &completed_later
+        ));
+    }
+
+    #[test]
+    fn completed_past_lac_is_a_hole() {
+        assert!(!lac_lags_completed(3, &BTreeSet::new()));
+        assert!(lac_lags_completed(3, &BTreeSet::from([5])));
+        assert!(!append_err_retryable(&Error::Fenced));
+        assert!(append_err_retryable(&Error::Unavailable("qa".into())));
     }
 }

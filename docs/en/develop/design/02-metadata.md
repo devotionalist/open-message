@@ -207,13 +207,14 @@ Attach must precede a successful Receipt on L_new, otherwise consumers cannot fi
 
 **Owner failover roll**: first `OL.Fence+Recover(L_old)` (pin tail), then Create a new ledger and Cas-attach it. An unattached pre-created ledger left in the old Owner’s memory **must not be re-attached** (see [22](./22-orphan-gc.md)); do not assume the old Writer will Close.
 
-**Concurrency**: only Owner may roll for a topic; on Cas conflict re-read Index—if `openLedgerId` is already someone else’s new ledger, this roll ends; write on that ledger.
+**Concurrency**: only Owner may roll for a topic; on Cas conflict re-read Index—if `openLedgerId` is already someone else’s new ledger, this roll ends; write on that ledger. The same Owner **must singleflight-load** a physical topic on first Produce / Subscribe: later callers wait for that one `ManagedLedger` load and must not `Fence+Recover` the current OPEN ledger in parallel. Parallel loads fence in-flight writes, roll to a successor, and Earliest consume that sees only the successor drops the prefix. After a successful attach the local ledger chain must be re-read from Index; pushing only the new id onto a cache that is missing a predecessor is not allowed.
 
 **Failure compensation**
 
 | Failure point | State | Self-heal |
 |---|---|---|
 | Pre-create fails | L_old still OPEN and writable | retry pre-create; **do not** attach or switch writes |
+| Create admission refused (writable bookies below the high-water ratio floor) | a successor pre-created before the outage is still unattached | **do not** attach or switch writes; keep writing L_old while Qa holds, otherwise produce fails and the client retries. Do not place a pre-outage successor onto the remaining bookies ([07 §4.1](./07-multitenancy.md)) |
 | Attach returns failure | the Cas may already have committed (timeout / lost reply) | **must re-read Index**: if `openLedgerId` is already L_new → treat as success and switch writes; if still L_old → keep writing L_old and retry Cas; if the re-read also fails → do not switch this round; the next roll attaches idempotently |
 | Attach confirmed unsuccessful | L_new exists unattached; L_old still accepts new writes | **retry Cas**; permanent failure → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md); keep writing L_old |
 | Attach succeeds | new writes already on L_new | background-drain and Close L_old; pre-create the next ledger |

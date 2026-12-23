@@ -31,7 +31,7 @@ A ledger may be trimmed only when:
 
 1. It is a prefix member of the Index chain **before OPEN**;
 2. OL LedgerMeta is **CLOSED** (authoritative; Index hint is unused; the blob must decode from current and legacy Oxia JSON, see [19](./19-open-ledger-integration.md));
-3. The topic has **at least one** durable cursor, and **every remaining** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`). An abandoned subscription must be removed with `DELETE .../subscriptions/{sub}` first, otherwise its cursor keeps blocking trim;
+3. The topic has **at least one** durable cursor, and **every remaining** `markDelete` has passed that ledger (chain order; empty CLOSED with `lastEntryId=-1` counts as passed when the mark is on that ledger and `entryId>=-1`). `lastEntryId` must come from a successful OL query; a query error or a ledger that is not CLOSED stops trim at that ledger. A failed query must not be treated as an empty `-1` “already passed”. If the query returns `-1` but entry 0 is still readable, or the entry 0 read fails without confirming absence, trim also stops at that ledger. An abandoned subscription must be removed with `DELETE .../subscriptions/{sub}` first, otherwise its cursor keeps blocking trim;
 4. Namespace `retention_ms<=0` (unset: delete as soon as fully acked), or `now >= fullyAckedAt + retention_ms`.
 
 `fullyAckedAt` is written on the Index the first time every durable cursor is observed past the ledger, so a broker restart does not reset the retention clock.

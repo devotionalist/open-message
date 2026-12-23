@@ -56,6 +56,7 @@ Cas LedgerIndex: append L_new, open=L_new
 | 指数退避重试 Recover | 未钉尾就 Create 新本并当作连续日志 |
 | 可选：只读服务到**上次已知 durable LAC hint**（不推进新 Receipt） | 向 Client 对开本尾假装 CLOSED |
 | 告警 `ledger_in_recovery_age` | 静默丢弃 IN_RECOVERY 账本 |
+| 消费等待 Recover / 重试读 | 把 `lastEntryId` 查询失败或空尾当成 CLOSED 空本并跳到后继 |
 
 ## 4. 端到端场景推演
 
@@ -96,6 +97,7 @@ Cas LedgerIndex: append L_new, open=L_new
 3. 已 Receipt ⊆ 达 Qa ⊆ Recover 后 CLOSED 尾（在 Qa 耐久假设下）。  
 4. Broker 不实现第二套 Recover 算法。  
 5. 优雅 Close 在本地 LAC 仍为 `-1` 时必须走 Recover 扫描，不得把 Bookie 上已有 entry 封成空 CLOSED。  
+6. 消费与 Shared compact 在 `IN_RECOVERY` 上不得把账本当成 CLOSED 空本跳过。  
 
 ## 7. 验收
 

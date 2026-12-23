@@ -213,13 +213,14 @@ flowchart LR
 
 **切主滚本**：先 `OL.Fence+Recover(L_old)`（钉尾），再 Create 新本并 Cas 挂链。旧 Owner 内存里未挂链的预创建本 **不得挂回**（见 [22](./22-orphan-gc.md)）；不要假设旧 Writer 还会 Close。
 
-**并发**：同 topic 滚本只允许 Owner 执行；Cas 冲突则重读 Index——若 `openLedgerId` 已是别人挂上的新本，则本轮滚本结束，改用该本写。
+**并发**：同 topic 滚本只允许 Owner 执行；Cas 冲突则重读 Index——若 `openLedgerId` 已是别人挂上的新本，则本轮滚本结束，改用该本写。同一 Owner 上对该物理 topic 的首次 Produce / Subscribe **必须 singleflight load**：后到者等待同一次 `ManagedLedger` load 完成，禁止并行 `Fence+Recover` 当前 OPEN 本。并行 load 会把在途写 Fenced 并滚到后继本，消费 Earliest 若只看见后继就会丢前缀。挂链成功后本地 ledger 链必须按 Index 重读，不得只把新 id 推到可能缺前驱的缓存上。
 
 **失败补偿**
 
 | 失败点 | 状态 | 自愈 |
 |---|---|---|
 | 预创建失败 | L_old 仍 OPEN 可写 | 重试预创建；**不**挂链、**不**切写 |
+| Create 准入拒绝（可写 Bookie 低于 high-water 比例门槛） | 故障前已预创建的后继仍未挂链 | **不**挂链、**不**切写；L_old 仍满足 Qa 则继续写，否则 produce 失败并由客户端重试。禁止把故障前预创建本铺到剩余 Bookie 上（[07 §4.1](./07-multitenancy.md)） |
 | 挂链返回失败 | 结果可能已提交（超时/丢响应） | **必须重读 Index**：若 `openLedgerId` 已是 L_new → 视为成功并切写；若仍是 L_old → 继续写 L_old 并重试 Cas；重读也失败 → 本轮不切写，下次滚本幂等挂链 |
 | 挂链确认未成功 | L_new 存在但未挂链；L_old 仍接新写 | **重试 Cas**；永久失败 → **MarkOrphan(L_new)** + [22](./22-orphan-gc.md)；继续写 L_old |
 | 挂链成功 | 新写已切到 L_new | 后台排空并 Close L_old；预创建下一本 |

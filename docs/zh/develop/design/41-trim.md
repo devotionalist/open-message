@@ -31,7 +31,7 @@
 
 1. 它是 Index 链上 **OPEN 之前** 的前缀成员；
 2. OL LedgerMeta 为 **CLOSED**（权威；不用 Index hint；须能解码当前与旧版 Oxia JSON，见 [19](./19-open-ledger-integration.md)）；
-3. 该 topic **至少有一个** durable cursor，且 **每一个仍存在的** `markDelete` 已越过该本（链序比较；空 CLOSED 的 `lastEntryId=-1` 时 mark 落在该本且 `entryId>=-1` 视为越过）。废弃订阅必须先 `DELETE .../subscriptions/{sub}` 删掉 cursor，否则会继续挡住 trim；
+3. 该 topic **至少有一个** durable cursor，且 **每一个仍存在的** `markDelete` 已越过该本（链序比较；空 CLOSED 的 `lastEntryId=-1` 时 mark 落在该本且 `entryId>=-1` 视为越过）。`lastEntryId` 必须来自成功的 OL 查询；查询失败或账本非 CLOSED 时停在该本，不得把失败当成空本 `-1` 去判定「已越过」。若查询得到 `-1` 但 entry 0 仍可读，或 entry 0 读失败且未确认不存在，同样停在该本。废弃订阅必须先 `DELETE .../subscriptions/{sub}` 删掉 cursor，否则会继续挡住 trim；
 4. namespace `retention_ms<=0`（未设：确认后即可删），或 `now >= fullyAckedAt + retention_ms`。
 
 `fullyAckedAt` 在首次观察到「全 cursor 越过」时写入 Index，避免 Broker 重启重置保留时钟。

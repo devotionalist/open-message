@@ -263,7 +263,8 @@ loop:
 - Subscribe：`ensure_cursor` 从 CursorStore 恢复 / 按 `initialPosition`（Earliest|Latest）创建；`seed_read_head(markDelete)`。
 - Produce：`poke` 该 topic 下 **全部** subscription dispatcher。
 - Dispatcher 对托管账本做有界预取（默认 32 条，`OM_DISPATCH_PREFETCH`），与 Produce pipeline 对称，避免每条消息串行等一次 Bookie Read RTT。
-- **ackTimeout**（`OM_ACK_TIMEOUT_MS`，默认 30000；`0` 关闭）：Shared / Key_Shared 对超时未确认 entry 单条重投；Exclusive / Failover 把读头回绕到内存累计 mark，按日志顺序重投给同一消费者或当前 active。有序重投不要求新的 Flow（首次投递已扣 permits）。超时不是确认，Failover 不因处理超时切主。
+- **ackTimeout**（`OM_ACK_TIMEOUT_MS`，默认 30000；`0` 关闭）：Shared / Key_Shared 对超时未确认 entry 单条重投；Exclusive / Failover 把读头回绕到内存累计 mark，按日志顺序重投给同一消费者或当前 active。有序重投不要求新的 Flow（首次投递已扣 permits）。超时不是确认，Failover 不因处理超时切主。Shared / Key_Shared 重投时若再次 `ReadEntry` 失败，该 entry 须留在 pending，下一轮 sweep 重试；不得丢掉未确认位点。
+- Dispatcher 预取：`lastEntryId` 查询失败时停止本轮，不得把失败当成空本跳到后继。空本（`last=-1`）仅当 OL 报告 CLOSED 且 entry 0 确认不存在才允许跨本；entry 0 仍可读、或读失败但未确认不存在（quorum/传输失败）时停止本轮、不得跳过。`OPEN` / `IN_RECOVERY` 等待 Recover 或新 append。
 - OL 读走异步 `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。
 - Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
 - DLQ：Broker 只累计并回传 `redelivery`；写 DLQ / Ack 原消息由开启了 DLQ 的 SDK 完成。详见 §5.1。

@@ -12,9 +12,13 @@ use open_ledger_client::bookie_registry::BookieInfo;
 use open_ledger_client::{dial_bookie, Bookie, BookieId, BookieRegistry};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// TCP probe budget when deciding Create-writable membership.
+const WRITABLE_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 use crate::registry_watch::spawn_bookie_registry_watch;
 use crate::{ol_defaults, ol_env, Error, Result};
@@ -85,6 +89,34 @@ impl BookiePool {
     /// Snapshot writable ids for Create ensemble selection.
     pub fn writable_ids(&self) -> Vec<BookieId> {
         self.inner.read().writable.clone()
+    }
+
+    /// Purpose: Drop unreachable bookies from the Create-writable set.
+    ///
+    /// Steps:
+    /// 1. Snapshot writable ids and their last registry addresses.
+    /// 2. TCP-probe each address with [`WRITABLE_PROBE_TIMEOUT`].
+    /// 3. Publish the reachable subset. Connections stay for OPEN ledger I/O.
+    ///
+    /// Oxia ephemeral keys can linger until session timeout, so registry Writable
+    /// alone would keep a force-deleted bookie in the Create pool. Unreachable
+    /// members must leave writable even while the key is still listed.
+    pub fn drop_unreachable_writable(&self) {
+        let (writable, addrs) = {
+            let g = self.inner.read();
+            (g.writable.clone(), g.addrs.clone())
+        };
+        let reachable: Vec<BookieId> = writable
+            .into_iter()
+            .filter(|id| {
+                addrs
+                    .get(id)
+                    .map(|addr| addr_reachable(addr))
+                    .unwrap_or(false)
+            })
+            .collect();
+        let mut g = self.inner.write();
+        g.writable = reachable;
     }
 
     /// Pool sizes for stats.
@@ -175,7 +207,11 @@ impl BookiePool {
                     }
                 }
             }
-            if info.is_writable() && info.matches_isolation(isolation) && conns.contains_key(id) {
+            if info.is_writable()
+                && info.matches_isolation(isolation)
+                && conns.contains_key(id)
+                && addr_reachable(addr)
+            {
                 desired_writable.push(id.clone());
             }
         }
@@ -263,6 +299,20 @@ pub fn spawn_reconcile_loop(
         .expect("spawn ol-bookie-reconcile");
 }
 
+/// Purpose: Return true when `addr` accepts a TCP handshake within the probe budget.
+///
+/// Steps: resolve `host:port` → `connect_timeout` → true on success.
+/// Failure: DNS miss, timeout, or connection refused → false.
+fn addr_reachable(addr: &str) -> bool {
+    let Ok(mut iter) = addr.to_socket_addrs() else {
+        return false;
+    };
+    let Some(sock) = iter.next() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&sock, WRITABLE_PROBE_TIMEOUT).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +348,24 @@ mod tests {
         ro.state = state::READONLY.into();
         pool.reconcile_registry(&[ro], None);
         assert_eq!(pool.writable_ids(), vec!["seed".to_string()]);
+    }
+
+    #[test]
+    fn unreachable_writable_is_dropped() {
+        let pool = BookiePool {
+            inner: RwLock::new(PoolState {
+                conns: Arc::new(HashMap::new()),
+                addrs: HashMap::from([
+                    ("dead".into(), "127.0.0.1:1".into()),
+                    ("also-dead".into(), "127.0.0.1:1".into()),
+                ]),
+                writable: vec!["dead".into(), "also-dead".into()],
+                writable_highwater: 2,
+            }),
+        };
+        pool.drop_unreachable_writable();
+        assert!(pool.writable_ids().is_empty());
+        assert_eq!(pool.writable_highwater(), 2);
     }
 
     #[test]

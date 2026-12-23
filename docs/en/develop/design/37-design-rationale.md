@@ -134,7 +134,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 
 | ID | Flow | Guards | Why this order | Rejected alternative |
 |---|---|---|---|---|
-| P1 | Produce | Receipt only after Qa | Lookup→Owner→Append→Qa | Succeed before Qa |
+| P1 | Produce | Receipt only after Qa | Lookup→Owner→Append→Qa; first load of a topic is singleflight | Succeed before Qa; parallel loads Fence each other's current OPEN ledger |
 | C1 | Consume+Ack | Position external; permits backpressure | Push after Flow; Ack flushes Cursor | Push without permits |
 | F1 | Cold ownership switch | At most one primary; unique tail | Lease→Acquire→Fence→Recover→Ready | Old primary keeps writing successfully |
 | F2 | Drain/Unload | Planned nearly transparent | Stop writes before release | Default kill -9 |
@@ -266,6 +266,30 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 5. **Acceptance**: `oxia-coordinator` and `oxia-0/1/2` Ready; `oxia admin dataserver list` shows 3 nodes; Proxy smoke still PASSes after deleting one server.
 
 The first record on an Oxia shard can have `version_id == 0`. The adapter exposes `version_id + 1` because this repo treats `Cas(expect=0)` as create-if-absent. Otherwise an existing record cannot be updated and NodeStore heartbeats stay on `version conflict`.
+
+### 8.12 Reload in-memory slots after shared-log compact
+
+1. **Problem**: `shared-log` Delete rewrites remaining entries into a new log and deletes the old files. If memory slots still name the old `(log_id, offset)`, reads of surviving ledgers return `ENOENT`, Recover fails, the ledger stays `IN_RECOVERY`, and consume comes up short. Authority: [19](./19-open-ledger-integration.md).  
+2. **Choice**: After compact, the same process reloads remaining ledger disk coordinates from RocksDB.  
+3. **Rejected**: Hit RocksDB on every read; require a Bookie restart after compact; treat `ENOENT` as an empty ledger and keep consuming.  
+4. **Cost**: Delete pays one extra Rocks scan and slot replace; compact holds a short mutex.  
+5. **Acceptance**: After Delete of one ledger in the same process, an existing entry on another ledger is immediately readable without reopen.
+
+### 8.13 Do not treat a lastEntryId failure as an empty ledger
+
+1. **Problem**: Mapping an OL `lastEntryId` failure to `-1` makes Dispatcher / Shared compact / trim treat an unread `IN_RECOVERY` or unreadable ledger as a confirmed empty ledger. The cursor jumps to the successor, consume is short, or trim deletes live data. Authority: [11 §3.1](./11-ledger-recovery-deep.md), [18](./18-dispatch-modes.md), [41](./41-trim.md), [04](./04-cursor-subscription.md).  
+2. **Choice**: A query error stops the tick (consume waits, trim does not delete, compact does not jump). An empty tail may be skipped only when OL Meta is CLOSED and entry 0 is confirmed absent; an entry 0 read that fails without confirming absence also stops. Shared ackTimeout keeps pending when the redelivery re-read fails.  
+3. **Rejected**: Map failure to `-1` and continue; use Index `openLedgerId` in place of OL CLOSED.  
+4. **Cost**: While Bookies are briefly unreadable, consume stays on that ledger until the read succeeds or Recover finishes.  
+5. **Acceptance**: An `IN_RECOVERY` prefix ledger is not skipped by cursor compact; trim does not unlink when `lastEntryId` fails; M-S7 still redelivers after a failed redelivery read.
+
+### 8.14 A failed append must not leave a permanent hole
+
+1. **Problem**: `RemoteOl::append` allocates an entryId first, then on failure neither retries that id nor rewinds `next_entry`. During a dual-Bookie outage, consecutive failed Sends leave a permanent hole; later successful Receipts sit past the hole, contiguous LAC stops, consume stalls at the short LAC, and a fully-acked roll Closes/trims at that LAC and deletes the Receipted tail. Authority: [10](./10-ledger-write-path.md), [20](./20-broker-openledger-contract.md).  
+2. **Choice**: Retry the same entryId with backoff; if it still fails and that id is still the last assigned, rewind; if the pipeline already issued a higher id, keep pending and fill the hole in the background. Close Recovers when completed sits past LAC and must not seal a short LAC.  
+3. **Rejected**: Skip the id on failure; Close trusting only a stuck writer LAC.  
+4. **Cost**: One Send may retry for a few seconds during the fault window; Close waits for a pipeline hole to fill.  
+5. **Acceptance**: After Bookies recover, Receipts from before the fault and new Receipts after recovery are both Exclusive-consumable; trim must not delete a ledger while the cursor has not passed the real tail.
 
 ---
 

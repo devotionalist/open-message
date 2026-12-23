@@ -673,6 +673,7 @@ impl Dispatcher {
     ///    to the same Exclusive consumer or current Failover active. Do not switch standby.
     /// 3. Shared / Key_Shared: collect pending entries older than the timeout, read
     ///    each from the managed ledger, and push [`Delivered`] onto the redelivery queue.
+    ///    A failed re-read puts the entry back in `pending` so a later sweep retries.
     ///
     /// Timeout is **not** an ack: the durable cursor stays put until the client acks.
     async fn sweep_ack_timeout(&self) {
@@ -702,18 +703,29 @@ impl Dispatcher {
             out
         };
         for (lid, eid) in expired {
-            let Ok(payload) = self.ml.read_entry(lid, eid).await else {
-                continue;
-            };
-            let prev = self.redelivery_count(lid, eid).unwrap_or(0);
-            self.nack_redeliver(Delivered {
-                ledger_id: lid,
-                entry_id: eid,
-                payload: bytes::Bytes::from(payload),
-                header: MessageHeader::default(),
-                redelivery: prev,
-                batch_index: None,
-            });
+            match self.ml.read_entry(lid, eid).await {
+                Ok(payload) => {
+                    let prev = self.redelivery_count(lid, eid).unwrap_or(0);
+                    self.nack_redeliver(Delivered {
+                        ledger_id: lid,
+                        entry_id: eid,
+                        payload: bytes::Bytes::from(payload),
+                        header: MessageHeader::default(),
+                        redelivery: prev,
+                        batch_index: None,
+                    });
+                }
+                Err(e) => {
+                    // Keep the pending slot so the next sweep retries the re-read.
+                    tracing::debug!(
+                        ledger_id = lid,
+                        entry_id = eid,
+                        error = %e,
+                        "ackTimeout redelivery read failed; pending kept"
+                    );
+                    self.state.lock().pending.insert((lid, eid), Instant::now());
+                }
+            }
         }
     }
 
@@ -934,10 +946,13 @@ impl Dispatcher {
     ///
     /// Steps:
     /// 1. Snapshot fetch cursor and current prefetch length; return when already full.
-    /// 2. Cap the window by LAC / last entry id so we never ReadEntry past the confirmed tail.
-    /// 3. `join_all` [`ManagedLedger::read_entry`] for that window (async bookie reads).
-    /// 4. Push successes in entry order and advance `fetch_head`. Stop at the first miss.
-    /// 5. When the fetch cursor is past LAC, roll only if a successor ledger exists; otherwise wait.
+    /// 2. Load last entry id; on error, stop this fill (do not treat the ledger as empty).
+    /// 3. Cap the window by LAC / last entry id so we never ReadEntry past the confirmed tail.
+    ///    Empty (`last < 0`) ledgers roll only when OL reports CLOSED, a successor exists,
+    ///    and entry 0 is confirmed absent. A readable entry 0 stops this fill.
+    /// 4. `join_all` [`ManagedLedger::read_entry`] for that window (async bookie reads).
+    /// 5. Push successes in entry order and advance `fetch_head`. Stop at the first miss.
+    /// 6. When the fetch cursor is past LAC, roll only if a successor ledger exists; otherwise wait.
     ///
     /// Does not deliver to consumers; [`Self::dispatch_one`] pops the queue. Prefetch may run
     /// with zero permits so Flow credit can be served from memory. No-op when no consumer is attached.
@@ -1010,7 +1025,43 @@ impl Dispatcher {
                 }
                 crate::managed::E1ConsumeHint::Read => {}
             }
-            let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+            let last = match self.ml.last_entry_id(lid).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!(
+                        ledger_id = lid,
+                        error = %e,
+                        "dispatch last_entry_id failed; not skipping ledger"
+                    );
+                    return;
+                }
+            };
+            if last < 0 {
+                match self.ml.ledger_is_closed(lid).await {
+                    Ok(true) => {
+                        // CLOSED last=-1 is skippable only when entry 0 is confirmed absent.
+                        match self.ml.entry_confirmed_absent(lid, 0).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::warn!(
+                                    ledger_id = lid,
+                                    "dispatch CLOSED last=-1 but entry 0 readable; not skipping"
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    ledger_id = lid,
+                                    error = %e,
+                                    "dispatch CLOSED last=-1 entry 0 unconfirmed; not skipping"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Ok(false) | Err(_) => return,
+                }
+            }
             if last < 0 || (eid as i64) > last {
                 // Past this ledger's confirmed tail: advance only when a successor exists.
                 if let Some((nlid, neid)) = self.next_ledger_after_miss(lid, eid, &mut ids).await {
@@ -1084,8 +1135,9 @@ impl Dispatcher {
     /// Purpose: When `read_entry(lid, eid)` missed, decide whether the dispatcher should roll ledgers.
     ///
     /// Steps:
-    /// 1. Load LAC / last entry id; if the ledger is non-empty and `eid` is not past it,
-    ///    the entry is not readable yet → `None`. Empty ledgers (`last < 0`) may still roll.
+    /// 1. Load LAC / last entry id. On error, return `None` (do not treat the ledger as empty).
+    ///    If the ledger is non-empty and `eid` is not past it, the entry is not readable yet → `None`.
+    ///    Empty (`last < 0`) ledgers may roll only when OL reports CLOSED and entry 0 is absent.
     /// 2. Find `lid` in `ids`; if it is the cached tip, [`ManagedLedger::refresh_ledger_ids`] once.
     /// 3. Return `(next_ledger, 0)` when a successor exists; else `None` (tip: wait for more appends).
     async fn next_ledger_after_miss(
@@ -1097,9 +1149,21 @@ impl Dispatcher {
         if self.ml.e1_consume_hint(lid).await == crate::managed::E1ConsumeHint::Lost {
             // Lost E=1 ledger: skip remaining entries even when LAC is unknown.
         } else {
-            let last = self.ml.last_entry_id(lid).await.unwrap_or(-1);
+            let last = match self.ml.last_entry_id(lid).await {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
             if last >= 0 && (eid as i64) <= last {
                 return None;
+            }
+            if last < 0 {
+                match self.ml.ledger_is_closed(lid).await {
+                    Ok(true) => match self.ml.entry_confirmed_absent(lid, 0).await {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => return None,
+                    },
+                    Ok(false) | Err(_) => return None,
+                }
             }
         }
         let mut i = match ids.iter().position(|id| *id == lid) {

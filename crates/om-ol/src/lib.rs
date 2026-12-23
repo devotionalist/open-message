@@ -36,9 +36,26 @@ pub enum Error {
     /// Ledger is already sealed / closed for appends.
     #[error("sealed")]
     Sealed,
+    /// Every reachable replica confirmed this entry is absent.
+    #[error("ledger {ledger_id} entry {entry_id} not on this bookie")]
+    NoSuchEntry {
+        /// Ledger id.
+        ledger_id: u64,
+        /// Missing entry id.
+        entry_id: u64,
+    },
     /// Unmapped OL-client errors, join failures, overflows, and similar.
     #[error("{0}")]
     Other(String),
+}
+
+impl Error {
+    /// True when OL confirmed the entry is absent on every reachable replica.
+    ///
+    /// Steps: match [`Self::NoSuchEntry`]. Transport / quorum failures are not absence.
+    pub fn is_confirmed_absence(&self) -> bool {
+        matches!(self, Self::NoSuchEntry { .. })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -98,6 +98,8 @@ Broker 侧 Oxia 读 LedgerMeta 时兼容旧 JSON：嵌套 `quorum:{e,qw,qa}`、`
 
 Bookie 本机 ledger 布局由 open-ledger 自管：`openledgerd --ledger-storage` 默认 `shared-log`（共享 EntryLog + RocksDB 索引）。`files` 仍可选。省略该 flag 时沿用已有 cookie；没有 cookie 但已有 ledger 的目录保持 `files`。`{data_dir}/storage_mode` cookie 必须与后续打开一致；`files` 盘不能原地改成 `shared-log`。Broker / Client 仍只认 `ledgerId + entryId`。
 
+`shared-log` 下 Delete 任意一本会 compact：把仍存活的 RocksDB 行改写到新 EntryLog，并删掉旧 log 文件。compact 结束后，**同一进程**必须用 RocksDB 新坐标重载剩余 ledger 的内存槽。否则后续读会去 seek 已删除文件（`ENOENT`），而 LAC / lastEntryId 仍可见；Recover `scan_tail` 把该错误当成 Bookie 不可用，账本停在 `IN_RECOVERY`。
+
 ## 6. 相关细章
 
 - 业务 Meta：[02](./02-metadata.md)；AR 与同主滚本：[03](./03-autorecovery.md)  
@@ -109,3 +111,4 @@ Bookie 本机 ledger 布局由 open-ledger 自管：`openledgerd --ledger-storag
 1. 杀 Broker：open-ledger LedgerMeta / entry 不丢；新 Owner 只调 Client Recover + 读本仓 Cursor/Index。  
 2. 杀 Bookie：由 open-ledger AR 补副本；Broker 无 AR 代码路径。  
 3. 滚本成功后：open-message Index 与 open-ledger LedgerMeta 的 ledgerId 集合一致（Index ⊆ 已创建账本）；无本仓 `led/` 键。  
+4. `shared-log`：同一进程 Delete 一本后，立刻能读剩余 ledger 的已有 entry，无需重启 Bookie。  

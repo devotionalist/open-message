@@ -288,7 +288,7 @@ impl Broker {
     /// 3. Recover leftover OPEN ids on the CLOSED prefix (fence + recover) so a chain-head
     ///    OPEN ledger cannot pin later CLOSED ledgers.
     /// 4. Walk [`closed_prefix_ids`]; stop at first ledger that is not CLOSED, missing OL meta,
-    ///    not past every cursor, or still inside retention.
+    ///    reports `last=-1` while entry 0 still reads, not past every cursor, or still inside retention.
     /// 5. If `retention_ms > 0`, persist `fully_acked_at` for newly fully-acked ids and wait.
     /// 6. CAS-unlink the eligible prefix from Index, then `ol.delete` each id.
     /// 7. On delete failure, `mark_orphan` so OL GC can finish; refresh loaded ML cache.
@@ -349,7 +349,37 @@ impl Broker {
             if !closed {
                 break;
             }
-            let last = self.ol.last_entry_id(lid).await.unwrap_or(-1);
+            let last = match self.ol.last_entry_id(lid).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        ledger_id = lid,
+                        error = %e,
+                        "trim skip: last_entry_id failed"
+                    );
+                    break;
+                }
+            };
+            if last < 0 {
+                match self.ol.entry_confirmed_absent(lid, 0).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            ledger_id = lid,
+                            "trim skip: last_entry_id=-1 but entry 0 is readable"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            ledger_id = lid,
+                            error = %e,
+                            "trim skip: last_entry_id=-1 and entry 0 absence unconfirmed"
+                        );
+                        break;
+                    }
+                }
+            }
             if !all_cursors_past(&marks, lid, last, &chain) {
                 break;
             }
@@ -386,7 +416,37 @@ impl Broker {
             .await?;
         let chain = rec.value.ledger_ids.clone();
         for lid in &eligible {
-            let last = self.ol.last_entry_id(*lid).await.unwrap_or(-1);
+            let last = match self.ol.last_entry_id(*lid).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        ledger_id = *lid,
+                        error = %e,
+                        "trim abort: last_entry_id failed before unlink"
+                    );
+                    return Ok(());
+                }
+            };
+            if last < 0 {
+                match self.ol.entry_confirmed_absent(*lid, 0).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            ledger_id = *lid,
+                            "trim abort: last_entry_id=-1 but entry 0 is readable"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            ledger_id = *lid,
+                            error = %e,
+                            "trim abort: last_entry_id=-1 and entry 0 absence unconfirmed"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             if !all_cursors_past(&marks, *lid, last, &chain) {
                 return Ok(());
             }

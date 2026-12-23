@@ -56,6 +56,7 @@ If `Recover` fails with NotEnoughBookies / Meta stuck at `IN_RECOVERY`:
 | Exponential backoff retry Recover | Create new ledger without pinning tail and treat as continuous log |
 | Optional: read-only serve through **last known durable LAC hint** (do not advance new Receipt) | Pretend CLOSED to Client for open-ledger tail |
 | Alert `ledger_in_recovery_age` | Silently drop IN_RECOVERY ledgers |
+| Consume waits for Recover / retries the read | Treat a `lastEntryId` query error or empty tail as a CLOSED empty ledger and skip to the successor |
 
 ## 4. End-to-end scenario walkthrough
 
@@ -96,6 +97,7 @@ Local LAC / TailHint **only** shrinks scan start; still require full Fence cover
 3. Receipt’d ⊆ reached Qa ⊆ Recover CLOSED tail (under Qa durability assumptions).  
 4. Broker does not implement a second Recover algorithm.  
 5. Graceful Close must Recover-scan when local LAC is still `-1`; it must not seal durable bookie entries as an empty CLOSED ledger.  
+6. Consume and Shared compact must not treat an `IN_RECOVERY` ledger as a CLOSED empty ledger and skip it.  
 
 ## 7. Acceptance
 

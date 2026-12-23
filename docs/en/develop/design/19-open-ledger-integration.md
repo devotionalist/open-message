@@ -98,6 +98,8 @@ Same Oxia cluster allowed; key-prefix isolation **required** (e.g. `/om/` vs `/o
 
 Bookie-local ledger layout is owned by open-ledger: `openledgerd --ledger-storage` defaults to `shared-log` (shared EntryLog + RocksDB index). `files` remains available. When the flag is omitted, an existing cookie is kept; cookie-less directories that already have ledgers stay `files`. The `{data_dir}/storage_mode` cookie must match later opens; a `files` disk cannot be converted to `shared-log` in place. Broker / Client still address `ledgerId + entryId` only.
 
+Under `shared-log`, deleting any ledger runs compact: live RocksDB rows are rewritten into a new EntryLog and the old log files are removed. After compact, the **same process** must reload remaining ledger slots from the new RocksDB coordinates. Otherwise later reads seek deleted files (`ENOENT`) while LAC / lastEntryId stay visible; Recover `scan_tail` treats that error as a missing Bookie and the ledger stays `IN_RECOVERY`.
+
 ## 6. Related chapters
 
 - Business Meta: [02](./02-metadata.md); AR and same-owner roll: [03](./03-autorecovery.md)  
@@ -109,3 +111,4 @@ Bookie-local ledger layout is owned by open-ledger: `openledgerd --ledger-storag
 1. Kill Broker: open-ledger LedgerMeta / entries not lost; new Owner only calls Client Recover + reads this-repo Cursor/Index.  
 2. Kill Bookie: open-ledger AR repairs replicas; Broker has no AR code path.  
 3. After successful roll: open-message Index and open-ledger LedgerMeta ledgerId sets consistent (Index ⊆ created ledgers); no this-repo `led/` keys.  
+4. `shared-log`: after Delete of one ledger in the same process, remaining ledgers’ existing entries are readable without a Bookie restart.  

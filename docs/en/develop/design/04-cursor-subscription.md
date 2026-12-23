@@ -94,10 +94,10 @@ AckSet evolution (M3): persist per **user ledger** (avoid single-value blow-up);
 
 ### 8.1 Implementation status
 
-- `ensure_cursor` + Subscribe `seed_read_head(markDelete)`; `initialPosition` Earliest|Latest.  
+- `ensure_cursor` + Subscribe `seed_read_head(markDelete)`; `initialPosition` Earliest|Latest. Earliest must **re-read** the Index ledger chain and then take the head `(first, -1)`; a local cache that is missing a predecessor must not be used as the chain head.
 - Ack → CursorFlusher persist rate-limit per subscription (default once per 1000ms; 50ms scan; at most 1024 dirty subs per scan; default concurrency 64; `OM_CURSOR_FLUSH_*`). Cursor CAS grows with active subscription count, not linearly with Ack QPS. Unload/Drain/trim `flush_now` ignores the rate limit.  
 - In each coalesce window, cumulative + individual for the same `(topic, sub)` use **one primary cursor CAS** via `cas_flush_acks`; split-write/delete `cur/…/{sub}/l/{ledgerId}` only for **dirty ledgers** (M3). On CAS / transport failure the same job is **requeued** for the next tick; a deleted cursor makes `cas_flush` return Ok and must not recreate the key.  
-- Shared: `cas_advance` / `cas_flush_acks` **must not skip** individual holes. Contiguous prefixes merge into `markDelete`; after a **CLOSED** ledger is fully confirmed, compact follows Index **chain order** onto the next ledger.  
+- Shared: `cas_advance` / `cas_flush_acks` **must not skip** individual holes. Contiguous prefixes merge into `markDelete`; after a **CLOSED** ledger is fully confirmed (OL Meta; `IN_RECOVERY` is not CLOSED) and the mark has reached a successfully read `lastEntryId`, compact follows Index **chain order** onto the next ledger. A `lastEntryId` query error must not jump. Empty CLOSED (`lastEntryId=-1`) may jump only when the mark is `-1` and entry 0 is confirmed absent; a readable entry 0, or a read error that does not confirm absence, must not jump.  
 - Durable `individualAcks` are per-ledger inclusive ranges `[{ledgerId, ranges:[[start,end],…]}]`; reads still accept the legacy `[{ledgerId, entryId},…]` list and rewrite it on the next compact / flush.  
 - Subscribe and the trim scan run `cas_compact_cursor` on existing cursors (merge + rewrite encoding).  
 - CloseConsumer / disconnect **keeps** the durable cursor so the same subscription name can reconnect. Explicit delete: `DELETE .../topics/{topic}/subscriptions/{sub}` (`omctl topics delete-subscription`) stops the local dispatcher and deletes the main cursor plus `/l/` split keys.  

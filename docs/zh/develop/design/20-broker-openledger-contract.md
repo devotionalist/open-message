@@ -73,7 +73,7 @@ Client：`open_ledger_client::BookieRegistry::list_alive` / `list_writable`（�
 | 热路径不 dial | `dial_bookie` 只在启动 / reconcile 后台；produce/consume 不阻塞 |
 | 原子快照 | 读路径完整 `conns` + `writable_ids` |
 | 只增可写、成功才上线 | dial 成功且 `Writable`（+ isolation）才进 Create 候选 |
-| 摘除不砍连接 | 失联/Readonly → 只移出 writable；保留连接给 OPEN ledger |
+| 摘除不砍连接 | 失联/Readonly → 只移出 writable；保留连接给 OPEN ledger。失联含 TCP 探活失败：Oxia ephemeral 在 session 超时前可能仍列出已死 Bookie，不得仅凭 registry 键仍在就把该节点留在 Create 可写集 |
 | 扫空 / 扫失败 | **不**清空池；warn + 沿用上一快照 |
 | 地址变更 | 新地址 dial 成功后再换 `Arc` |
 | 已有 ensemble | 不改 OPEN fragment；不搬 CLOSED |
@@ -171,7 +171,8 @@ Orphan：Create 未挂链 → [22-orphan-gc.md](./22-orphan-gc.md)。
 
 Receipt **仅**在 Client 确认 Qa durable 后返回；Broker 不得提前 Receipt。  
 **可读性**：Qa Receipt 不要求本端已等齐连续 LAC；Writer 侧仍推进 contiguous LAC，消费读到 LAC 追上即可（空洞填平后可见，对齐 pipeline）。  
-**LAC 未知不得当空本**：Writer/Meta 的 `last_entry_id=-1` 只表示尚未确认尾；Close 在 LAC 仍为 `-1` 时必须 Fence+Recover 扫描 Bookie 尾，禁止把已有 durable entry 封成 CLOSED `-1`。读路径在 hint 仍为 `-1` 时同样按 Bookie 连续可读 entry 恢复尾，避免 Receipt 已返回却被 Dispatcher 跳过。  
+**失败 append 不得跳号**：未达 Qa 的 entry 必须用**同一 entryId** 重试（[10](./10-ledger-write-path.md)）。禁止失败后占用该 id 再给后续 Send 分配更大 id，否则 LAC 永久停在空洞前，已 Receipt 的后续 entry 对消费不可见，Close/trim 会按短 LAC 丢掉尾巴。若 pipeline 已分配更大 id，空洞留在 pending 并后台填平；Close 在 pending 未清空或 completed 越过 LAC 时不得按短 LAC 封账。
+**LAC 未知不得当空本**：Writer/Meta 的 `last_entry_id=-1` 只表示尚未确认尾；Close 在 LAC 仍为 `-1` 时必须 Fence+Recover 扫描 Bookie 尾，禁止把已有 durable entry 封成 CLOSED `-1`。读路径在 hint 仍为 `-1` 时同样按 Bookie 连续可读 entry 恢复尾，避免 Receipt 已返回却被 Dispatcher 跳过。Writer 槽的 `-1` 不得覆盖 Meta 已写入的 `last_entry_id>=0`。缓存的空尾探测（`-1`）不得在 TTL 内直接返回，必须重新扫描 Bookie。  
 **Qa 早返回**：`append_entry_async`（及 sync `append_entry`）在 Qa 个 journal ack 到达后即可返回，**不必 join 写集中剩余慢副本**；未完成的 Qw RPC 在后台继续，并用 `OPENLEDGER_QW_TAIL`（默认 `max(128, 4×CPU)`，**信号量 permits**，不是 OS 线程）限制仍在飞行的 fanout 数，避免早返回打爆 Bookie。Recover / fence 路径仍 join 全员。
 
 **Produce 并发模型（open-ledger-client）**：Broker 热路径 `RemoteOl::append` → `append_entry_async`，在 **调用方 Tokio runtime** 上 `await` Bookie gRPC（无 `Handle::block_on`、无 mega OS pipe/rpc 池）。并发上限由既有 `OM_SEND_PIPELINE` × 连接数 + Produce `AsyncPool` 承载。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` 仅服务 sync 桥（`PipelineWriter` / 测试），**默认与硬上限均为 `2×CPU`**（策略：专用 OS 池不超过 CPU 两倍）；本地 K8s **不再**设置这两项。Broker/proxy 进程 Tokio：`worker_threads=1×CPU`，`max_blocking_threads=2×CPU`（限制 `spawn_blocking` 膨胀）。`OPENLEDGER_QW_TAIL` 是信号量 permits（可按压测量级如 `512`），不是 OS 线程。

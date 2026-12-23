@@ -364,6 +364,8 @@ pub struct Broker {
     status: Mutex<String>,
     owned: Mutex<HashMap<String, OwnedBundle>>,
     topics: Mutex<HashMap<String, Arc<TopicRuntime>>>,
+    /// Per-topic load mutex so concurrent Produce/Subscribe share one [`ManagedLedger`].
+    topic_loads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per-topic RED counters; survive unload until the topic is deleted.
     topic_meters: MeterMap,
     seq_dedup: Mutex<HashMap<String, Dedup>>,
@@ -427,6 +429,7 @@ impl Broker {
             status: Mutex::new(status::SERVING.into()),
             owned: Mutex::new(HashMap::new()),
             topics: Mutex::new(HashMap::new()),
+            topic_loads: Mutex::new(HashMap::new()),
             topic_meters: Mutex::new(HashMap::new()),
             seq_dedup: Mutex::new(HashMap::new()),
             accepting: AtomicBool::new(true),
@@ -1061,16 +1064,32 @@ impl Broker {
     /// Steps:
     /// 1. [`Self::ensure_owner`] to obtain/confirm the bundle lease epoch.
     /// 2. If `topics` already has a ready runtime for this key, return it.
-    /// 3. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor, pre-create next).
-    /// 4. Insert into `topics` with empty `subs` map; observe density; return the runtime.
+    /// 3. Take the per-topic load mutex and re-check ready so concurrent Produce/Subscribe
+    ///    wait for one [`ManagedLedger::load`] instead of fencing each other's open ledger.
+    /// 4. Construct [`ManagedLedger`], call `load()` (fence/recover open ledger, open successor, pre-create next).
+    /// 5. Insert into `topics` with empty `subs` map; observe density; return the runtime.
     ///
     /// Subscriptions / dispatchers are created lazily via [`Self::get_or_create_subscription`].
     /// Failure: ownership or ledger load errors propagate to callers (produce / Subscribe / etc.).
+    /// Invariant: at most one in-flight load per topic key on this broker.
     async fn get_or_load_topic(&self, tn: &TopicName) -> anyhow::Result<Arc<TopicRuntime>> {
         // Ensure this broker owns the topic bundle.
         let epoch = self.ensure_owner(tn).await?;
         // Resolve the topic runtime key.
         let key = tn.as_str();
+        if let Some(rt) = self.topics.lock().get(&key).cloned() {
+            if rt.ml.ready() {
+                return Ok(rt);
+            }
+        }
+        let load_mu = {
+            let mut loads = self.topic_loads.lock();
+            loads
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _load_guard = load_mu.lock().await;
         if let Some(rt) = self.topics.lock().get(&key).cloned() {
             if rt.ml.ready() {
                 return Ok(rt);
@@ -1214,14 +1233,20 @@ impl Broker {
     /// Compute initial markDelete for a new subscription (Earliest vs Latest).
     ///
     /// Steps:
-    /// 1. Earliest (default): `(first_ledger_or_0, -1)` so next read is entry 0.
-    /// 2. Latest: last ledger's `last_entry_id` as mark (next read is after LAC).
+    /// 1. Refresh the Index chain so Earliest cannot seed at a successor while a
+    ///    predecessor is still on Index.
+    /// 2. Earliest (default): `(first_ledger_or_0, -1)` so next read is entry 0.
+    /// 3. Latest: last ledger's `last_entry_id` as mark (next read is after LAC).
     async fn initial_mark_delete(
         &self,
         rt: &TopicRuntime,
         initial: &str,
     ) -> anyhow::Result<Position> {
-        let ids = rt.ml.ledger_ids().await.unwrap_or_default();
+        let ids = rt
+            .ml
+            .refresh_ledger_ids()
+            .await
+            .unwrap_or_else(|_| rt.ml.ledger_ids_cached());
         if initial.eq_ignore_ascii_case(om_wire::initial_position::LATEST) {
             if let Some(&last_lid) = ids.last() {
                 let last_e = rt.ml.last_entry_id(last_lid).await.unwrap_or(-1);
@@ -3124,8 +3149,9 @@ impl Broker {
     ///
     /// Steps:
     /// 1. Load Index `ledger_ids` and `open_ledger_id`; missing Index → empty.
-    /// 2. For each id, fetch OL `last_entry_id`; any OL error → empty (no unsafe jump).
-    /// 3. Mark `closed` when the id is not the Index open ledger.
+    /// 2. For each id, fetch OL `last_entry_id` and `ledger_is_closed`; any OL error → empty (no unsafe jump).
+    /// 3. Mark `closed` only when LedgerMeta is CLOSED. OPEN / IN_RECOVERY stay open so compact cannot jump.
+    /// 4. If a CLOSED ledger reports `last=-1`, return empty unless entry 0 is confirmed absent.
     pub(crate) async fn ledger_spans(
         &self,
         tenant: &str,
@@ -3142,10 +3168,21 @@ impl Broker {
                 Ok(v) => v,
                 Err(_) => return Vec::new(),
             };
+            let closed = match self.ol.ledger_is_closed(id).await {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
+            // A CLOSED last=-1 span would let compact jump; refuse unless entry 0 is confirmed absent.
+            if closed && last < 0 {
+                match self.ol.entry_confirmed_absent(id, 0).await {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => return Vec::new(),
+                }
+            }
             out.push(LedgerSpan {
                 ledger_id: id,
                 last_entry_id: last,
-                closed: rec.open_ledger_id != Some(id),
+                closed,
             });
         }
         out

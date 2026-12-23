@@ -436,7 +436,8 @@ impl ManagedLedger {
     /// 3. Metadata `append_open_ledger`.
     /// 4. On append error, re-read Index: if `id` is already open, treat as success
     ///    (CAS may have committed despite timeout / lost reply).
-    /// 5. [`Self::publish_open`] and drop the prep record.
+    /// 5. [`Self::publish_open`], [`Self::refresh_ledger_ids`] so the local chain
+    ///    matches Index, and drop the prep record.
     ///
     /// Failure: Index still does not name `id` open → MarkOrphan(`id`) and error;
     /// local writer stays on the previous ledger.
@@ -465,6 +466,7 @@ impl ManagedLedger {
         {
             if self.index_already_open(id).await {
                 self.publish_open(id);
+                let _ = self.refresh_ledger_ids().await;
                 let _ = self
                     .meta
                     .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
@@ -481,6 +483,9 @@ impl ManagedLedger {
             return Err(e.into());
         }
         self.publish_open(id);
+        // Index is authoritative: keep the local chain aligned after attach so a
+        // predecessor already on Index cannot disappear from Earliest / dispatch.
+        let _ = self.refresh_ledger_ids().await;
         let _ = self
             .meta
             .delete_prepared_ledger(&self.tenant, &self.namespace, &self.topic)
@@ -835,18 +840,26 @@ impl ManagedLedger {
     ///
     /// Steps:
     /// 1. Take `roll_lock` so only one switch runs.
-    /// 2. [`Self::ensure_prepared`] while L_old is still writable.
-    /// 3. Attach the prepared id to Index and publish it as `open_id` so new assigns go to L_new.
-    /// 4. Record L_old in `closing` (no new assigns), drain in-flight, then auto Close.
-    /// 5. Spawn pre-create of the next successor. Produce does not wait on step 4.
+    /// 2. Refuse the switch when Create admission fails (design 07 §4.1): do not attach a
+    ///    successor that was pre-created before the outage onto the remaining bookies.
+    /// 3. [`Self::ensure_prepared`] while L_old is still writable.
+    /// 4. Attach the prepared id to Index and publish it as `open_id` so new assigns go to L_new.
+    /// 5. Record L_old in `closing` (no new assigns), drain in-flight, then auto Close.
+    /// 6. Spawn pre-create of the next successor. Produce does not wait on step 5.
     ///
-    /// Failure: prepared Create or Index attach fails → L_old stays the open writer.
+    /// Failure: Create admission, prepared Create, or Index attach fails → L_old stays the open writer.
     /// Close of L_old is not on the produce path; in-flight writes on L_old finish first.
     pub async fn roll(&self) -> anyhow::Result<()> {
         let _guard = self.roll_lock.lock().await;
         if self.inner.lock().fenced {
             anyhow::bail!("{}", crate::keys::fail::TOPIC_NOT_READY);
         }
+        // Design 07 §4.1: size/time roll is skipped and recovery roll must fail when
+        // writable bookies are below the Create floor. A successor created before the
+        // outage must not be attached, or writes would concentrate on the survivors.
+        self.ol
+            .admit_create_capacity(self.policy, self.cached_ns_min_bookies())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         // Create while L_old is still writable (design 02 §3.1 pre-create).
         self.drop_dead_prepared().await;
         self.ensure_prepared().await?;
@@ -1037,6 +1050,21 @@ impl ManagedLedger {
         Ok(self.ol.read(ledger_id, entry_id).await?)
     }
 
+    /// True when OL confirmed `entry_id` is absent on every reachable replica.
+    ///
+    /// Steps:
+    /// 1. [`RemoteOl::entry_confirmed_absent`].
+    /// 2. `Ok(true)` only for confirmed absence; present → `Ok(false)`.
+    ///
+    /// Failure: quorum / transport errors propagate so callers must not skip the ledger.
+    pub async fn entry_confirmed_absent(
+        &self,
+        ledger_id: u64,
+        entry_id: u64,
+    ) -> anyhow::Result<bool> {
+        Ok(self.ol.entry_confirmed_absent(ledger_id, entry_id).await?)
+    }
+
     /// Consume hint for `ledger_id` under the E=1 loss policy.
     ///
     /// Policy off or `E > 1` always returns [`E1ConsumeHint::Read`].
@@ -1111,6 +1139,15 @@ impl ManagedLedger {
         Ok(self.ol.last_entry_id(ledger_id).await?)
     }
 
+    /// True when OL LedgerMeta is CLOSED (authoritative; Index hint is unused).
+    ///
+    /// Steps: delegate to [`RemoteOl::ledger_is_closed`].
+    ///
+    /// OPEN / IN_RECOVERY return `false`. Missing meta or store errors propagate.
+    pub async fn ledger_is_closed(&self, ledger_id: u64) -> anyhow::Result<bool> {
+        Ok(self.ol.ledger_is_closed(ledger_id).await?)
+    }
+
     /// Purpose: Return the topic ledger id chain (cached; empty if unknown / unloaded).
     ///
     /// Steps:
@@ -1122,11 +1159,18 @@ impl ManagedLedger {
     ///
     /// The prepared successor is **not** included until roll attaches it.
     pub async fn ledger_ids(&self) -> anyhow::Result<Vec<u64>> {
-        let cached = self.inner.lock().ledger_ids.clone();
+        let cached = self.ledger_ids_cached();
         if !cached.is_empty() {
             return Ok(cached);
         }
         self.refresh_ledger_ids().await
+    }
+
+    /// Clone the in-memory ledger chain without a metadata round-trip.
+    ///
+    /// Used when a refresh failed and the caller can still seed from cache.
+    pub fn ledger_ids_cached(&self) -> Vec<u64> {
+        self.inner.lock().ledger_ids.clone()
     }
 
     /// Purpose: Reload the ledger chain from metadata into the local cache.

@@ -135,7 +135,7 @@
 
 | ID | 流程 | 守护什么 | 为何此序 | 放弃方案 |
 |---|---|---|---|---|
-| P1 | Produce | Qa 后才 Receipt | Lookup→Owner→Append→Qa | 未达 Qa 先成功 |
+| P1 | Produce | Qa 后才 Receipt | Lookup→Owner→Append→Qa；同 topic 首次 load singleflight | 未达 Qa 先成功；并行 load 互 Fence 当前 OPEN 本 |
 | C1 | Consume+Ack | 位点外置；permits 背压 | Flow 后推送；Ack 刷 Cursor | 无许可狂推 |
 | F1 | 冷切主 | 至多一主；尾唯一 | 租约→Acquire→Fence→Recover→Ready | 旧主继续写成功 |
 | F2 | Drain/Unload | 计划内近无感 | 先停写再放权 | 默认 kill -9 |
@@ -267,6 +267,30 @@
 5. **验收**：`oxia-coordinator` 与 `oxia-0/1/2` Ready；`oxia admin dataserver list` 见 3 节点；删掉一个 server 后经 Proxy 冒烟仍 PASS。
 
 Oxia 分片第一条记录的 `version_id` 可以为 `0`。适配层对外使用 `version_id + 1`，因为本仓 `Cas(expect=0)` 表示 create-if-absent。否则已存在记录无法再更新，NodeStore 心跳会一直 `version conflict`。
+
+### 8.12 shared-log compact 后重载内存槽
+
+1. **问题**：`shared-log` Delete 会把仍存活的 entry 改写到新 log 并删掉旧文件。若内存槽仍指向旧 `(log_id, offset)`，读剩余 ledger 得到 `ENOENT`，Recover 失败，账本停在 `IN_RECOVERY`，消费少条。权威在 [19](./19-open-ledger-integration.md)。  
+2. **选型**：compact 之后，同一进程从 RocksDB 重载剩余 ledger 的磁盘坐标。  
+3. **放弃**：每次读都去 RocksDB；compact 后强制重启 Bookie；把 `ENOENT` 当成空本继续消费。  
+4. **代价**：Delete 路径多一次 Rocks 扫描与槽替换；compact 期间短暂互斥。  
+5. **验收**：同一进程 Delete 一本后立刻读另一本已有 entry 成功，无需 reopen。
+
+### 8.13 lastEntryId 失败不得当成空本
+
+1. **问题**：把 OL `lastEntryId` 失败映射成 `-1` 后，Dispatcher / Shared compact / trim 会把未读完的 `IN_RECOVERY` 或读失败账本当成已确认空本，cursor 跳到后继，少消费或误删。权威在 [11 §3.1](./11-ledger-recovery-deep.md)、[18](./18-dispatch-modes.md)、[41](./41-trim.md)、[04](./04-cursor-subscription.md)。  
+2. **选型**：查询失败则本轮停止（消费等待、trim 不删、compact 不跨本）。空尾仅当 OL Meta 为 CLOSED 且 entry 0 确认不存在才允许跳过；entry 0 读失败但未确认不存在同样停止。Shared ackTimeout 重投读失败时 pending 留下重试。  
+3. **放弃**：失败当 `-1` 继续；用 Index `openLedgerId` 代替 OL CLOSED。  
+4. **代价**：Bookie 短暂不可读时消费停在该本，直到读成功或 Recover 完成。  
+5. **验收**：`IN_RECOVERY` 前缀账本不会被 cursor compact 跳过；trim 在 `lastEntryId` 失败时不 unlink；M-S7 在重投读失败后仍能再次投递。
+
+### 8.14 失败 append 不得留下永久空洞
+
+1. **问题**：`RemoteOl::append` 先分配 entryId，失败后不重试同一 id、也不回绕 `next_entry`。双 Bookie 故障窗口里连续 Send 失败会留下永久空洞；其后成功的 Receipt 落在空洞之后，contiguous LAC 不再前进，消费停在短 LAC，全 ack 滚本再按该 LAC Close/trim，已 Receipt 尾巴被删。权威在 [10](./10-ledger-write-path.md)、[20](./20-broker-openledger-contract.md)。  
+2. **选型**：同一 entryId 退避重试；若仍失败且该 id 还是最后分配号则回绕；pipeline 已发出更大 id 则 pending 保留并后台填洞。Close 在 completed 越过 LAC 时走 Recover，不得按短 LAC 封账。  
+3. **放弃**：失败即跳号；Close 只信卡住的 Writer LAC。  
+4. **代价**：故障窗口内单次 Send 可能重试数秒；pipeline 空洞期间 Close 等待填平。  
+5. **验收**：Bookie 恢复后，故障前已 Receipt 与恢复后新 Receipt 都能被 Exclusive 消费；trim 不得在 cursor 未越过真实尾巴时删本。
 
 ---
 
