@@ -1,210 +1,114 @@
 # open-message
 
-[![ci](https://github.com/devotionalist/open-message/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/devotionalist/open-message/actions/workflows/ci.yml?query=branch%3Amaster)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
+![ci](https://github.com/devotionalist/open-message/actions/workflows/ci.yml/badge.svg?branch=master)
+![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
 
 > Language: **中文** | [English](./README.md)
 
-面向**超大规模、高并发、高可用、高吞吐**的存算分离消息系统（Rust · Apache-2.0）。
+存算分离的消息系统（Rust · Apache-2.0）。计算分两级：Proxy 做入口与路由，Broker 做 Topic 所有权与收发分发；消息体在 [open-ledger](https://github.com/devotionalist/open-ledger)，业务元数据在 Oxia。
 
-喜欢的话请给项目点个 🌟 star。
-
-**能力主张（合同见 [34](./docs/zh/develop/design/34-architecture-goals.md)）**
-
-| | |
-|---|---|
-| **水平无限扩容** | 加 Broker / Bookie / Meta shard / 分区 → 并行度上升；**不搬历史消息体** |
-| **无感扩缩** | Drain / Unload / 滚动：业务不改代码；SDK 消化 `NotOwner` / 超时 |
-| **数据一致性** | 已 Receipt 耐久到 Qa；Ownership 线性化；切主尾唯一，禁双主分叉 |
-| **数据存储** | 消息体在 open-ledger；业务 Meta 在 Oxia；LedgerMeta/AR 由 OL 自管 |
-| **故障自恢复** | 单点宕机停在 L0–L2 自愈；日常不依赖人工搬盘 |
-
-| 层 | 权威落点 |
-|---|---|
-| 消息体 | [open-ledger](https://github.com/devotionalist/open-ledger) Bookie（Journal + ledger） |
-| 业务元数据 | Oxia `/om/`（Ownership · LedgerIndex · Cursor · 策略） |
-| LedgerMeta / AR | open-ledger Metadata `/open-ledger/`（与 OM 前缀隔离） |
-| 用户入口 | **必须经 Proxy**（`om://host:port`）；**禁止**应用直连 Broker 数据面 |
-
-默认 **at-least-once**；跨切主精确一次见 [23](./docs/zh/develop/design/23-producer-idempotency.md)。**不加未压测的 QPS 口号**。
+应用只连 **Proxy**。默认 **at-least-once**。
 
 ---
 
-## 核心能力
+## 架构
 
-### 1. 水平无限扩容
-
-并发度随资源近似水平扩展——加节点即抬并行面，**禁止把搬迁历史消息体当作扩容必经路径**。
-
-- **Broker**：多 bundle / 多 Owner；Unload 把流量接到新节点
-- **Bookie**：注册即服务**新** ledger / fragment；CLOSED 历史默认不动
-- **Meta**：加 shard 抬异 key CAS 并行
-- **消费**：Shared / Key_Shared / 加分区抬消费并行
-- **热点**：拆 partition · split bundle · 打散 key——**不是**搬盘
-- **半自动负载**：least-loaded 选主 + 密度告警 / 半自动 Unload（LoadManager）
-- **边界（诚实）**：单 bundle 写并发有上限；单 Meta key 写不随机器线性；跨分区全局有序 ≠ 无限并行
-
-### 2. 无感扩缩
-
-「无感」= 应用默认路径**无需人工介入、无需改代码**；不是零错误帧。计划内变更由 Proxy + SDK 消化。
-
-| 面 | 扩容 | 缩容 |
-|---|---|---|
-| **Broker** | 注册 → Unload 迁 bundle → 新 Owner 接流 | Drain → Unload 清 owned → `scale-in-check` → 下线 |
-| **Bookie** | 注册；新 ledger/fragment 落新节点 | 摘候选 + AutoRecovery；不靠搬 CLOSED |
-| **Meta（Oxia）** | 加 shard / 扩副本 | 窗口内允许 ErrRetry；禁假装切主完成 |
-| **Proxy** | 加副本 + 入口 LB；**同一 service URL** | 摘副本；未确认 Send 可重试恢复 |
-- 客户端对 `NotOwner` / `Timeout` / 断连：**Lookup → 换后端 → 有限退避重试**（Go / Rust SDK）
-- **必须**经 Proxy 统一入口；**禁止**应用直连 Broker 数据面
-- 手册：[扩容](./docs/zh/usage/ops/runbooks/scale-out.md) · [缩容](./docs/zh/usage/ops/runbooks/scale-in.md) · [Drain/Unload](./docs/zh/usage/ops/runbooks/broker-drain-unload.md)
-
-### 3. 数据一致性
-
-按对象分档「强」，禁止口号化全局线性化。
-
-| 对象 | 合同 |
-|---|---|
-| **已 Receipt 的 Produce** | 耐久在 Qa；容忍丢 Qa−1 盘不丢已确认 |
-| **Ownership** | 租约 + Meta CAS + epoch；**至多一主** |
-| **Ledger 尾** | Fence → Recover → 全局同一 `lastEntryId`；禁双主分叉日志 |
-| **同 Owner 消息序** | 单 writer 全序 |
-| **Cursor** | 持久位点；崩溃窗口允许重复投递 |
-| **Lookup 缓存** | 允许短暂陈旧，靠 NotOwner 纠正 |
-
-硬禁：未 Recover 完成对外成功写；双 Owner 同时 Append；对外宣称超过里程碑的 exactly-once。
-
-### 4. 数据存储
-
-语义对齐 BookKeeper；实现仓 [open-ledger](https://github.com/devotionalist/open-ledger)。细章：[01](./docs/zh/develop/design/01-ledger.md) · [17](./docs/zh/develop/design/17-storage-vs-bookkeeper.md) · [19](./docs/zh/develop/design/19-open-ledger-integration.md)。
-
-- **Append-only Ledger**：CLOSED 不可变；`MessageID=(ledgerId,entryId)` 生命周期唯一
-- **ManagedLedger**：Broker 只编 topic → ledger id 链；单本 Meta / ensemble / fragment 由 OL 自管
-- **E / Qw / Qa**：并行写 Qw、等 Qa；Receipt 前须 ≥Qa 个 Bookie **Journal 落盘**（Broker **无**消息 WAL）
-- **LAC**：仅 `entryId ≤ LAC` 可读
-- **换 ensemble**：写路径单盘失败可换 fragment；已 Qa 确认不丢
-- **策略**：`persistence{E,Qw,Qa}`、retention / backlog；调耐久只影响**新** ledger
-- **Offload（M3）**：仅 CLOSED 卸对象存储；热路径禁直写；location 只在 OL（[24](./docs/zh/develop/design/24-offload.md)）
-
-### 5. 节点故障自恢复
-
-常见故障停在 **L0–L2 自愈**（[00 §2](./docs/zh/develop/design/00-principles.md)）；日常依赖人工搬盘 = 设计失败。
-
-| 故障面 | 自愈路径 | 用户观感 |
-|---|---|---|
-| **Broker Owner 崩溃** | 租约过期 → 他者 Acquire → Fence → Recover → 新 ledger | 该 bundle 短暂不可写后自动续服 |
-| **计划内下线** | Drain → Unload CAS → 他者 Acquire | SDK 近无感重试 |
-| **Bookie 单挂（Qa 仍满足）** | 写继续；AutoRecovery 补副本；新写可用新盘 | 已 Receipt 不丢 |
-| **写路径单 bookie 失败** | 换 ensemble / fragment 重试未确认 entry | 未确认可重试 |
-| **Meta 分片切换** | ErrRetry / 法定人数恢复；禁假装切主完成 | Lookup / 租约恢复后继续 |
-| **旧主诈尸** | epoch / Fence 拒绝旧写 | 防双主分叉 |
-
-演练：`faultdrill`、本地 K8s fault drill（[32](./docs/zh/develop/design/32-operations.md)）。
-
-### 消息与订阅
-
-- Topic / 队列语义；订阅 **Exclusive · Failover · Shared · Key_Shared**（按里程碑）
-- 官方 SDK：**Go** / **Rust**（Produce · Consume · Ack；默认可重试码集对齐）
-- 多租户与配额：tenant / namespace；Broker Admin HTTP + `omctl`；stats / metrics
-
----
-
-## 组件
-
-| 二进制 | 作用 |
-|---|---|
-| `broker` | Oxia Meta + OM 协议 + Admin + open-ledger Client |
-| `proxy` | 生产入口；多 Broker bootstrap |
-| `omctl` | 运维 CLI；经 `om-admin` 调用 Broker Admin HTTP（[25 §7](./docs/zh/develop/design/25-admin-api.md)） |
-| `faultdrill` | Admin Drain 演练 |
-| `omexample` / `omstress` | 验收示例 / 压测 |
-
----
-
-## 快速体验
-
-```bash
-./scripts/local-example.sh   # memory Meta：Broker + Proxy + Produce→Consume→Ack
+```text
+App / SDK  →  Proxy   →  Broker  →  Oxia（Ownership / Index / Cursor）
+                                              ↘  open-ledger Bookie（Journal + Ledger）
 ```
 
-期望输出含 `customer-acceptance: PASS`。
 
-手动三终端（Broker `:6651`，Proxy `:6650`）：
+| 层           | 职责                                         |
+| ----------- | ------------------------------------------ |
+| Proxy       | 用户只配一个服务地址；多台 Proxy 同时接流；逻辑 topic 路由；无消息状态 |
+| Broker      | Topic Owner、Produce / Consume 分发；不落盘消息体    |
+| Oxia `/om/` | 租约、账本链、消费位点、策略                             |
+| Bookie      | 多副本 append-only 账本；LedgerMeta / 补副本由 OL 自管 |
+| SDK         | Go / Rust；Lookup、重试、Ack                    |
 
-```bash
-METADATA_BACKEND=memory LISTEN_ADDR=127.0.0.1:6651 ADVERTISE_ADDR=127.0.0.1:6651 \
-  RUST_LOG=info cargo run -p broker
-LISTEN_ADDR=0.0.0.0:6650 DEFAULT_BROKER=127.0.0.1:6651 cargo run -p proxy
-OM_SERVICE_URL=127.0.0.1:6650 cargo run -p omexample
-```
 
----
-
-## 构建与运行
-
-依赖：sibling checkout [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust)。
-
-```bash
-cargo build --release
-cargo test
-```
-
-| 变量 | 默认 / 说明 |
-|---|---|
-| `METADATA_BACKEND` | `oxia`（本地示例可 `memory`） |
-| `OXIA_ADDR` / `OXIA_PREFIX` | Oxia；前缀默认 `/om/` |
-| `BOOKIE_ADDRS` / `OL_OXIA_PREFIX` | 远程 OL（必填；无内存后端） |
-| `OM_CURSOR_FLUSH_MS` / `OM_CURSOR_FLUSH_MAX` / `OM_CURSOR_FLUSH_CONCURRENCY` | Cursor 按订阅刷盘：每 sub 间隔 ms（1000）/ 每轮最多订阅数（1024）/ 跨 sub 并发 CAS（64） |
-| `OM_SEND_PIPELINE` / `OM_PRODUCE_WORKERS` / `OM_PRODUCE_QUEUE` / `OM_PRODUCE_CONN_BUDGET` | Produce：单连接在途（64）/ Tokio produce 池（默认 `pipeline×conn_budget`）/ 队列（`workers×2`）/ 估连接数（16） |
-| `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` | 客户端 `BatchSend` 攒批（omstress）：linger / 条数 / 字节；Broker 把 N 条打进同一 ledger entry |
-| `OPENLEDGER_QW_TAIL` | Qa 早返回后的异步 Qw-tail 信号量 permits（K8s：`512`；默认 `max(128,4×CPU)`）。`OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` sync 桥 OS 池默认/上限 **`2×CPU`**；produce 走 Tokio `append_entry_async`。Broker/proxy Tokio：workers=`1×CPU`，`max_blocking_threads`=`2×CPU` |
-| `OL_E` / `OL_QW` / `OL_QA` | ManagedLedger quorum（k8s 默认 3/2/2） |
-| `MIN_BOOKIES` / `MIN_BOOKIE_CREATE_RATIO_PCT` | Create 准入：可写 ≥ max(E, MIN_BOOKIES, ceil(highwater×ratio))；ratio 默认 80 |
-| `LISTEN_ADDR` / `ADMIN_ADDR` / `OM_METRICS_ADDR` / `AUTH_TOKEN` | Broker 线协议、Admin、Prometheus（默认 `:9091`）与鉴权 |
-
-本地 K8s：
-
-```bash
-./scripts/k8s-install.sh          # Hub 镜像：jinopen/open-message（及 OL / Oxia HA）
-./scripts/k8s-up.sh               # 改代码后重建本地镜像
-./scripts/k8s-customer-accept.sh
-./scripts/k8s-stress.sh
-./scripts/k8s-fault-drill.sh
-```
+Proxy 、Broker 无状态：扩容和切主只迁 ownership，不搬历史消息体。
 
 ---
 
-## 官方客户端
 
-| 语言 | 仓库 |
-|---|---|
-| Go | [open-message-client-go](https://github.com/devotionalist/open-message-client-go) |
-| Rust | [open-message-client-rust](https://github.com/devotionalist/open-message-client-rust) |
 
-`ServiceURL`：**必须**是 Proxy 绝对地址，如 `om://proxy.example:6650`（拨号剥 scheme → TCP `proxy.example:6650`）；禁止指向 Broker。  
-一键验收：`./scripts/sdk-accept-all.sh`（[docs/zh/usage/user/sdk-go.md](./docs/zh/usage/user/sdk-go.md)）。
+## 功能
+
+- **收发**：Produce 以 SendReceipt 为准；Consume + Ack / Nack / Flow 背压
+- **订阅**：Exclusive · Failover · Shared · Key_Shared；多订阅互不影响
+- **分区与路由**：逻辑 topic 分到物理分区；按 key 或轮询。运维可在线加分区，应用仍只认逻辑 topic
+- **多租户**：tenant / namespace；配额与 retention
+- **投递语义**：至少一次；崩溃窗口允许重复。幂等按里程碑交付，默认不是 exactly-once
+- **鉴权**：token
+
+官方客户端：[Go](https://github.com/devotionalist/open-message-client-go) · [Rust](https://github.com/devotionalist/open-message-client-rust)
+
+用户说明：[docs/zh/usage/user/](./docs/zh/usage/user/)
 
 ---
+
+
+
+## 运维
+
+- **安装**：Hub 镜像一键拉起（Oxia HA + Bookie + Broker + Proxy）
+- **在线扩容**：Proxy / Broker / Bookie / Oxia 都可加节点，topic 也可在线加分区；不中断服务、不搬历史消息体。Broker 走 Unload 接流；Bookie 注册后服务新账本；Oxia 加 shard；多台 Proxy 同时对外服务，应用仍只配这一个地址；Proxy 会自动把流量打到新分区。分区只增不减。窗口内 SDK 重试即可
+- **故障自愈**：单 Proxy 挂掉由其余副本接流，SDK 重连，K8s 拉起该实例；Broker Owner 崩溃后租约过期，另一台 Broker 接管该 bundle：拦住旧主继续写，恢复账本尾，然后继续服务；单 Bookie 故障在 Qa 仍满足时可继续写，并由 AutoRecovery 补副本。窗口内允许短暂重试
+- **计划内变更**：滚动 / Drain 由 SDK 重试消化；业务不用改代码
+- **观测**：Prometheus `/metrics`、Grafana 看板、`omctl` 看 stats
+- **入口**：Admin / `omctl` 只给运维；应用仍然只拨 Proxy
+
+手册：[安装](./docs/zh/usage/ops/runbooks/install-deploy.md) · [扩容](./docs/zh/usage/ops/runbooks/scale-out.md) · [缩容](./docs/zh/usage/ops/runbooks/scale-in.md) · [观测](./docs/zh/usage/ops/observability.md) · [运维入口](./docs/zh/usage/ops/)
+
+---
+
+
+
+## 快速开始
+
+前置：Kubernetes 集群（本机可用 Colima k3s），`kubectl` 能连上；需要 `local-path` 或默认 StorageClass。
+
+```bash
+./scripts/k8s-install.sh
+```
+
+脚本用 Hub 镜像拉起 Oxia HA、Bookie、Broker、Proxy，并经 Proxy 做一次收发验收。应用 `ServiceURL` 必须是 Proxy，例如 `om://proxy.example:6650`。
+
+```bash
+kubectl -n open-message port-forward svc/proxy 6650:6650
+# SDK ServiceURL = om://127.0.0.1:6650
+```
+
+完整步骤见 [安装手册](./docs/zh/usage/ops/runbooks/install-deploy.md)。
+
+---
+
+
 
 ## 文档
 
-中英同级：[docs/zh/](./docs/zh/README.md) · [docs/en/](./docs/en/README.md) · [总入口](./docs/README.md)
 
-| 目录 | |
-|---|---|
-| [docs/zh/develop/](./docs/zh/develop/) · [docs/en/develop/](./docs/en/develop/) | 开发 |
-| [docs/zh/test/](./docs/zh/test/) · [docs/en/test/](./docs/en/test/) | 测试 |
-| [docs/zh/usage/](./docs/zh/usage/) · [docs/en/usage/](./docs/en/usage/) | 使用 |
+|      |                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------- |
+| 使用   | [用户](./docs/zh/usage/user/) · [运维](./docs/zh/usage/ops/)                                          |
+| 架构   | [总览](./docs/zh/develop/architecture.md) · [目标](./docs/zh/develop/design/34-architecture-goals.md) |
+| 全部文档 | [中文](./docs/zh/README.md) · [English](./docs/en/README.md)                                        |
 
----
+
+
 
 ## 使用的企业
 
-| 企业 | 说明 |
-|---|---|
+
+| 企业                                                | 说明         |
+| ------------------------------------------------- | ---------- |
 | [极风文档](./docs/zh/usage/enterprise/jifeng-docs.md) | 演示账号与离线版下载 |
 
----
+
+
 
 ## License
 
-Apache License 2.0 — see [LICENSE](./LICENSE).
+Apache License 2.0 — [LICENSE](./LICENSE)
