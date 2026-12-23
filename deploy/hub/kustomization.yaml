@@ -1,0 +1,23 @@
+# Pull published Hub images and place Oxia / Bookie / Broker / Proxy in
+# namespace open-message. Oxia key prefixes stay /om/ and /open-ledger/.
+#
+#   kubectl apply -k deploy/hub
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: open-message
+resources:
+  - ../k8s
+  - ../k8s/open-ledger
+images:
+  - name: open-message:local
+    newName: jinopen/open-message
+    newTag: latest
+  - name: docker.io/library/openledgerd:local
+    newName: jinopen/openledgerd
+    newTag: latest
+  - name: docker.io/library/openledger-autorecovery:local
+    newName: jinopen/openledger-autorecovery
+    newTag: latest
+patches:
+  - path: patch-bookie-dns.yaml
+  - path: patch-pull-policy.yaml

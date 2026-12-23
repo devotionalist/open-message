@@ -33,7 +33,7 @@ Runbook 落盘目录：[README.md](../../usage/ops/README.md)。
 | 项 | 要求 |
 |---|---|
 | 组件清单 | Proxy、Broker（含本机 Admin HTTP）、openledgerd、AR sidecar、OM Meta（Oxia/OpenKV）、OL Meta（可同集群不同前缀）、运维 CLI `omctl` |
-| 镜像/版本 | 发布说明含 OM↔OL 兼容矩阵 |
+| 镜像/版本 | 发布说明含 OM↔OL 兼容矩阵。默认 Hub：`jinopen/open-message`、`jinopen/openledgerd`、`jinopen/openledger-autorecovery`；Meta 用上游 `oxia/oxia`。一键安装：`scripts/k8s-install.sh` |
 | 存储 | Bookie/Meta 需要持久卷；Broker **无**消息权威盘 |
 | 网络 | Broker↔Bookie、Broker↔Meta、Client↔Proxy；端口约定 |
 | 配置模板 | `METADATA_BACKEND`、OL 地址、E/Qw/Qa 默认、租约 TTL/renew |

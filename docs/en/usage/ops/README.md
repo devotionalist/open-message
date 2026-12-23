@@ -31,7 +31,7 @@ Suggested paths: `docs/zh/usage/ops/runbooks/<name>.md`.
 
 | Runbook | Status | Notes |
 |---|---|---|
-| [runbooks/install-deploy.md](./runbooks/install-deploy.md) | Skeleton | Install and first deploy |
+| [runbooks/install-deploy.md](./runbooks/install-deploy.md) | Landed | Hub one-click install and first deploy |
 | [runbooks/scale-out.md](./runbooks/scale-out.md) | Skeleton | Broker/Bookie/Meta/Proxy scale-out |
 | [runbooks/scale-in.md](./runbooks/scale-in.md) | Skeleton | Scale-in order and guardrails |
 | [runbooks/om-meta-outage.md](./runbooks/om-meta-outage.md) | Skeleton | OM Meta outage |

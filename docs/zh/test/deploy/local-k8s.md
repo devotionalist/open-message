@@ -7,6 +7,9 @@
 一键部署与验收：
 
 ```bash
+# 从 Docker Hub 拉已发布镜像（无需本地编译）
+./scripts/k8s-install.sh
+# 本机改代码后：Colima 内编译并导入 k3s
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh
 # 客户端接口门禁：压力 → 带流量故障 → 带流量扩容（design/31 §6A）

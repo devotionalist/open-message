@@ -33,7 +33,7 @@ Local test topology: [local-k8s.md](../../zh/test/deploy/local-k8s.md) (**not** 
 | Item | Requirement |
 |---|---|
 | Component list | Proxy, Broker (includes local Admin HTTP), openledgerd, AR sidecar, OM Meta (Oxia/OpenKV), OL Meta (same cluster OK with different prefix), ops CLI `omctl` |
-| Images/versions | Release notes include OM↔OL compatibility matrix |
+| Images/versions | Release notes include OM↔OL compatibility matrix. Default Hub images: `jinopen/open-message`, `jinopen/openledgerd`, `jinopen/openledger-autorecovery`; Meta uses upstream `oxia/oxia`. One-click install: `scripts/k8s-install.sh` |
 | Storage | Bookie/Meta need persistent volumes; Broker has **no** authoritative message disk |
 | Network | Broker↔Bookie, Broker↔Meta, Client↔Proxy; port conventions |
 | Config templates | `METADATA_BACKEND`, OL addresses, E/Qw/Qa defaults, lease TTL/renew |

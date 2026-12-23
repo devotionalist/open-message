@@ -7,6 +7,9 @@ Used for: **Chaos fault tests**, **ops drills with traffic**, **customer accepta
 One-shot deploy and acceptance:
 
 ```bash
+# Pull published Hub images (no local compile)
+./scripts/k8s-install.sh
+# After local code changes: compile in Colima and import into k3s
 ./scripts/k8s-up.sh
 ./scripts/k8s-customer-accept.sh
 # Client API gate: stress → under-traffic fault → under-traffic scale (design/31 §6A)

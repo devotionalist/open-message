@@ -1,0 +1,183 @@
+# Vendored from open-ledger deploy/k8s/bookie.yaml for Hub one-click install.
+# Bookie StatefulSet for a local k3s/colima cluster.
+# Each pod runs openledgerd + openledger-autorecovery sidecar.
+# Disk comes from the local-path provisioner (hostPath underneath).
+apiVersion: v1
+kind: Service
+metadata:
+  name: bookie
+  namespace: open-ledger
+  labels:
+    app: bookie
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "3182"
+    prometheus.io/path: /metrics
+spec:
+  clusterIP: None
+  selector:
+    app: bookie
+  ports:
+    - name: bookie
+      port: 3181
+      targetPort: bookie
+    - name: http
+      port: 3182
+      targetPort: http
+    - name: ar-http
+      port: 3183
+      targetPort: ar-http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bookie
+  namespace: open-ledger
+  labels:
+    app: bookie
+spec:
+  serviceName: bookie
+  replicas: 5
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: bookie
+  template:
+    metadata:
+      labels:
+        app: bookie
+    spec:
+      # > openledgerd --shutdown-grace-secs (default 25) so drain+flush can finish.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 65532
+        runAsUser: 65532
+        runAsGroup: 65532
+        runAsNonRoot: true
+      containers:
+        - name: openledgerd
+          image: docker.io/library/openledgerd:local
+          imagePullPolicy: Never
+          args:
+            - --data-dir=/data
+            - --bookie-id=$(POD_NAME)
+            # OS WorkPools: 0 = auto split of max(2×CPU,24) budget (write≈wait≈budget/3).
+            - --work-pool-write-size=0
+            - --work-pool-read-size=0
+            # Group-commit: under pipeline load, coalesce waiters into one fdatasync.
+            # Journal: 10ms max hold; quiet flush when arrivals pause (see flush_coalesce).
+            # Entries: longer window — async to Qa but contended with journal on same disk.
+            - --journal-batch-ms=10
+            - --journal-batch-max=64
+            - --entries-batch-ms=50
+            - --entries-batch-max=64
+            # Cap open entries.bin+index.bin FD pairs (LRU). 0 = unbounded.
+            - --ledger-fd-cache-max=1024
+            # Ledger layout default is shared-log (RocksDB index + shared EntryLog).
+            # Pass --ledger-storage=files for the per-ledger entries/index layout.
+            # Cookie on disk must match.
+            - --ledger-storage=shared-log
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: info
+            - name: RUST_LOG_FORMAT
+              value: json
+            # PVC is local-path on /dev/vdb1 (not virtiofs); enable linked WRITE+FSYNC.
+            - name: OPENLEDGER_IO_URING
+              value: "1"
+            # Default off. Set to "1" only on filesystems that accept O_DIRECT.
+            - name: OPENLEDGER_O_DIRECT
+              value: "0"
+          ports:
+            - name: bookie
+              containerPort: 3181
+            - name: http
+              containerPort: 3182
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+            # Journal replay after heavy traffic can exceed a few seconds.
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "500m"
+              memory: 256Mi
+            limits:
+              cpu: "4"
+              memory: 1Gi
+        - name: autorecovery
+          image: docker.io/library/openledger-autorecovery:local
+          imagePullPolicy: Never
+          args:
+            - --oxia=oxia.open-ledger.svc.cluster.local:6648
+            - --bookie-id=$(POD_NAME)
+            - --bookie-address=$(POD_NAME).bookie.open-ledger.svc.cluster.local:3181
+            - --local-bookie-addr=127.0.0.1:3181
+            - --local-bookie-http=127.0.0.1:3182
+            - --http=0.0.0.0:3183
+            # Optional: --readonly / --isolation-groups=g1 / --disk-full-pct=95
+            - --lost-bookie-delay-secs=15
+            - --open-ledger-grace-secs=5
+            - --worker-max-tasks-per-tick=4
+            - --worker-entry-interval-ms=0
+            - --worker-max-copy-bytes-per-tick=67108864
+            # E=1 skip underreplicated is on by default (E>1 unchanged).
+            # To restore E=1 enqueue / in-place repair:
+            # - --e1-skip-underreplicated=false
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: info
+            - name: RUST_LOG_FORMAT
+              value: json
+          ports:
+            - name: ar-http
+              containerPort: 3183
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: ar-http
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: ar-http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "500m"
+              memory: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 1Gi

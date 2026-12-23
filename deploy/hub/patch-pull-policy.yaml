@@ -1,0 +1,38 @@
+# Hub install pulls published images; local k8s-up keeps Never + imported tags.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: broker
+  namespace: open-message
+spec:
+  template:
+    spec:
+      containers:
+        - name: broker
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxy
+  namespace: open-message
+spec:
+  template:
+    spec:
+      containers:
+        - name: proxy
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bookie
+  namespace: open-ledger
+spec:
+  template:
+    spec:
+      containers:
+        - name: openledgerd
+          imagePullPolicy: IfNotPresent
+        - name: autorecovery
+          imagePullPolicy: IfNotPresent

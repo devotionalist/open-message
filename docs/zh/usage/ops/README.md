@@ -31,7 +31,7 @@ kubectl -n open-message port-forward svc/broker 9091:9091
 
 | Runbook | 状态 | 说明 |
 |---|---|---|
-| [runbooks/install-deploy.md](./runbooks/install-deploy.md) | 骨架 | 安装与首次部署 |
+| [runbooks/install-deploy.md](./runbooks/install-deploy.md) | 已落地 | Hub 一键安装与首次部署 |
 | [runbooks/scale-out.md](./runbooks/scale-out.md) | 骨架 | Broker/Bookie/Meta/Proxy 扩容 |
 | [runbooks/scale-in.md](./runbooks/scale-in.md) | 骨架 | 缩容顺序与护栏 |
 | [runbooks/om-meta-outage.md](./runbooks/om-meta-outage.md) | 骨架 | OM Meta 故障 |
