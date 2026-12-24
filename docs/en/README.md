@@ -27,6 +27,7 @@ Organization rules: [language hub](../README.md).
 | [Component roles](./develop/design/35-component-roles.md) | What each component does |
 | [Flows and diagrams](./develop/design/13-flows-and-diagrams.md) | End-to-end flows |
 | [Engineering quality](./develop/design/30-engineering-quality.md) | Implementation bar |
+| [Dev / test / release norms](./develop/design/42-dev-test-release.md) | How OM, OL, and related libraries change, test, and ship |
 | [Production-grade bar](./develop/design/36-production-grade-bar.md) | When “production-ready” is allowed |
 | [Design chapter index](./develop/design/README.md) | All design chapters |
 

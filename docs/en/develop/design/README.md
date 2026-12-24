@@ -16,7 +16,7 @@ Reviews are based on the chapters in this catalog plus [architecture.md](../arch
 L1  00 → 34 → 37
 L2  (back to architecture overview) → 35 → 13 → 29
 L3  pick by domain A→F (tables below)
-L4  28 → (dev 30 / test 31 / ops 32 / customer 33) → 36
+L4  28 → (dev 30 / test 31 / ops 32 / customer 33 / process 42) → 36
 ```
 
 ---
@@ -115,6 +115,7 @@ System narrative overview lives at `[architecture.md](../architecture.md)` (L2, 
 | 32 | [32-operations.md](./32-operations.md) | Operator |
 | 33 | [33-customer-usage.md](./33-customer-usage.md) | Customer |
 | 36 | [36-production-grade-bar.md](./36-production-grade-bar.md) | All-role production bar |
+| 42 | [42-dev-test-release.md](./42-dev-test-release.md) | Development / test / release (OM, OL, all related libraries) |
 
 ---
 

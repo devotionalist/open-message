@@ -26,6 +26,7 @@
 | **运维规格** | [32](./32-operations.md)；[README.md](../../usage/ops/README.md) | 安装/部署/扩缩/演练/观测/恢复；Runbook |
 | **客户使用** | [33](./33-customer-usage.md)；[README.md](../../usage/user/README.md) | 对外说明、语义诚实、SDK 默认行为 |
 | **生产级标准** | [36](./36-production-grade-bar.md) | 六角产出须达生产级；骨架升正式规则；生产 HA 总门禁 |
+| **开发测试发布** | [42](./42-dev-test-release.md) | OM / OL / 相关库的分支、测试门禁、SemVer、兼容矩阵、RC 与 GA |
 | **合理性说明** | [37](./37-design-rationale.md) | 角色/流程/组件/功能强制五问；无说明不冻结 |
 
 架构师日常必须遵守：**00 三条硬约束 + architecture 交付边界 + 各细章不变量**；改不变量须审计传播（28 §4）。

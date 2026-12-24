@@ -16,7 +16,7 @@
 L1  00 → 34 → 37
 L2  （回总览 architecture）→ 35 → 13 → 29
 L3  按域 A→F 选读（下表）
-L4  28 →（开发 30 / 测试 31 / 运维 32 / 客户 33）→ 36
+L4  28 →（开发 30 / 测试 31 / 运维 32 / 客户 33 / 开发测试发布 42）→ 36
 ```
 
 ---
@@ -122,6 +122,7 @@ L4  28 →（开发 30 / 测试 31 / 运维 32 / 客户 33）→ 36
 | 32 | [32-operations.md](./32-operations.md) | 运维 |
 | 33 | [33-customer-usage.md](./33-customer-usage.md) | 客户 |
 | 36 | [36-production-grade-bar.md](./36-production-grade-bar.md) | 全角生产级 |
+| 42 | [42-dev-test-release.md](./42-dev-test-release.md) | 开发 / 测试 / 发布（OM、OL、全部相关库） |
 
 ---
 

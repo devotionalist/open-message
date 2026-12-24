@@ -83,5 +83,5 @@ L3 人工     仅：数据中心级灾难、Bug 导致的元数据腐坏修复�
 | **L3-D 客户端入口** | [08](./08-client-backpressure.md) [14](./14-proxy.md) [21](./21-wire-protocol.md) [23](./23-producer-idempotency.md) |
 | **L3-E 可用性进阶** | [12](./12-cross-failure-scenarios.md) [15](./15-availability-failover-window.md) [16](./16-warm-standby.md) [26](./26-standby-wire.md) |
 | **L3-F 控制面** | [25](./25-admin-api.md) |
-| **L4 门禁** | [28](./28-design-audit-requirements.md) [30](./30-engineering-quality.md) [31](../../test/31-test-strategy.md) [32](./32-operations.md) [33](./33-customer-usage.md) [36](./36-production-grade-bar.md) |
+| **L4 门禁** | [28](./28-design-audit-requirements.md) [30](./30-engineering-quality.md) [31](../../test/31-test-strategy.md) [32](./32-operations.md) [33](./33-customer-usage.md) [36](./36-production-grade-bar.md) [42](./42-dev-test-release.md) |
 | **L5 说明** | [README.md](../../usage/ops/README.md) · [README.md](../../usage/user/README.md) · [local-k8s.md](../../test/deploy/local-k8s.md) |

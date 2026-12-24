@@ -157,6 +157,7 @@
 [ ] 28 门禁与 36 分角色条同时满足
 [ ] 32 / 33 对外与对内承诺一致
 [ ] 范围内设计能力均有测/运维/用户落点
+[ ] 42 兼容矩阵、镜像 digest、GA 检查单已齐
 ```
 
 ---
@@ -169,3 +170,4 @@
 | [30](./30-engineering-quality.md)–[33](./33-customer-usage.md) | 各角规格 |
 | [34](./34-architecture-goals.md) | 产品目标合同 |
 | [31-test-strategy.md](../../test/31-test-strategy.md) / [32-operations.md](./32-operations.md) | 测试与运维门禁 |
+| [42-dev-test-release.md](./42-dev-test-release.md) | 开发、测试、发布规范 |

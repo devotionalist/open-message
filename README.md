@@ -1,6 +1,6 @@
 # open-message
 
-[![ci](https://github.com/devotionalist/open-message/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/devotionalist/open-message/actions/workflows/ci.yml?query=branch%3Amaster)
+[![ci](https://github.com/devotionalist/open-message/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-message/actions/workflows/ci.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
 > Language: [中文](./README-zh.md) | **English**

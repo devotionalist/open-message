@@ -83,5 +83,5 @@ Not required yet (later chapters OK): Byzantine malice, cross-continent sync rep
 | **L3-D Client/ingress** | [08](./08-client-backpressure.md) [14](./14-proxy.md) [21](./21-wire-protocol.md) [23](./23-producer-idempotency.md) |
 | **L3-E Availability advanced** | [12](./12-cross-failure-scenarios.md) [15](./15-availability-failover-window.md) [16](./16-warm-standby.md) [26](./26-standby-wire.md) |
 | **L3-F Control plane** | [25](./25-admin-api.md) |
-| **L4 Gates** | [28](./28-design-audit-requirements.md) [30](./30-engineering-quality.md) [31](../../zh/test/31-test-strategy.md) [32](./32-operations.md) [33](./33-customer-usage.md) [36](./36-production-grade-bar.md) |
+| **L4 Gates** | [28](./28-design-audit-requirements.md) [30](./30-engineering-quality.md) [31](../../zh/test/31-test-strategy.md) [32](./32-operations.md) [33](./33-customer-usage.md) [36](./36-production-grade-bar.md) [42](./42-dev-test-release.md) |
 | **L5 How-to** | [README.md](../../zh/usage/ops/README.md) · [README.md](../../zh/usage/user/README.md) · [local-k8s.md](../../zh/test/deploy/local-k8s.md) |

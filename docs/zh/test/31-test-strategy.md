@@ -293,3 +293,4 @@ G-API 客户端接口带流量门禁（§6A；编排 S→C→O）
 | [README.md](../usage/ops/README.md) | Runbook 落盘 |
 | [31-under-traffic-matrix.md](./31-under-traffic-matrix.md) | 带流量测试类型/case/是否已测 |
 | [36-production-grade-bar.md](../develop/design/36-production-grade-bar.md) | 里程碑/生产级门禁 |
+| [42-dev-test-release.md](../develop/design/42-dev-test-release.md) | 各库 PR / RC / GA 测试门禁 |

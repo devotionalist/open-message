@@ -8,3 +8,4 @@
 |---|---|
 | [架构总览](./architecture.md) | 系统构成与主路径 |
 | [设计细章](./design/README.md) | 领域设计全文 |
+| [开发测试发布规范](./design/42-dev-test-release.md) | OM / OL / 相关库的开发、测试、发布门禁 |

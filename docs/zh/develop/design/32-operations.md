@@ -270,3 +270,4 @@ K8s：Broker / Proxy Pod 注解 `prometheus.io/scrape`（Broker scrape 口 `9091
 | [05](./05-routing-bundle.md) | LoadManager 扩缩 |
 | [31](../../test/31-test-strategy.md) | 与 Chaos 分工 |
 | [00](./00-principles.md) | 自愈分层对照 |
+| [42](./42-dev-test-release.md) | 版本、兼容矩阵与发布步骤 |

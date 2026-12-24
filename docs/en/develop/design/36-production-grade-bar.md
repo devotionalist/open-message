@@ -157,6 +157,7 @@ At each milestone / production-claim exit, verify:
 [ ] 28 gates and 36 per-role bars both satisfied
 [ ] 32 / 33 external and internal promises consistent
 [ ] In-scope design capabilities have test/ops/user landing points
+[ ] 42 compatibility matrix, image digests, and GA checklist are complete
 ```
 
 ---
@@ -169,3 +170,4 @@ At each milestone / production-claim exit, verify:
 | [30](./30-engineering-quality.md)–[33](./33-customer-usage.md) | Per-role specs |
 | [34](./34-architecture-goals.md) | Product-goal contract |
 | [31-test-strategy.md](../../zh/test/31-test-strategy.md) / [32-operations.md](./32-operations.md) | Test and ops gates |
+| [42-dev-test-release.md](./42-dev-test-release.md) | Development, test, and release norms |

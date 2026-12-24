@@ -270,3 +270,4 @@ Rollback: write success collapses, reconciliation red, failover storm → stop r
 | [05](./05-routing-bundle.md) | LoadManager scale |
 | [31](../../zh/test/31-test-strategy.md) | Split with Chaos |
 | [00](./00-principles.md) | Self-heal layer checklist |
+| [42](./42-dev-test-release.md) | Versioning, compatibility matrix, and release steps |

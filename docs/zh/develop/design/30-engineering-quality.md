@@ -168,3 +168,4 @@
 | [20](./20-broker-openledger-contract.md) | 复用边界（OL Client） |
 | [31-test-strategy.md](../../test/31-test-strategy.md) | 单测与故障策略 |
 | [32](./32-operations.md) | 运维规格；指标/Drain 门禁 |
+| [42](./42-dev-test-release.md) | 开发、测试、发布规范 |

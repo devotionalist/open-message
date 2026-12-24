@@ -27,6 +27,7 @@
 | [组件角色](./develop/design/35-component-roles.md) | 各组件做什么 |
 | [流程与图](./develop/design/13-flows-and-diagrams.md) | 全流程 |
 | [工程实现质量](./develop/design/30-engineering-quality.md) | 实现要求 |
+| [开发测试发布规范](./develop/design/42-dev-test-release.md) | OM / OL / 相关库怎么改、怎么测、怎么发 |
 | [生产级标准](./develop/design/36-production-grade-bar.md) | 何时可宣称生产级 |
 | [设计章目录](./develop/design/README.md) | 全部设计细章（按主题） |
 

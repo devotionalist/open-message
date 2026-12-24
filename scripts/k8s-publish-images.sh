@@ -11,6 +11,11 @@ HUB_USER="${OM_HUB_USER:-jinopen}"
 OM_TAG="${OM_IMAGE_TAG:-$(git -C "$ROOT" rev-parse --short HEAD)}"
 OL_TAG="${OL_IMAGE_TAG:-$(git -C "$PARENT/open-ledger" rev-parse --short HEAD)}"
 PUSH="${OM_PUSH:-1}"
+# RC tags are candidates and must not move Hub :latest (design 42 §5.2 / §5.4).
+PUSH_LATEST="${OM_PUSH_LATEST:-1}"
+if [[ "$OM_TAG" == *-rc.* || "$OL_TAG" == *-rc.* ]]; then
+  PUSH_LATEST=0
+fi
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -132,15 +137,25 @@ docker build -f "$OLCTX/Dockerfile.autorecovery" -t openledger-autorecovery:loca
 if [[ "$PUSH" == "1" ]]; then
   echo "==> push Hub images as ${HUB_USER}"
   docker push "${HUB_USER}/open-message:${OM_TAG}"
-  docker push "${HUB_USER}/open-message:latest"
   docker push "${HUB_USER}/openledgerd:${OL_TAG}"
-  docker push "${HUB_USER}/openledgerd:latest"
   docker push "${HUB_USER}/openledger-autorecovery:${OL_TAG}"
-  docker push "${HUB_USER}/openledger-autorecovery:latest"
+  if [[ "$PUSH_LATEST" == "1" ]]; then
+    docker push "${HUB_USER}/open-message:latest"
+    docker push "${HUB_USER}/openledgerd:latest"
+    docker push "${HUB_USER}/openledger-autorecovery:latest"
+  else
+    echo "==> skip Hub :latest (RC or OM_PUSH_LATEST=0)"
+  fi
 fi
 
 echo "published:"
-echo "  ${HUB_USER}/open-message:${OM_TAG}  (+ latest)"
-echo "  ${HUB_USER}/openledgerd:${OL_TAG}  (+ latest)"
-echo "  ${HUB_USER}/openledger-autorecovery:${OL_TAG}  (+ latest)"
+if [[ "$PUSH_LATEST" == "1" ]]; then
+  echo "  ${HUB_USER}/open-message:${OM_TAG}  (+ latest)"
+  echo "  ${HUB_USER}/openledgerd:${OL_TAG}  (+ latest)"
+  echo "  ${HUB_USER}/openledger-autorecovery:${OL_TAG}  (+ latest)"
+else
+  echo "  ${HUB_USER}/open-message:${OM_TAG}"
+  echo "  ${HUB_USER}/openledgerd:${OL_TAG}"
+  echo "  ${HUB_USER}/openledger-autorecovery:${OL_TAG}"
+fi
 echo "  oxia/oxia:latest  (public upstream)"

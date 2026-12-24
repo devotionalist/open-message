@@ -168,3 +168,4 @@ Feature ID / design chapter:
 | [20](./20-broker-openledger-contract.md) | Reuse boundary (OL Client) |
 | [31-test-strategy.md](../../zh/test/31-test-strategy.md) | Unit and fault strategy |
 | [32](./32-operations.md) | Ops spec; metrics/Drain gates |
+| [42](./42-dev-test-release.md) | Development, test, and release norms |

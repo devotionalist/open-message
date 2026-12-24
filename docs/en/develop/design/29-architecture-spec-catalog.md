@@ -26,6 +26,7 @@ Not a single RFC, but executable layered specs in this repo; upper layers constr
 | **Ops specs** | [32](./32-operations.md); [README.md](../../zh/usage/ops/README.md) | Install / deploy / scale / drill / observe / recover; Runbooks |
 | **Customer usage** | [33](./33-customer-usage.md); [README.md](../../zh/usage/user/README.md) | External docs, semantic honesty, SDK default behavior |
 | **Production-grade bar** | [36](./36-production-grade-bar.md) | Six-role outputs must be production-grade; skeleton→formal rules; production HA master gate |
+| **Dev / test / release** | [42](./42-dev-test-release.md) | Branches, test gates, SemVer, compatibility matrix, RC and GA for OM, OL, and related libraries |
 | **Rationale** | [37](./37-design-rationale.md) | Role/flow/component/feature mandatory five questions; no rationale → no freeze |
 
 Architects must day-to-day obey: **00 three hard constraints + architecture delivery boundary + each chapter’s invariants**; changing invariants requires audit propagation (28 §4).
