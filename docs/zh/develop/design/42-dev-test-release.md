@@ -294,8 +294,8 @@ OM_IMAGE_TAG=X.Y.Z OL_IMAGE_TAG=X.Y.Z ./scripts/k8s-install.sh
 | 官方 OM SDK | Go / Rust 仓已公开，从未打 `v0.1.0` |
 | OL Go / Rust 客户端 | 仓已公开，从未打 tag |
 | Java / TypeScript 客户端 | 不在产品支持范围 |
-| RC | 未做 |
-| 各仓 CI | 公开产品仓均有 `.github/workflows/ci.yml`；推送后由 GitHub 执行。工作流合入前仍可在本地跑 §3.1 命令 |
+| RC | 已打 `v0.1.0-rc.1`（六仓 + Hub `0.1.0-rc.1`）；`:latest` 未移动。本机 RC 门禁记录在 `tmp/ops-records/` |
+| 各仓 CI | 公开产品仓均有 `.github/workflows/ci.yml`，默认分支 CI 绿 |
 | 安装默认 | `scripts/k8s-install.sh` 仍默认 `latest` |
 
 ---

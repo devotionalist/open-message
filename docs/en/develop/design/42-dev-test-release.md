@@ -294,8 +294,8 @@ The first `0.1.0` cut did not meet this chapter’s GA bar. GitHub artifacts wer
 | Official OM SDKs | Go / Rust repos are public and were never tagged `v0.1.0` |
 | OL Go / Rust clients | Repos are public and were never tagged |
 | Java / TypeScript clients | Outside product support scope |
-| RC | Not used |
-| Per-repo CI | Every public product repo has `.github/workflows/ci.yml`; GitHub runs it after push. Until those workflows land, §3.1 commands may still run locally |
+| RC | Tagged `v0.1.0-rc.1` on the six repos plus Hub `0.1.0-rc.1`; `:latest` was not moved. Local RC gate records are in `tmp/ops-records/` |
+| Per-repo CI | Every public product repo has `.github/workflows/ci.yml`; default-branch CI is green |
 | Install default | `scripts/k8s-install.sh` still defaults to `latest` |
 
 ---
