@@ -75,6 +75,10 @@ pub struct GaugeSnapshot {
     pub create_refused: u64,
     pub fenced: u64,
     pub ol_append_errors: u64,
+    pub entry_cache_hits: u64,
+    pub entry_cache_misses: u64,
+    pub entry_cache_bytes: i64,
+    pub entry_cache_entries: i64,
 }
 
 /// Process-local Prometheus collectors for one Broker.
@@ -106,6 +110,12 @@ pub struct BrokerMetrics {
     consume_bytes: IntCounter,
     consume_latency: Histogram,
     consume_read_errors: IntCounter,
+    entry_cache_hits: IntCounter,
+    entry_cache_misses: IntCounter,
+    entry_cache_bytes: IntGauge,
+    entry_cache_entries: IntGauge,
+    last_entry_cache_hits: AtomicU64,
+    last_entry_cache_misses: AtomicU64,
     acks: IntCounter,
     nacks: IntCounter,
     redeliver: IntCounter,
@@ -332,6 +342,28 @@ impl BrokerMetrics {
                 "Consume-path ReadEntry failures and timeouts",
             )
             .expect("consume_read_errors"),
+            entry_cache_hits: IntCounter::new(
+                names::ENTRY_CACHE_HITS,
+                "EntryCache hits on the consume path",
+            )
+            .expect("entry_cache_hits"),
+            entry_cache_misses: IntCounter::new(
+                names::ENTRY_CACHE_MISSES,
+                "EntryCache misses on the consume path",
+            )
+            .expect("entry_cache_misses"),
+            entry_cache_bytes: IntGauge::new(
+                names::ENTRY_CACHE_BYTES,
+                "EntryCache payload bytes currently held",
+            )
+            .expect("entry_cache_bytes"),
+            entry_cache_entries: IntGauge::new(
+                names::ENTRY_CACHE_ENTRIES,
+                "EntryCache entries currently held",
+            )
+            .expect("entry_cache_entries"),
+            last_entry_cache_hits: AtomicU64::new(0),
+            last_entry_cache_misses: AtomicU64::new(0),
             acks: IntCounter::new(names::ACKS, "Ack frames handled").expect("acks"),
             nacks: IntCounter::new(names::NACKS, "Nack frames handled").expect("nacks"),
             redeliver: IntCounter::new(
@@ -536,8 +568,17 @@ impl BrokerMetrics {
     /// Count one Message frame written to a consumer, plus payload bytes.
     ///
     /// `redelivery > 0` also increments `om_redeliver_total`.
+    #[allow(dead_code)]
     pub fn consume_message(&self, bytes: u64, redelivery: u32) {
-        self.consume_messages.inc();
+        self.consume_messages(bytes, redelivery, 1);
+    }
+
+    /// Count `n` unpacked business messages for one wire `Message` frame.
+    ///
+    /// Packed deliveries increment `consume_messages` by `n` and charge `bytes` once.
+    /// `redelivery > 0` increments `om_redeliver_total` once per frame.
+    pub fn consume_messages(&self, bytes: u64, redelivery: u32, n: u32) {
+        self.consume_messages.inc_by(u64::from(n.max(1)));
         self.consume_bytes.inc_by(bytes);
         if redelivery > 0 {
             self.redeliver.inc();
@@ -670,6 +711,18 @@ impl BrokerMetrics {
             &self.last_cursor_cas,
             snap.cursor_cas_conflicts,
         );
+        self.entry_cache_bytes.set(snap.entry_cache_bytes);
+        self.entry_cache_entries.set(snap.entry_cache_entries);
+        bump_counter(
+            &self.entry_cache_hits,
+            &self.last_entry_cache_hits,
+            snap.entry_cache_hits,
+        );
+        bump_counter(
+            &self.entry_cache_misses,
+            &self.last_entry_cache_misses,
+            snap.entry_cache_misses,
+        );
         let mut buf = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -795,6 +848,18 @@ fn register(registry: &Registry, m: &BrokerMetrics) {
         .expect("register");
     registry
         .register(Box::new(m.consume_read_errors.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.entry_cache_hits.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.entry_cache_misses.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.entry_cache_bytes.clone()))
+        .expect("register");
+    registry
+        .register(Box::new(m.entry_cache_entries.clone()))
         .expect("register");
     registry
         .register(Box::new(m.acks.clone()))
@@ -964,6 +1029,10 @@ mod tests {
             create_refused: 0,
             fenced: 0,
             ol_append_errors: 0,
+            entry_cache_hits: 0,
+            entry_cache_misses: 0,
+            entry_cache_bytes: 0,
+            entry_cache_entries: 0,
         }
     }
 
@@ -1058,6 +1127,10 @@ impl BrokerMetrics {
             create_refused: 0,
             fenced: 0,
             ol_append_errors: 0,
+            entry_cache_hits: 0,
+            entry_cache_misses: 0,
+            entry_cache_bytes: 0,
+            entry_cache_entries: 0,
         }
     }
 }

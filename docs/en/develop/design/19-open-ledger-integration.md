@@ -80,7 +80,8 @@ Roll / ownership change:  see design/02 §3.1
   Ban Create on the write path; ban Close blocking writes to the new ledger
 
 Consume:
-  Read LedgerIndex to locate (ledgerId, entryId) → Client.Read
+  Locate (ledgerId, entryId) from the Owner memory chain → EntryCache or Client.Read
+  LedgerMeta is warmed on load and refreshed after Close/Recover; the hot path must not Oxia-get per consume
 ```
 
 `LedgerIndex.openStateHint` is a cache hint only; **authoritative OPEN/CLOSED is open-ledger LedgerMeta**.
@@ -98,7 +99,7 @@ Same Oxia cluster allowed; key-prefix isolation **required** (e.g. `/om/` vs `/o
 
 Bookie-local ledger layout is owned by open-ledger: `openledgerd --ledger-storage` defaults to `shared-log` (shared EntryLog + RocksDB index). `files` remains available. When the flag is omitted, an existing cookie is kept; cookie-less directories that already have ledgers stay `files`. The `{data_dir}/storage_mode` cookie must match later opens; a `files` disk cannot be converted to `shared-log` in place. Broker / Client still address `ledgerId + entryId` only.
 
-Under `shared-log`, deleting any ledger runs compact: live RocksDB rows are rewritten into a new EntryLog and the old log files are removed. After compact, the **same process** must reload remaining ledger slots from the new RocksDB coordinates. Otherwise later reads seek deleted files (`ENOENT`) while LAC / lastEntryId stay visible; Recover `scan_tail` treats that error as a missing Bookie and the ledger stays `IN_RECOVERY`.
+Under `shared-log`, deleting any ledger runs compact: live RocksDB rows are rewritten into a new EntryLog. Old log files stay in place during that rewrite so concurrent reads can still seek. After the rewrite, the **same process** must reload remaining ledger slots from the new RocksDB coordinates, and only then remove the old files. Deleting first, or skipping the reload, makes later reads `ENOENT` while LAC / lastEntryId stay visible; Recover `scan_tail` treats that error as a missing Bookie and the ledger stays `IN_RECOVERY`.
 
 ## 6. Related chapters
 

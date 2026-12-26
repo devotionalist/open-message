@@ -12,8 +12,9 @@ use crate::oxia_registry::OxiaBookieRegistry;
 use crate::{err_tag, ol_defaults, ol_env, Error, QuorumPolicy, Result};
 use open_ledger_client::BookieRegistry;
 use open_ledger_client::{
-    advance_lac, append_entry_async, close_ledger, create_open_ledger, read_entry_async,
-    recover_ledger, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore, Quorum,
+    advance_lac, append_entry_bytes, close_ledger, create_open_ledger, read_entries_async,
+    read_entry_async, recover_ledger, BookieId, Ensemble, LedgerId, LedgerMeta, LedgerMetaStore,
+    MetaState, Quorum,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashSet};
@@ -59,6 +60,8 @@ struct Inner {
     append_errors: AtomicU64,
     /// Cached durable-tail probes when writer/meta LAC is still `-1`.
     lac_probe: Mutex<std::collections::HashMap<u64, (i64, Instant)>>,
+    /// LedgerMeta snapshots for consume reads of ledgers without a live writer slot.
+    meta_cache: Mutex<std::collections::HashMap<u64, LedgerMeta>>,
 }
 
 impl Inner {
@@ -77,6 +80,31 @@ impl Inner {
     /// Drop a cached probe after a durable append may have moved the tail.
     fn forget_lac_probe(&self, ledger_id: u64) {
         self.lac_probe.lock().remove(&ledger_id);
+    }
+
+    /// Cached LedgerMeta, if a previous load stored one.
+    fn cached_meta(&self, ledger_id: u64) -> Option<LedgerMeta> {
+        self.meta_cache.lock().get(&ledger_id).cloned()
+    }
+
+    /// Remember LedgerMeta for later consume-path reads.
+    fn remember_meta(&self, meta: LedgerMeta) {
+        self.meta_cache.lock().insert(meta.ledger_id, meta);
+    }
+
+    /// Drop cached LedgerMeta after close / recover / delete mutates it.
+    fn forget_meta(&self, ledger_id: u64) {
+        self.meta_cache.lock().remove(&ledger_id);
+    }
+
+    /// Install the latest LedgerMeta into the process cache after a Meta mutation.
+    ///
+    /// Steps: `metas.get`; on Ok [`Self::remember_meta`]; on miss [`Self::forget_meta`].
+    fn refresh_cached_meta(&self, ledger_id: u64) {
+        match self.metas.as_ref().get(ledger_id as LedgerId) {
+            Ok(meta) => self.remember_meta(meta),
+            Err(_) => self.forget_meta(ledger_id),
+        }
     }
 }
 
@@ -224,6 +252,7 @@ impl RemoteOl {
                 fenced: AtomicU64::new(0),
                 append_errors: AtomicU64::new(0),
                 lac_probe: Mutex::new(std::collections::HashMap::new()),
+                meta_cache: Mutex::new(std::collections::HashMap::new()),
             }),
         }))
     }
@@ -249,15 +278,41 @@ impl RemoteOl {
 
     /// Load LedgerMeta for `ledger_id` (Oxia / blocking).
     pub async fn ledger_meta(&self, ledger_id: u64) -> Result<LedgerMeta> {
+        self.load_meta(ledger_id).await
+    }
+
+    /// Load LedgerMeta: writer slot, then process cache, else Oxia.
+    ///
+    /// Steps:
+    /// 1. Return cached writer `meta` when this process owns the ledger.
+    /// 2. Else return [`Inner::cached_meta`] when present.
+    /// 3. Else blocking `metas.get`, remember, and return.
+    ///
+    /// Close / recover refresh the cache with the post-mutation Meta. Delete drops it.
+    async fn load_meta(&self, ledger_id: u64) -> Result<LedgerMeta> {
+        if let Some(meta) = self
+            .inner
+            .writers
+            .lock()
+            .get(&ledger_id)
+            .map(|s| s.meta.clone())
+        {
+            return Ok(meta);
+        }
+        if let Some(meta) = self.inner.cached_meta(ledger_id) {
+            return Ok(meta);
+        }
         let inner = Arc::clone(&self.inner);
-        blocking(move || {
+        let meta = blocking(move || {
             inner
                 .metas
                 .as_ref()
                 .get(ledger_id as LedgerId)
                 .map_err(map_err)
         })
-        .await
+        .await?;
+        self.inner.remember_meta(meta.clone());
+        Ok(meta)
     }
 
     /// Purpose: Install cluster Create admission floors from broker config.
@@ -526,6 +581,15 @@ impl RemoteOl {
     /// Invariant: LAC only advances through contiguous completed entry ids. A failed
     /// assign must not skip the id while later Receipted entries exist.
     pub async fn append(&self, ledger_id: u64, payload: Vec<u8>) -> Result<u64> {
+        self.append_bytes(ledger_id, bytes::Bytes::from(payload))
+            .await
+    }
+
+    /// Same as [`Self::append`] with a shared payload buffer (refcount clones on fanout).
+    ///
+    /// Steps: identical to [`Self::append`]; [`append_entry_bytes`] skips a second copy
+    /// of `payload` into [`bytes::Bytes`].
+    pub async fn append_bytes(&self, ledger_id: u64, payload: bytes::Bytes) -> Result<u64> {
         let t0 = Instant::now();
         let inner = Arc::clone(&self.inner);
         let (entry_id, meta) = {
@@ -547,14 +611,14 @@ impl RemoteOl {
 
         let t_qa = Instant::now();
         if let Err(e) = self
-            .append_same_id(ledger_id, entry_id, &meta, &payload)
+            .append_same_id(ledger_id, entry_id, &meta, payload.clone())
             .await
         {
             inner.append_errors.fetch_add(1, Ordering::Relaxed);
             if matches!(e, Error::Fenced) {
                 inner.fenced.fetch_add(1, Ordering::Relaxed);
             }
-            self.abandon_or_fill_hole(ledger_id, entry_id, meta, payload);
+            self.abandon_or_fill_hole(ledger_id, entry_id, meta, payload.to_vec());
             return Err(e);
         }
         let qa_us = t_qa.elapsed().as_micros();
@@ -585,7 +649,7 @@ impl RemoteOl {
         ledger_id: u64,
         entry_id: u64,
         meta: &LedgerMeta,
-        payload: &[u8],
+        payload: bytes::Bytes,
     ) -> Result<()> {
         let deadline = Instant::now() + APPEND_RETRY_BUDGET;
         let mut sleep_ms = APPEND_RETRY_SLEEP_MS;
@@ -601,7 +665,7 @@ impl RemoteOl {
                 return Err(Error::Sealed);
             }
             let bookies = self.inner.pool.conns_arc();
-            match append_entry_async(bookies.as_ref(), meta, entry_id, lac, payload)
+            match append_entry_bytes(bookies.as_ref(), meta, entry_id, lac, payload.clone())
                 .await
                 .map_err(map_err)
             {
@@ -690,7 +754,12 @@ impl RemoteOl {
         tokio::spawn(async move {
             loop {
                 match this
-                    .append_same_id(ledger_id, entry_id, &meta, &payload)
+                    .append_same_id(
+                        ledger_id,
+                        entry_id,
+                        &meta,
+                        bytes::Bytes::from(payload.clone()),
+                    )
                     .await
                 {
                     Ok(()) => {
@@ -774,6 +843,7 @@ impl RemoteOl {
                 s.lac = last;
             }
             inner.remember_lac_probe(ledger_id, last);
+            inner.refresh_cached_meta(ledger_id);
             Ok(last)
         })
         .await
@@ -798,6 +868,8 @@ impl RemoteOl {
                     s.meta = meta;
                 }
             }
+            inner.remember_lac_probe(ledger_id, last);
+            inner.refresh_cached_meta(ledger_id);
             Ok(last)
         })
         .await
@@ -831,6 +903,7 @@ impl RemoteOl {
                 s.notify.notify_waiters();
             }
             inner.remember_lac_probe(ledger_id, lac);
+            inner.refresh_cached_meta(ledger_id);
             Ok(lac)
         })
         .await
@@ -839,34 +912,45 @@ impl RemoteOl {
     /// Read one entry using cached writer meta when available.
     ///
     /// Steps:
-    /// 1. Snapshot cached `LedgerMeta` from the writer slot if present.
-    /// 2. Else load meta on a blocking task (`metas.get`).
-    /// 3. [`read_entry_async`] on this Tokio runtime (true gRPC await; no OS pipe pool).
-    /// 4. Return entry payload.
+    /// 1. [`Self::load_meta`] (writer slot, process cache, or Oxia).
+    /// 2. [`read_entry_async`] on this Tokio runtime (true gRPC await; no OS pipe pool).
+    /// 3. Return entry payload.
     pub async fn read(&self, ledger_id: u64, entry_id: u64) -> Result<Vec<u8>> {
-        let meta = {
-            let writers = self.inner.writers.lock();
-            writers.get(&ledger_id).map(|s| s.meta.clone())
-        };
-        let meta = match meta {
-            Some(m) => m,
-            None => {
-                let inner = Arc::clone(&self.inner);
-                blocking(move || {
-                    inner
-                        .metas
-                        .as_ref()
-                        .get(ledger_id as LedgerId)
-                        .map_err(map_err)
-                })
-                .await?
-            }
-        };
+        let meta = self.load_meta(ledger_id).await?;
         let bookies = self.inner.pool.conns_arc();
         let e = read_entry_async(bookies.as_ref(), &meta, entry_id)
             .await
             .map_err(map_err)?;
         Ok(e.payload)
+    }
+
+    /// Read a contiguous prefix of entries starting at `from_entry_id`.
+    ///
+    /// Steps:
+    /// 1. [`Self::load_meta`].
+    /// 2. [`read_entries_async`] on this Tokio runtime.
+    /// 3. Return `(entry_id, payload)` pairs in log order. An empty vec means the
+    ///    first id is confirmed absent; quorum / transport errors propagate.
+    ///
+    /// `max == 0` returns empty without contacting bookies.
+    pub async fn read_entries(
+        &self,
+        ledger_id: u64,
+        from_entry_id: u64,
+        max: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let meta = self.load_meta(ledger_id).await?;
+        let bookies = self.inner.pool.conns_arc();
+        let entries = read_entries_async(bookies.as_ref(), &meta, from_entry_id, max)
+            .await
+            .map_err(map_err)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| (e.entry_id, e.payload))
+            .collect())
     }
 
     /// True when every reachable replica confirmed `entry_id` is absent.
@@ -962,6 +1046,8 @@ impl RemoteOl {
             }
             inner.writers.lock().remove(&ledger_id);
             inner.offload.lock().remove(&ledger_id);
+            inner.forget_meta(ledger_id);
+            inner.forget_lac_probe(ledger_id);
             // Orphan mark + local orphan cache cleared inside delete_ledger_records.
             inner
                 .metas
@@ -973,36 +1059,31 @@ impl RemoteOl {
 
     /// True when OL LedgerMeta state is CLOSED (authoritative; Index hint is not used).
     ///
-    /// Steps: blocking `metas.get` → compare `MetaState::Closed`.
+    /// Steps: [`Self::load_meta`] → compare `MetaState::Closed`.
     ///
     /// Failure: missing meta or store errors. OPEN / IN_RECOVERY return `false`.
     pub async fn ledger_is_closed(&self, ledger_id: u64) -> Result<bool> {
-        let inner = Arc::clone(&self.inner);
-        blocking(move || {
-            let meta = inner
-                .metas
-                .as_ref()
-                .get(ledger_id as LedgerId)
-                .map_err(map_err)?;
-            Ok(meta.state == open_ledger_client::MetaState::Closed)
-        })
-        .await
+        Ok(self.load_meta(ledger_id).await?.state == MetaState::Closed)
     }
 
     /// Prefer pipeline LAC; else meta. When that hint is still `-1`, scan bookies.
     ///
     /// Steps:
     /// 1. Snapshot writer `slot.lac` when a writer slot exists.
-    /// 2. Always load meta `last_entry_id` so a stale writer `-1` cannot hide a CLOSED tail.
-    /// 3. Hint is the max of writer LAC and meta last. If hint is `>= 0` and the writer
+    /// 2. When writer LAC is `>= 0` and there is no hole past LAC, return it without
+    ///    an Oxia `metas.get` (OPEN tail stays in writer memory).
+    /// 3. Otherwise load meta `last_entry_id` so a stale writer `-1` cannot hide a CLOSED tail.
+    /// 4. Hint is the max of writer LAC and meta last. If hint is `>= 0` and the writer
     ///    has no completed id past LAC, return it.
-    /// 4. If completed ids sit past LAC, [`Self::scan_durable_from`] from the hint so a
+    /// 5. If completed ids sit past LAC, [`Self::scan_durable_from`] from the hint so a
     ///    filled hole cannot hide Receipted entries behind a stale contiguous LAC.
-    /// 5. If the hint is still `-1`: reuse a cached probe younger than [`LAC_PROBE_TTL`]
+    /// 6. If the hint is still `-1`: reuse a cached probe younger than [`LAC_PROBE_TTL`]
     ///    only when that probe is `>= 0`. A cached `-1` is never reused.
-    /// 6. [`Self::scan_durable_from`] so Receipted entries cannot be reported as an empty ledger.
+    /// 7. [`Self::scan_durable_from`] so Receipted entries cannot be reported as an empty ledger.
     ///
     /// Failure: meta missing, or a bookie read that is not a confirmed absence.
+    /// Invariant: LAC does not skip holes; `-1` is not treated as an empty ledger
+    /// until a scan or CLOSED meta confirms it.
     pub async fn last_entry_id(&self, ledger_id: u64) -> Result<i64> {
         let (writer_lac, lac_hole) = {
             let writers = self.inner.writers.lock();
@@ -1014,18 +1095,12 @@ impl RemoteOl {
                 None => (None, false),
             }
         };
-        let meta_last = {
-            let inner = Arc::clone(&self.inner);
-            blocking(move || {
-                Ok(inner
-                    .metas
-                    .as_ref()
-                    .get(ledger_id as LedgerId)
-                    .map_err(map_err)?
-                    .last_entry_id)
-            })
-            .await?
-        };
+        if let Some(lac) = writer_lac {
+            if lac >= 0 && !lac_hole {
+                return Ok(lac);
+            }
+        }
+        let meta_last = self.load_meta(ledger_id).await?.last_entry_id;
         let hint = writer_lac.unwrap_or(-1).max(meta_last);
         if hint >= 0 && !lac_hole {
             return Ok(hint);

@@ -50,7 +50,7 @@ SDK **默认**将多条消息合成一条 **BatchSend** 帧发出；Broker 把 N
 | Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError`（见设计 21） |
 | MessageID | `(ledgerId, entryId, batchIndex)` |
 | 背压 | 一批占 **1** 个 pending / pipeline 槽 |
-| SDK 默认 | **默认开启** BatchSend（linger≈10ms、max≈32）；`DisableBatching` / `disable_batching` 强制单条 `Send` |
+| SDK 默认 | **默认开启** BatchSend（linger **10ms**、最多 **1000** 条、最多 **128 KiB**）；`DisableBatching` / `disable_batching` 强制单条 `Send` |
 | 失败 | 整批失败整批重试（无部分耐久前缀） |
 
 压测：`OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES`（`omstress`）。

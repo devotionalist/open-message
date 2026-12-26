@@ -159,17 +159,17 @@ Authoritative scenarios: this doc’s fault layer + [27](../develop/design/27-du
 
 ### 6.0 Throughput baseline (fixed shape)
 
-When comparing to the historical **~80k msg/s** produce figure, use this exact shape. Do not compare against default `k8s-stress.sh` (single Send, one partition, 20k messages).
+Use this exact shape for the throughput baseline. Do not compare against default `k8s-stress.sh` (single Send, one partition, 20k messages). BatchSend count/byte caps follow Pulsar (max 1000 messages, 128 KiB); linger matches the SDK default of **10 ms**.
 
 | Item | Fixed value |
 |---|---|
 | Count | **1000000** |
 | Size | **256 B** |
-| Send | **BatchSend**, **128** messages per batch, linger **5 ms** |
+| Send | **BatchSend**, max **1000** messages / **128 KiB** per batch, linger **10 ms** |
 | Partitions | **3** |
 | Concurrency | `conc=8`, `pipeline=32` |
 | Entry | **Proxy** (in-cluster `omstress`) |
-| Consume | Default **produce + drain consume** (`OM_CONSUME=1`) |
+| Consume | Default **produce + drain consume** (`OM_CONSUME=1`); **8** Shared consumers (`OM_CONSUME_CONCURRENCY=8`) |
 
 Entry point: `scripts/k8s-stress-baseline.sh`.  
 `scripts/k8s-stress.sh` and `k8s-client-api-gate.sh` remain the short gate stress (correctness / drain), not this throughput baseline.

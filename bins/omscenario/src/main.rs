@@ -9,11 +9,11 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use om_wire::{
-    client_msg, env, err, fields, initial_position, modes, read_frame, types, write_frame, Frame,
-    Header,
+    client_msg, env, err, fields, initial_position, is_packed_batch_payload, modes, read_frame,
+    types, unpack_stored_entry, write_frame, Frame, Header,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -559,11 +559,11 @@ async fn run_m_s2(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     .await?;
     flow(&c1.w, 1, 10).await?;
     produce_n(ctx, topic, "p-s2", 1, |_| b"nack-me".to_vec()).await?;
-    let msg = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    let msg = timeout(Duration::from_secs(30), read_message(&c1)).await??;
     nack(&c1.w, 1, msg.ledger_id, msg.entry_id).await?;
     flow(&c1.w, 1, 10).await?;
-    let again = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
-    ack_individual(&c1.w, 1, again.ledger_id, again.entry_id).await?;
+    let again = timeout(Duration::from_secs(30), read_message(&c1)).await??;
+    ack_individual(&c1.w, 1, again.ledger_id, again.entry_id, again.batch_index).await?;
     let ok = again.redelivery >= 1 || again.payload.as_ref() == b"nack-me";
     Ok(Outcome {
         id: "M-S2",
@@ -1015,7 +1015,7 @@ async fn run_c_ap_pre(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     flow(&c.w, 1, 10_000).await?;
     let mut all = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        let msg = timeout(Duration::from_secs(30), read_message(&c.r))
+        let msg = timeout(Duration::from_secs(30), read_message(&c))
             .await
             .map_err(|_| anyhow!("C-AP-PRE receive timeout"))??;
         all.push(msg);
@@ -1301,12 +1301,12 @@ async fn run_m_s7(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     .await?;
     flow(&c.w, 1, 1).await?;
     produce_n(ctx, topic, "p-s7", 1, |_| b"ack-timeout".to_vec()).await?;
-    let first = timeout(Duration::from_secs(30), read_message(&c.r)).await??;
+    let first = timeout(Duration::from_secs(30), read_message(&c)).await??;
     // Do not ack; wait for broker ackTimeout sweep.
     sleep(Duration::from_secs(wait)).await;
     flow(&c.w, 1, 10).await?;
-    let again = timeout(Duration::from_secs(30), read_message(&c.r)).await??;
-    ack_individual(&c.w, 1, again.ledger_id, again.entry_id).await?;
+    let again = timeout(Duration::from_secs(30), read_message(&c)).await??;
+    ack_individual(&c.w, 1, again.ledger_id, again.entry_id, again.batch_index).await?;
     let ok = again.ledger_id == first.ledger_id
         && again.entry_id == first.entry_id
         && again.redelivery >= 1;
@@ -1373,7 +1373,7 @@ async fn run_m_st1(ctx: &Ctx, topic: &str) -> Result<Outcome> {
     flow(&c2.w, 2, 10_000).await?;
     produce_n(ctx, topic, "p-st1", n, |i| format!("st1-{i}").into_bytes()).await?;
     // Nack first message then continue drain.
-    let first = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
+    let first = timeout(Duration::from_secs(30), read_message(&c1)).await??;
     nack(&c1.w, 1, first.ledger_id, first.entry_id).await?;
     flow(&c1.w, 1, 10_000).await?;
     let (g1, g2) = tokio::join!(
@@ -1478,17 +1478,17 @@ async fn run_m_s4(ctx: &Ctx, topic: &str) -> Result<Outcome> {
         bail!("subscribe failed: {e}");
     }
     flow(&c1.w, 1, 10).await?;
-    let m0 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
-    let m1 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
-    let m2 = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
-    ack_individual(&c1.w, 1, m0.ledger_id, m0.entry_id).await?;
-    ack_individual(&c1.w, 1, m2.ledger_id, m2.entry_id).await?;
+    let m0 = timeout(Duration::from_secs(30), read_message(&c1)).await??;
+    let m1 = timeout(Duration::from_secs(30), read_message(&c1)).await??;
+    let m2 = timeout(Duration::from_secs(30), read_message(&c1)).await??;
+    ack_individual(&c1.w, 1, m0.ledger_id, m0.entry_id, m0.batch_index).await?;
+    ack_individual(&c1.w, 1, m2.ledger_id, m2.entry_id, m2.batch_index).await?;
     // Attempt to jump the hole via cumulative; hole must remain nackable.
     ack_cumulative(&c1.w, 1, m2.ledger_id, m2.entry_id).await?;
     nack(&c1.w, 1, m1.ledger_id, m1.entry_id).await?;
     flow(&c1.w, 1, 10).await?;
-    let again = timeout(Duration::from_secs(30), read_message(&c1.r)).await??;
-    ack_individual(&c1.w, 1, again.ledger_id, again.entry_id).await?;
+    let again = timeout(Duration::from_secs(30), read_message(&c1)).await??;
+    ack_individual(&c1.w, 1, again.ledger_id, again.entry_id, again.batch_index).await?;
     let ok = again.ledger_id == m1.ledger_id
         && again.entry_id == m1.entry_id
         && (again.redelivery >= 1 || again.payload == m1.payload);
@@ -1672,12 +1672,16 @@ struct ConsumerSession {
     subscribe_err: Option<String>,
     cid: u64,
     got: Arc<AtomicU64>,
+    /// Unpacked business messages not yet returned by [`read_message`].
+    pending: Arc<Mutex<VecDeque<DeliveredMsg>>>,
 }
 
 struct DeliveredMsg {
     ledger_id: u64,
     entry_id: u64,
     redelivery: u32,
+    batch_index: Option<u32>,
+    num_messages: u32,
     payload: bytes::Bytes,
 }
 
@@ -2070,6 +2074,7 @@ async fn open_consumer_with_initial(
         subscribe_err,
         cid,
         got: Arc::new(AtomicU64::new(0)),
+        pending: Arc::new(Mutex::new(VecDeque::new())),
     })
 }
 
@@ -2116,7 +2121,20 @@ async fn ack_cumulative(w: &WriteHalf, cid: u64, ledger_id: u64, entry_id: u64) 
     Ok(())
 }
 
-async fn ack_individual(w: &WriteHalf, cid: u64, ledger_id: u64, entry_id: u64) -> Result<()> {
+async fn ack_individual(
+    w: &WriteHalf,
+    cid: u64,
+    ledger_id: u64,
+    entry_id: u64,
+    batch_index: Option<u32>,
+) -> Result<()> {
+    let mut item = json!({
+        (fields::LEDGER_ID): ledger_id,
+        (fields::ENTRY_ID): entry_id,
+    });
+    if let Some(i) = batch_index {
+        item[fields::BATCH_INDEX] = json!(i);
+    }
     let mut wg = w.lock().await;
     write_frame(
         &mut *wg,
@@ -2127,10 +2145,7 @@ async fn ack_individual(w: &WriteHalf, cid: u64, ledger_id: u64, entry_id: u64) 
             broker_err: None,
             body: Some(json!({
                 (fields::CONSUMER_ID): cid,
-                (fields::INDIVIDUAL): [{
-                    (fields::LEDGER_ID): ledger_id,
-                    (fields::ENTRY_ID): entry_id,
-                }]
+                (fields::INDIVIDUAL): [item]
             })),
         },
         &[],
@@ -2160,29 +2175,73 @@ async fn nack(w: &WriteHalf, cid: u64, ledger_id: u64, entry_id: u64) -> Result<
     Ok(())
 }
 
-async fn read_message(r: &Arc<Mutex<ReadHalf>>) -> Result<DeliveredMsg> {
+/// Pop the next unpacked business message, unpacking a packed wire `Message` when needed.
+///
+/// Steps:
+/// 1. Return a queued unpacked message when `pending` is non-empty.
+/// 2. Else read frames until `Message`.
+/// 3. Packed `OMB1`/`OMB2`: unpack, skip `ackSet` indexes, queue the rest.
+/// 4. Singles: one message, `batch_index = None`.
+async fn read_message(c: &ConsumerSession) -> Result<DeliveredMsg> {
     loop {
+        if let Some(msg) = c.pending.lock().await.pop_front() {
+            return Ok(msg);
+        }
         let fr = {
-            let mut rg = r.lock().await;
+            let mut rg = c.r.lock().await;
             read_frame(&mut *rg).await?
         };
         if fr.header.type_ != types::MESSAGE {
             continue;
         }
         let body = fr.header.body.unwrap_or(Value::Null);
+        let ledger_id = body
+            .get(fields::LEDGER_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let entry_id = body
+            .get(fields::ENTRY_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let redelivery = body
+            .get(fields::REDELIVERY)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let ack_set: HashSet<u32> = body
+            .get(fields::ACK_SET)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if is_packed_batch_payload(&fr.payload) {
+            let msgs = unpack_stored_entry(&fr.payload)?;
+            let n = msgs.len().max(1) as u32;
+            let mut q = c.pending.lock().await;
+            for (i, m) in msgs.into_iter().enumerate() {
+                let i = i as u32;
+                if ack_set.contains(&i) {
+                    continue;
+                }
+                q.push_back(DeliveredMsg {
+                    ledger_id,
+                    entry_id,
+                    redelivery,
+                    batch_index: Some(i),
+                    num_messages: n,
+                    payload: m.payload,
+                });
+            }
+            continue;
+        }
         return Ok(DeliveredMsg {
-            ledger_id: body
-                .get(fields::LEDGER_ID)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            entry_id: body
-                .get(fields::ENTRY_ID)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            redelivery: body
-                .get(fields::REDELIVERY)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
+            ledger_id,
+            entry_id,
+            redelivery,
+            batch_index: None,
+            num_messages: 1,
             payload: fr.payload,
         });
     }
@@ -2201,12 +2260,20 @@ async fn drain_until(
         if left.is_zero() {
             break;
         }
-        match timeout(left.min(Duration::from_secs(5)), read_message(&c.r)).await {
+        match timeout(left.min(Duration::from_secs(5)), read_message(c)).await {
             Ok(Ok(msg)) => {
                 if cumulative {
-                    ack_cumulative(&c.w, c.cid, msg.ledger_id, msg.entry_id).await?;
+                    // Packed Exclusive: advance the entry cursor only after the last unpacked index.
+                    let last = msg
+                        .batch_index
+                        .map(|i| i + 1 == msg.num_messages)
+                        .unwrap_or(true);
+                    if last {
+                        ack_cumulative(&c.w, c.cid, msg.ledger_id, msg.entry_id).await?;
+                    }
                 } else {
-                    ack_individual(&c.w, c.cid, msg.ledger_id, msg.entry_id).await?;
+                    ack_individual(&c.w, c.cid, msg.ledger_id, msg.entry_id, msg.batch_index)
+                        .await?;
                 }
                 c.got.fetch_add(1, Ordering::Relaxed);
                 out.push(msg);

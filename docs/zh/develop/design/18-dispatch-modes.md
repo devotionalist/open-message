@@ -104,7 +104,7 @@ stateDiagram-v2
 | 顺序 | **无全局顺序**；同消息只给一个 Consumer |
 | Ack | **Individual**（必须）；禁止 cumulative |
 | 位点 | 单 cursor：`markDelete` + `individualAcks` 空洞；连续前缀合并 |
-| 重投 | Nack / ackTimeout → 可给**另一** Consumer（单条） |
+| 重投 | Nack / ackTimeout → 可给**另一** Consumer（整段 packed entry；`ackSet` 跳过已确认下标） |
 | 故障 | Consumer 断 → 其未 ack 进入 pending 重投队列 |
 
 适用：任务队列、水平扩消费能力。
@@ -169,8 +169,9 @@ loop:
       target = selectConsumer(mode, entry)
       if target == nil: break or skip (Key_Shared blocked key)
       send if target.permits > 0 else hold
-      target.permits--; target.inflight++
+      target.permits -= unpackedCount; target.inflight++
       readPos++
+      # packed OMB1/OMB2: one Message frame; client unpacks
   block on Flow / Ack / attach
 ```
 
@@ -262,10 +263,13 @@ loop:
 - **SubscriptionRuntime** = 固定 `mode` + 一个 **Dispatcher**（对齐 PersistentSubscription）；Exclusive busy **按 subscription**，不是按 topic。
 - Subscribe：`ensure_cursor` 从 CursorStore 恢复 / 按 `initialPosition`（Earliest|Latest）创建；`seed_read_head(markDelete)`。
 - Produce：`poke` 该 topic 下 **全部** subscription dispatcher。
-- Dispatcher 对托管账本做有界预取（默认 32 条，`OM_DISPATCH_PREFETCH`），与 Produce pipeline 对称，避免每条消息串行等一次 Bookie Read RTT。
+- Dispatcher 对 packed entry **整批**投递一条 `Message`（payload=`OMB1`/`OMB2`），由客户端拆包；permits 按拆开条数扣。Shared 对 packed 消息按 `batchIndex` 确认，整 entry 全部下标 Ack 后才离开 pending。
+- Dispatcher 对托管账本做有界预取（默认 500 条 / 5MiB，`OM_DISPATCH_PREFETCH` / `OM_DISPATCH_PREFETCH_BYTES`）。读路径先查 Broker 级 EntryCache（`OM_ENTRY_CACHE_BYTES`，默认 64MiB），miss 时走异步 `ReadEntries` 范围读；同一 topic 的多订阅共享 cache，避免重复 Bookie 读。单次范围读按剩余预取字节和 3MiB RPC 窗口收紧，避免一次拉 500 条大 entry 撑爆 Bookie / gRPC 帧；范围读失败则回退单条 `ReadEntry`。
+- Append 在 Qa 成功后 write-through EntryCache。Cache 不是耐久权威，trim/delete 后丢弃对应 ledger 键。
+- 消费热路径的 E=1 hint 读 ManagedLedger 内存中的 `e1_wait` 缓存，不再每轮 `get_index`。OPEN ledger 的 `lastEntryId` 在 writer LAC `>= 0` 且无空洞时直接用 writer 内存，跳过 OL Meta get。
 - **ackTimeout**（`OM_ACK_TIMEOUT_MS`，默认 30000；`0` 关闭）：Shared / Key_Shared 对超时未确认 entry 单条重投；Exclusive / Failover 把读头回绕到内存累计 mark，按日志顺序重投给同一消费者或当前 active。有序重投不要求新的 Flow（首次投递已扣 permits）。超时不是确认，Failover 不因处理超时切主。Shared / Key_Shared 重投时若再次 `ReadEntry` 失败，该 entry 须留在 pending，下一轮 sweep 重试；不得丢掉未确认位点。
 - Dispatcher 预取：`lastEntryId` 查询失败时停止本轮，不得把失败当成空本跳到后继。空本（`last=-1`）仅当 OL 报告 CLOSED 且 entry 0 确认不存在才允许跨本；entry 0 仍可读、或读失败但未确认不存在（quorum/传输失败）时停止本轮、不得跳过。`OPEN` / `IN_RECOVERY` 等待 Recover 或新 append。
-- OL 读走异步 `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。
+- OL 读走异步 `read_entries_async` / `read_entry_async`（与 `append_entry_async` 同路径）；禁止消费热路径 `spawn_blocking` 同步读。Consumer 连接按 `OM_CONSUME_WRITE_BATCH`（默认 32）合并 Message 帧写出。
 - Wire `Nack` → dispatcher 重投队列；mode 冲突 → `IncompatibleSubscriptionMode`。
 - DLQ：Broker 只累计并回传 `redelivery`；写 DLQ / Ack 原消息由开启了 DLQ 的 SDK 完成。详见 §5.1。
 

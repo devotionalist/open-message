@@ -4,7 +4,10 @@ use om_metadata::{fnv1a32, is_physical_partition_leaf, meta_kv, physical_partiti
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-/// Sticky RR window when batching without a key (matches SDK linger default).
+/// Sticky RR window when batching without a key, in milliseconds.
+///
+/// Matches the default produce linger so one unkeyed BatchSend stays on one
+/// partition for the linger window.
 pub const STICKY_RR_MS: u64 = 10;
 
 /// Split `tenant/ns/topic` into `(tenant, ns, leaf)`; `None` if malformed.

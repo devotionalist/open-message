@@ -25,18 +25,18 @@ This file defines: **how implementation must guarantee the four qualities**; vio
 - Meta write QPS ≪ message QPS (owner cache + cursor **batched flush**).  
 - Single OPEN ledger: **single writer**; throughput bounded by 1 Broker core + Qw journal; horizontal scale via **partition × bundle**.  
 - Append: write Qw in parallel, wait Qa; pipeline allows multiple in-flight, **LAC/Receipt released continuously**.  
-- Read: EntryCache first; forbid full Meta table scans on the hot path. Dispatcher uses bounded prefetch plus async ReadEntry so consume does not serialize one Bookie RTT per message.
+- Read: EntryCache first (write-through after Append reaches Qa); forbid full Meta table scans on the hot path. Dispatcher uses bounded prefetch plus async `ReadEntries` range reads so consume does not serialize one Bookie RTT per message.
 
 ### 1.2 Implementation must
 
 | Do | Forbid |
 |---|---|
-| Zero Meta Cas on hot path (Produce does not write Ownership) | Per-message Cas Cursor / Ownership |
+| Zero Meta Cas on hot path (Produce does not write Ownership); idempotent lookup uses the memory window; persist coalesces Cas per producer | Per-message Cas Cursor / Ownership / idempotency table |
 | Cursor batched flush: per-subscription rate limit (default 1000ms) | Sync Cas on every Ack |
 | Connection pools for Bookie/Meta; bounded queues for backpressure | Unlimited goroutines / unbounded channels |
 | Object pools used carefully on hot path (payload buffers); measure first | Premature micro-opts, fuzzy ownership |
 | Proxy Lookup **singleflight** + cache | Thundering herd on Meta at failover |
-| Batch/pipeline consistent with designed LAC semantics | Out-of-order early Receipt |
+| Batch/pipeline consistent with designed LAC semantics; default batch knobs 1000 msgs / 128 KiB / linger 10 ms; dispatcher prefetch 500 / 5 MiB; consumer queue 1000; Ack group 100 ms / 1000 msgs; packed entries delivered whole | Out-of-order early Receipt |
 
 ### 1.3 Acceptance (dev self-proof)
 

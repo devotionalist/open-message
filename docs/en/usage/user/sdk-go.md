@@ -60,6 +60,8 @@ _ = co.Close()
 _ = p.Close()
 ```
 
+A packed entry written by BatchSend is unpacked locally by the SDK; `Receive` still returns one business message. Acks are grouped by default for 100 ms or 1000 messages. See [consume.md](./consume.md).
+
 DLQ is **off by default**. Ops must create the DLQ topic first, then:
 
 ```go

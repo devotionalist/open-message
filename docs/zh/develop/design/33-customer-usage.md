@@ -71,7 +71,7 @@
 | MessageID | `(ledgerId, entryId[, batchIndex])`；BatchSend Receipt 同 entry + `batchIndex` |
 | 消息头 | 每条业务消息 = 消息头 + payload。头字段：`partitionKey`、`orderingKey`、`properties`（map）。Broker 持久化；消费 / 重投 / DLQ 原样带回。帧 `request_id` 不是消息头 |
 | 生产背压 | `maxPending`；满则阻塞或失败（SDK 可配）；BatchSend 占 **1** 槽 |
-| 客户端攒批 | `BatchSend` **默认开启**（多消息一 entry）；须显式关闭才走单条 `Send`；见 [produce](../../usage/user/produce.md) |
+| 客户端攒批 | `BatchSend` **默认开启**（linger 10ms、最多 1000 条、最多 128 KiB；多消息一 entry）；须显式关闭才走单条 `Send`；见 [produce](../../usage/user/produce.md) |
 | 分区 topic | 默认 N=1；Admin 可增 N；应用只认逻辑名（路由在 Proxy）；跨分区无全局序 |
 | 消费背压 | `Flow(permits)`；无许可不推送 |
 | 同一 Client | 可多次 Producer / Subscribe；`Message` 按 `consumerId` 交给对应 Consumer |
@@ -96,8 +96,8 @@
 3. NotOwner / Fenced：禁止同连接死磕 Send；重连原 Proxy 并恢复仍存活的 Producer / Consumer
 4. 未 Receipt：不向业务回调「成功」
 5. 幂等：显式 enable；要求稳定 producer_name + 单调 sequence_id
-6. 消费：Subscribe 后发 Flow；处理完再 Ack；Shared 用 individual
-7. 生产攒批：默认 BatchSend；仅当用户显式 DisableBatching / disable_batching 时单条 Send
+6. 消费：Subscribe 后发 Flow；SDK 拆 packed `Message`；处理完再 Ack；Shared 用 individual（packed 带 `batchIndex`）；Ack 默认合并 100ms / 1000 条
+7. 生产攒批：默认 BatchSend（linger 10ms、最多 1000 条、最多 128 KiB）；仅当用户显式 DisableBatching / disable_batching 时单条 Send
 8. 消息头：SDK Send/Receive 暴露 partitionKey / orderingKey / properties；BatchSend 每条自带消息头
 9. DLQ：默认关闭；开启则必须已有 dlqTopic + dlqSubscription，Subscribe/Producer 带 requireExisting；超限客户端写 DLQ 后 Ack 原消息
 ```

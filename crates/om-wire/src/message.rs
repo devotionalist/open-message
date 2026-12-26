@@ -181,6 +181,18 @@ pub fn pack_stored_entry(msgs: &[StoredMessage]) -> Result<Vec<u8>> {
     pack_omb2(msgs)
 }
 
+/// True when `payload` starts with packed-batch magic (`OMB1` / `OMB2`).
+///
+/// Single raw / `OMH1` entries return false. Callers use this to decide whether a
+/// consume `Message` payload must be unpacked into N business messages.
+pub fn is_packed_batch_payload(payload: &[u8]) -> bool {
+    if payload.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+    magic == crate::ENTRY_BATCH_MAGIC || magic == ENTRY_BATCH_HEADER_MAGIC
+}
+
 /// Decode a ledger entry into one or more stored messages.
 ///
 /// Steps:

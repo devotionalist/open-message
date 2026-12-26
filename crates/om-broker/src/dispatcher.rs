@@ -11,19 +11,26 @@ use crate::keys::{env as broker_env, fail};
 use crate::managed::ManagedLedger;
 use crate::metrics::BrokerMetrics;
 use crate::quota::Limiter;
-use futures::future::join_all;
 use om_metadata::{Position, Store};
-use om_wire::{
-    modes, unpack_stored_entry, MessageHeader, ENTRY_BATCH_HEADER_MAGIC, ENTRY_BATCH_MAGIC,
-};
+use om_wire::{is_packed_batch_payload, modes, unpack_stored_entry, MessageHeader};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Default prefetched ledger entries per dispatcher when `OM_DISPATCH_PREFETCH` is unset.
-const DEFAULT_DISPATCH_PREFETCH: usize = 32;
+const DEFAULT_DISPATCH_PREFETCH: usize = 500;
+/// Default prefetched payload bytes per dispatcher when `OM_DISPATCH_PREFETCH_BYTES` is unset.
+const DEFAULT_DISPATCH_PREFETCH_BYTES: usize = 5 * 1024 * 1024;
+/// First range-read window when no payload size is known yet. Keeps one Bookie
+/// `ReadEntries` from materializing hundreds of large packed entries.
+const PREFETCH_UNKNOWN_SIZE_TAKE: usize = 8;
+/// Per-range OL read timeout. Large packed entries need more than a couple of seconds.
+const PREFETCH_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stay under tonic's default 4 MiB frame so a Bookie that was not rebuilt still
+/// accepts one `ReadEntries` response.
+const PREFETCH_RANGE_RPC_BYTES: usize = 3 * 1024 * 1024;
 
 fn dispatch_prefetch_depth() -> usize {
     std::env::var(broker_env::DISPATCH_PREFETCH)
@@ -31,6 +38,39 @@ fn dispatch_prefetch_depth() -> usize {
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_DISPATCH_PREFETCH)
+}
+
+fn dispatch_prefetch_bytes() -> usize {
+    std::env::var(broker_env::DISPATCH_PREFETCH_BYTES)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_DISPATCH_PREFETCH_BYTES)
+}
+
+/// Cap one `ReadEntries` window by remaining prefetch slots and bytes.
+///
+/// Steps:
+/// 1. Start from `min(need, room_in_ledger)`, at least 1.
+/// 2. When a previous payload size is known, shrink so `take * size` fits the
+///    remaining prefetch bytes and [`PREFETCH_RANGE_RPC_BYTES`].
+/// 3. When size is unknown, cap at [`PREFETCH_UNKNOWN_SIZE_TAKE`] so the first
+///    Bookie range cannot allocate hundreds of large packed entries.
+fn prefetch_take(
+    need: usize,
+    room_in_ledger: usize,
+    remain_bytes: usize,
+    last_payload_len: usize,
+) -> usize {
+    let mut take = need.min(room_in_ledger).max(1);
+    let budget = remain_bytes.min(PREFETCH_RANGE_RPC_BYTES).max(1);
+    if last_payload_len > 0 {
+        let by_bytes = (budget / last_payload_len).max(1);
+        take = take.min(by_bytes);
+    } else {
+        take = take.min(PREFETCH_UNKNOWN_SIZE_TAKE);
+    }
+    take
 }
 
 /// Next `(ledger_id, entry_id)` to fetch after `fetch` / `started`.
@@ -51,56 +91,104 @@ fn next_fetch_ids(fetch: &Position, started: bool, ids: &[u64]) -> Option<(u64, 
     Some((fetch.ledger_id, (fetch.entry_id + 1) as u64))
 }
 
-/// One message handed to a consumer's delivery channel (wire `Message` payload).
+/// One ledger entry handed to a consumer's delivery channel (wire `Message`).
 ///
-/// For packed ledger entries (`OMB1` / `OMB2`), the dispatcher expands to N [`Delivered`]
-/// values sharing `(ledger_id, entry_id)` with distinct [`Self::batch_index`].
+/// Packed `OMB1` / `OMB2` payloads stay packed: the client unpacks. Single raw /
+/// `OMH1` entries are unpacked onto [`Self::header`] + business [`Self::payload`].
 #[derive(Clone)]
 pub struct Delivered {
     pub ledger_id: u64,
     pub entry_id: u64,
     pub payload: bytes::Bytes,
-    /// Durable message header (partitionKey / orderingKey / properties).
+    /// Durable message header (partitionKey / orderingKey / properties). Empty on packed deliveries.
     pub header: MessageHeader,
     /// How many times this entry has been redelivered (Nack / timeout). Client DLQ reads this count.
     pub redelivery: u32,
-    /// Index within a packed entry (`0..N-1`); `None` for legacy single-message entries.
+    /// Unused on the packed-delivery path; kept so older call sites can still construct a value.
     pub batch_index: Option<u32>,
+    /// Unpacked business-message count. `0` means the payload is still the stored ledger bytes.
+    pub num_messages: u32,
+    /// Already-acked batch indexes to skip on redelivery (Pulsar `ack_set`).
+    pub ack_set: Vec<u32>,
 }
 
-/// True when `payload` starts with a packed-batch ledger magic (`OMB1` / `OMB2`).
-fn is_packed_entry(payload: &[u8]) -> bool {
-    if payload.len() < 4 {
-        return false;
+/// In-memory Shared / Key_Shared ack state for one packed entry.
+#[derive(Clone, Debug, Default)]
+struct BatchAck {
+    num_messages: u32,
+    acked: HashSet<u32>,
+}
+
+impl BatchAck {
+    fn complete(&self) -> bool {
+        self.num_messages > 0 && self.acked.len() as u32 >= self.num_messages
     }
-    let magic = u32::from_be_bytes(payload[0..4].try_into().unwrap());
-    magic == ENTRY_BATCH_MAGIC || magic == ENTRY_BATCH_HEADER_MAGIC
+
+    fn ack_set(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.acked.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
 }
 
-/// Decode a ledger payload into one or more single-message [`Delivered`] values.
+/// Prepare a stored ledger payload for wire delivery (Pulsar-style packed push).
 ///
-/// Steps: [`unpack_stored_entry`]; packed N≥2 (or packed magic) get `batch_index`;
-/// a single headed/raw message keeps `batch_index` unset.
-pub(crate) fn expand_stored_delivered(
-    ledger_id: u64,
-    entry_id: u64,
-    payload: &[u8],
-    redelivery: u32,
-) -> om_wire::Result<Vec<Delivered>> {
-    let msgs = unpack_stored_entry(payload)?;
-    let packed = is_packed_entry(payload) || msgs.len() > 1;
-    Ok(msgs
-        .into_iter()
-        .enumerate()
-        .map(|(i, m)| Delivered {
-            ledger_id,
-            entry_id,
-            payload: m.payload,
-            header: m.header,
-            redelivery,
-            batch_index: if packed { Some(i as u32) } else { None },
-        })
-        .collect())
+/// Steps:
+/// 1. No-op when [`Delivered::num_messages`] is already set.
+/// 2. Packed `OMB1`/`OMB2`: keep payload bytes, set `num_messages`, leave header empty.
+/// 3. Single raw / `OMH1`: unpack onto header + business payload, `num_messages = 1`.
+///
+/// Returns unpack errors so the dispatcher can skip a corrupt entry.
+pub(crate) fn prepare_delivered(d: &mut Delivered) -> om_wire::Result<()> {
+    if d.num_messages > 0 {
+        return Ok(());
+    }
+    if is_packed_batch_payload(&d.payload) {
+        let msgs = unpack_stored_entry(&d.payload)?;
+        d.num_messages = msgs.len().max(1) as u32;
+        d.header = MessageHeader::default();
+        d.batch_index = None;
+        return Ok(());
+    }
+    let msgs = unpack_stored_entry(&d.payload)?;
+    let Some(one) = msgs.into_iter().next() else {
+        d.num_messages = 1;
+        return Ok(());
+    };
+    d.header = one.header;
+    d.payload = one.payload;
+    d.num_messages = 1;
+    d.batch_index = None;
+    Ok(())
+}
+
+/// Unacked message count charged against Flow permits (at least 1).
+fn permit_cost(d: &Delivered) -> i32 {
+    let n = d.num_messages.max(1);
+    let skipped = d.ack_set.len() as u32;
+    n.saturating_sub(skipped).max(1) as i32
+}
+
+/// Key_Shared routing hash for one delivery.
+///
+/// Packed entries hash the first sub-message sticky key (else its payload). Singles
+/// hash [`Delivered::header`] sticky key, else the business payload.
+fn route_hash_for(d: &Delivered) -> u32 {
+    if d.num_messages > 1 {
+        if let Ok(msgs) = unpack_stored_entry(&d.payload) {
+            if let Some(first) = msgs.first() {
+                if let Some(k) = first.header.sticky_key() {
+                    return fnv1a32(k);
+                }
+                return fnv1a32(&first.payload);
+            }
+        }
+    }
+    if let Some(k) = d.header.sticky_key() {
+        fnv1a32(k)
+    } else {
+        fnv1a32(&d.payload)
+    }
 }
 
 /// Default unacked ack timeout for every subscribe mode (design 18); `0` via env disables.
@@ -149,6 +237,8 @@ struct DispState {
     rr: usize,
     /// Unacked individual entries for Shared / Key_Shared → delivery instant (ackTimeout).
     pending: HashMap<(u64, u64), Instant>,
+    /// Packed-entry batch-index acks until every index is confirmed.
+    batch_acks: HashMap<(u64, u64), BatchAck>,
     /// Authoritative redelivery count per `(ledger, entry)` until ack (design 18 §5.1).
     redelivery_counts: HashMap<(u64, u64), u32>,
     /// In-memory cumulative mark for Exclusive / Failover (may lead durable CursorStore).
@@ -165,16 +255,20 @@ struct DispState {
     fetch_started: bool,
     /// Prefetched ledger entries not yet handed to a consumer (FIFO).
     prefetch: std::collections::VecDeque<Delivered>,
+    /// Sum of [`Delivered::payload`] lengths currently in [`Self::prefetch`].
+    prefetch_bytes: usize,
+    /// Last packed payload length seen on this subscription; 0 until the first read.
+    /// Kept after prefetch drains so the next range window can size by bytes.
+    last_payload_len: usize,
     /// Nack / ackTimeout redelivery queue (front first).
     redelivery: std::collections::VecDeque<Delivered>,
-    /// Remaining sub-messages from a packed entry already advanced past `read_head`.
+    /// Unused after packed whole-entry delivery; kept so older test inits compile.
     batch_tail: std::collections::VecDeque<Delivered>,
 }
 
 /// Where a [`Delivered`] came from inside [`Dispatcher::dispatch_one`].
 enum DispatchSrc {
     Redelivery,
-    BatchTail,
     Ledger,
 }
 
@@ -191,29 +285,15 @@ impl DispState {
         self.cons.get(idx).cloned()
     }
 
-    /// Put an undelivered message back on the right queue.
+    /// Put an undelivered entry back on the right queue.
     ///
     /// Steps:
-    /// 1. Redelivery / batch_tail → push_front onto that queue.
-    /// 2. Ledger-sourced: push onto redelivery, then move any sibling `batch_tail`
-    ///    items for the same `(ledger, entry)` onto redelivery (preserve pack order).
+    /// 1. Redelivery-sourced: push_front onto `redelivery`.
+    /// 2. Ledger-sourced: push_front onto `redelivery` so a failed handoff cannot
+    ///    re-read the same entry after `read_head` advanced.
     fn requeue_undelivered(&mut self, src: DispatchSrc, d: Delivered) {
         match src {
-            DispatchSrc::Redelivery => self.redelivery.push_front(d),
-            DispatchSrc::BatchTail => self.batch_tail.push_front(d),
-            DispatchSrc::Ledger => {
-                let lid = d.ledger_id;
-                let eid = d.entry_id;
-                self.redelivery.push_front(d);
-                while let Some(t) = self.batch_tail.pop_front() {
-                    if t.ledger_id == lid && t.entry_id == eid {
-                        self.redelivery.push_back(t);
-                    } else {
-                        self.batch_tail.push_front(t);
-                        break;
-                    }
-                }
-            }
+            DispatchSrc::Redelivery | DispatchSrc::Ledger => self.redelivery.push_front(d),
         }
     }
 
@@ -258,6 +338,8 @@ pub struct Dispatcher {
     ack_timeout: Option<Duration>,
     /// Max ledger entries held in the prefetch queue (pipeline depth).
     prefetch_depth: usize,
+    /// Max payload bytes held in the prefetch queue.
+    prefetch_byte_limit: usize,
     metrics: Arc<BrokerMetrics>,
     /// Namespace TTL / ack flush binding; unset in unit tests.
     ttl: Mutex<Option<TtlBind>>,
@@ -307,6 +389,7 @@ impl Dispatcher {
                 active: 0,
                 rr: 0,
                 pending: HashMap::new(),
+                batch_acks: HashMap::new(),
                 redelivery_counts: HashMap::new(),
                 mark_delete: empty.clone(),
                 ordered_unacked_since: None,
@@ -316,6 +399,8 @@ impl Dispatcher {
                 fetch_head: empty,
                 fetch_started: false,
                 prefetch: std::collections::VecDeque::new(),
+                prefetch_bytes: 0,
+                last_payload_len: 0,
                 redelivery: std::collections::VecDeque::new(),
                 batch_tail: std::collections::VecDeque::new(),
             }),
@@ -323,6 +408,7 @@ impl Dispatcher {
             stopped: std::sync::atomic::AtomicBool::new(false),
             ack_timeout,
             prefetch_depth: dispatch_prefetch_depth(),
+            prefetch_byte_limit: dispatch_prefetch_bytes(),
             ttl: Mutex::new(None),
         });
         let d2 = Arc::clone(&d);
@@ -389,6 +475,7 @@ impl Dispatcher {
         st.ordered_unacked_since = None;
         st.ordered_redeliver_until = None;
         st.prefetch.clear();
+        st.prefetch_bytes = 0;
         drop(st);
         self.notify.notify_one();
     }
@@ -569,18 +656,62 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Clear a pending individual entry in memory after the client acks it.
+    /// Purpose: Record a Shared / Key_Shared individual ack and report whether the entry is fully acked.
     ///
     /// Steps:
-    /// 1. Under the state lock, remove `(ledger_id, entry_id)` from `pending`.
-    /// 2. Durable Meta write is **not** done here — caller enqueues [`CursorFlusher`].
+    /// 1. Under the state lock, look up packed `batch_acks` for `(ledger, entry)`.
+    /// 2. If `batch_index` is set and the entry is packed, mark that index; return false until every index is acked.
+    /// 3. If `ack_set` is non-empty, mark those indexes the same way.
+    /// 4. When the entry is complete (or was a single / whole-entry ack), drop pending, batch state, and redelivery count.
+    /// 5. Durable Meta write is **not** done here — caller enqueues [`CursorFlusher`] only on a true return.
     ///
     /// Hot path: memory only so Shared ack QPS does not become Meta QPS.
-    pub fn ack_individual_pending(&self, pos: Position) {
+    /// Missing `batch_index` on a packed entry acks the **whole** entry (legacy clients).
+    pub fn ack_individual_pending(
+        &self,
+        pos: Position,
+        batch_index: Option<u32>,
+        ack_set: &[u32],
+    ) -> bool {
         let mut st = self.state.lock();
         let key = (pos.ledger_id, pos.entry_id as u64);
+        if let Some(batch) = st.batch_acks.get_mut(&key) {
+            if batch.num_messages > 1 {
+                if !ack_set.is_empty() {
+                    for &i in ack_set {
+                        if i < batch.num_messages {
+                            batch.acked.insert(i);
+                        }
+                    }
+                } else if let Some(i) = batch_index {
+                    if i < batch.num_messages {
+                        batch.acked.insert(i);
+                    }
+                } else {
+                    // Whole-entry ack (no batchIndex): treat every index as confirmed.
+                    batch.acked = (0..batch.num_messages).collect();
+                }
+                if !batch.complete() {
+                    return false;
+                }
+            }
+        }
+        st.batch_acks.remove(&key);
         st.pending.remove(&key);
         st.redelivery_counts.remove(&key);
+        true
+    }
+
+    /// Purpose: Copy already-acked batch indexes for a pending packed entry.
+    ///
+    /// Used when redelivering so the client can skip indexes the application already acked.
+    pub fn batch_ack_set(&self, ledger_id: u64, entry_id: u64) -> Vec<u32> {
+        self.state
+            .lock()
+            .batch_acks
+            .get(&(ledger_id, entry_id))
+            .map(BatchAck::ack_set)
+            .unwrap_or_default()
     }
 
     /// Purpose: Drop Shared pending for a nacked entry without clearing its redelivery count.
@@ -592,6 +723,7 @@ impl Dispatcher {
             .lock()
             .pending
             .remove(&(pos.ledger_id, pos.entry_id as u64));
+        // Keep `batch_acks` so the redelivery Message can attach `ackSet`.
     }
 
     /// Purpose: Clear Shared/Key_Shared pending entries up to a cumulative ack position.
@@ -607,6 +739,7 @@ impl Dispatcher {
         let mut st = self.state.lock();
         retain_pending_after_cumulative(&mut st.pending, &pos);
         retain_counts_after_cumulative(&mut st.redelivery_counts, &pos);
+        retain_batch_acks_after_cumulative(&mut st.batch_acks, &pos);
     }
 
     /// Purpose: Record an Exclusive / Failover cumulative ack so timeout rewind uses the new mark.
@@ -700,19 +833,23 @@ impl Dispatcher {
                     true
                 }
             });
+            // Keep batch_acks so redelivery can attach ackSet for already-acked indexes.
             out
         };
         for (lid, eid) in expired {
             match self.ml.read_entry(lid, eid).await {
                 Ok(payload) => {
                     let prev = self.redelivery_count(lid, eid).unwrap_or(0);
+                    let ack_set = self.batch_ack_set(lid, eid);
                     self.nack_redeliver(Delivered {
                         ledger_id: lid,
                         entry_id: eid,
-                        payload: bytes::Bytes::from(payload),
+                        payload,
                         header: MessageHeader::default(),
                         redelivery: prev,
                         batch_index: None,
+                        num_messages: 0,
+                        ack_set,
                     });
                 }
                 Err(e) => {
@@ -757,19 +894,18 @@ impl Dispatcher {
         self.notify.notify_one();
     }
 
-    /// Purpose: Deliver at most one message (redelivery, batch tail, or ledger) to a consumer.
+    /// Purpose: Deliver at most one ledger entry (redelivery or ledger) to a consumer.
     ///
     /// Steps:
     /// 1. Under lock, ensure consumers exist and at least one has permits, unless an
     ///    Exclusive / Failover ackTimeout replay is in progress (original delivery
     ///    already consumed those permits).
-    /// 2. Prefer nack redelivery, then packed-entry `batch_tail`, else pop a prefetched ledger entry
-    ///    (filling the prefetch window first when empty).
-    /// 3. If ledger/redelivery payload is packed or headed, expand: deliver first, queue rest on `batch_tail`.
-    /// 4. Advance `read_head` when taking a new ledger entry (before draining `batch_tail`).
-    /// 5. Pick consumer (Key_Shared hashes `orderingKey`, else `partitionKey`, else payload); decrement permit
-    ///    except for an ordered timeout replay of an already-delivered entry.
-    /// 6. Shared pending stays keyed by `(ledger, entry)` for the whole packed entry.
+    /// 2. Prefer nack redelivery, else pop a prefetched ledger entry (filling prefetch when empty).
+    /// 3. [`prepare_delivered`]: packed `OMB1`/`OMB2` stay packed; singles unpack onto header + payload.
+    /// 4. Advance `read_head` when taking a new ledger entry.
+    /// 5. Pick consumer (Key_Shared hashes first sub-message key, else payload); decrement permits by
+    ///    unpacked count except for an ordered timeout replay of an already-delivered entry.
+    /// 6. Shared pending stays keyed by `(ledger, entry)`; packed entries also open [`BatchAck`].
     /// 7. `send().await` [`Delivered`] (backpressure; no spawn).
     async fn dispatch_one(&self) -> bool {
         {
@@ -794,7 +930,7 @@ impl Dispatcher {
             }
         }
 
-        // Source: redelivery → batch_tail → ledger read.
+        // Source: redelivery → ledger read. Packed entries are not split onto batch_tail.
         let (mut d, src) = if let Some(d) = {
             let mut st = self.state.lock();
             st.redelivery.pop_front()
@@ -802,24 +938,31 @@ impl Dispatcher {
             (d, DispatchSrc::Redelivery)
         } else if let Some(d) = {
             let mut st = self.state.lock();
-            st.batch_tail.pop_front()
-        } {
-            (d, DispatchSrc::BatchTail)
-        } else if let Some(d) = {
-            let mut st = self.state.lock();
-            st.prefetch.pop_front()
+            let d = st.prefetch.pop_front();
+            if let Some(ref got) = d {
+                st.prefetch_bytes = st.prefetch_bytes.saturating_sub(got.payload.len());
+            }
+            d
         } {
             (d, DispatchSrc::Ledger)
         } else {
             self.fill_prefetch().await;
-            let Some(d) = self.state.lock().prefetch.pop_front() else {
+            let d = {
+                let mut st = self.state.lock();
+                let d = st.prefetch.pop_front();
+                if let Some(ref got) = d {
+                    st.prefetch_bytes = st.prefetch_bytes.saturating_sub(got.payload.len());
+                }
+                d
+            };
+            let Some(d) = d else {
                 return false;
             };
             (d, DispatchSrc::Ledger)
         };
 
         // Namespace TTL: skip delivery and force-ack when every message in the entry is expired.
-        if !matches!(src, DispatchSrc::BatchTail) && self.skip_expired(&d).await {
+        if self.skip_expired(&d).await {
             if matches!(src, DispatchSrc::Ledger) {
                 let mut st = self.state.lock();
                 st.read_head = Position {
@@ -832,37 +975,25 @@ impl Dispatcher {
             return true;
         }
 
-        // Expand packed / headed ledger payloads once (batch_tail items are already single msgs).
-        if !matches!(src, DispatchSrc::BatchTail) {
-            match expand_stored_delivered(d.ledger_id, d.entry_id, &d.payload, d.redelivery) {
-                Ok(mut msgs) if !msgs.is_empty() => {
-                    d = msgs.remove(0);
-                    if !msgs.is_empty() {
-                        let mut st = self.state.lock();
-                        for r in msgs.into_iter().rev() {
-                            st.batch_tail.push_front(r);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        ledger_id = d.ledger_id,
-                        entry_id = d.entry_id,
-                        error = %e,
-                        "packed entry unpack failed; skip"
-                    );
-                    if matches!(src, DispatchSrc::Ledger) {
-                        let mut st = self.state.lock();
-                        st.read_head = Position {
-                            ledger_id: d.ledger_id,
-                            entry_id: d.entry_id as i64,
-                        };
-                        st.read_started = true;
-                    }
-                    return true;
-                }
+        if d.ack_set.is_empty() {
+            d.ack_set = self.batch_ack_set(d.ledger_id, d.entry_id);
+        }
+        if let Err(e) = prepare_delivered(&mut d) {
+            tracing::warn!(
+                ledger_id = d.ledger_id,
+                entry_id = d.entry_id,
+                error = %e,
+                "packed entry unpack failed; skip"
+            );
+            if matches!(src, DispatchSrc::Ledger) {
+                let mut st = self.state.lock();
+                st.read_head = Position {
+                    ledger_id: d.ledger_id,
+                    entry_id: d.entry_id as i64,
+                };
+                st.read_started = true;
             }
+            return true;
         }
 
         let lid = d.ledger_id;
@@ -878,11 +1009,7 @@ impl Dispatcher {
             };
             st.read_started = true;
         }
-        let route_hash = if let Some(k) = d.header.sticky_key() {
-            fnv1a32(k)
-        } else {
-            fnv1a32(&d.payload)
-        };
+        let route_hash = route_hash_for(&d);
 
         let tx = {
             let mut st = self.state.lock();
@@ -906,7 +1033,7 @@ impl Dispatcher {
                     return false;
                 }
                 if !replay_delivery {
-                    g.permits -= 1;
+                    g.permits -= permit_cost(&d);
                 }
                 g.started = true;
                 if let Some(c) = st.redelivery_counts.get(&(lid, eid)).copied() {
@@ -931,6 +1058,12 @@ impl Dispatcher {
                 note_ordered_delivery(&mut st, lid, eid, d.batch_index, &mut d);
             } else {
                 st.pending.insert((lid, eid), Instant::now());
+                if d.num_messages > 1 {
+                    st.batch_acks.entry((lid, eid)).or_insert_with(|| BatchAck {
+                        num_messages: d.num_messages,
+                        acked: d.ack_set.iter().copied().collect(),
+                    });
+                }
             }
             tx
         };
@@ -950,22 +1083,31 @@ impl Dispatcher {
     /// 3. Cap the window by LAC / last entry id so we never ReadEntry past the confirmed tail.
     ///    Empty (`last < 0`) ledgers roll only when OL reports CLOSED, a successor exists,
     ///    and entry 0 is confirmed absent. A readable entry 0 stops this fill.
-    /// 4. `join_all` [`ManagedLedger::read_entry`] for that window (async bookie reads).
-    /// 5. Push successes in entry order and advance `fetch_head`. Stop at the first miss.
+    /// 4. [`ManagedLedger::read_entries`] for that window (cache + async Bookie range read).
+    ///    Window size uses the last packed payload length even after prefetch drains.
+    ///    If a multi-entry window returns empty or errors while `eid` is still `<= last`,
+    ///    retry a one-entry read before giving up.
+    /// 5. Push successes in entry order and advance `fetch_head`. Stop at the first miss
+    ///    or when [`Self::prefetch_byte_limit`] is reached.
     /// 6. When the fetch cursor is past LAC, roll only if a successor ledger exists; otherwise wait.
     ///
     /// Does not deliver to consumers; [`Self::dispatch_one`] pops the queue. Prefetch may run
     /// with zero permits so Flow credit can be served from memory. No-op when no consumer is attached.
     async fn fill_prefetch(&self) {
         loop {
-            let (started, fetch, have) = {
+            let (started, fetch, have, have_bytes) = {
                 let st = self.state.lock();
                 if st.is_empty() {
                     return;
                 }
-                (st.fetch_started, st.fetch_head.clone(), st.prefetch.len())
+                (
+                    st.fetch_started,
+                    st.fetch_head.clone(),
+                    st.prefetch.len(),
+                    st.prefetch_bytes,
+                )
             };
-            if have >= self.prefetch_depth {
+            if have >= self.prefetch_depth || have_bytes >= self.prefetch_byte_limit {
                 return;
             }
             let need = self.prefetch_depth - have;
@@ -1076,54 +1218,107 @@ impl Dispatcher {
                 return;
             }
             let room_in_ledger = (last as u64).saturating_sub(eid).saturating_add(1) as usize;
-            let take = need.min(room_in_ledger).max(1);
-            let mut batch = Vec::with_capacity(take);
-            for i in 0..take {
-                batch.push((lid, eid + i as u64));
-            }
-            let reads = batch.iter().map(|&(l, e)| {
-                let ml = Arc::clone(&self.ml);
-                let metrics = Arc::clone(&self.metrics);
-                async move {
-                    let started = Instant::now();
-                    let res = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        ml.read_entry(l, e),
-                    )
+            let (remain_bytes, last_payload_len) = {
+                let st = self.state.lock();
+                (
+                    self.prefetch_byte_limit.saturating_sub(st.prefetch_bytes),
+                    st.last_payload_len,
+                )
+            };
+            let mut take =
+                prefetch_take(need, room_in_ledger, remain_bytes.max(1), last_payload_len);
+            let started = Instant::now();
+            let mut range =
+                tokio::time::timeout(PREFETCH_READ_TIMEOUT, self.ml.read_entries(lid, eid, take))
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("read timeout")));
-                    metrics.observe_consume_read(started.elapsed());
-                    if res.is_err() {
-                        metrics.consume_read_error();
-                    }
-                    (l, e, res)
-                }
-            });
-            let results = join_all(reads).await;
+            // A multi-entry window can fail or return empty while the first id is
+            // still readable; retry one entry so consume does not stall at the
+            // unknown-size cap.
+            let window_missed = take > 1
+                && match &range {
+                    Ok(entries) => entries.is_empty(),
+                    Err(_) => true,
+                };
+            if window_missed {
+                tracing::warn!(
+                    ledger_id = lid,
+                    entry_id = eid,
+                    take,
+                    last,
+                    error = range.as_ref().err().map(|e| e.to_string()),
+                    empty = matches!(&range, Ok(entries) if entries.is_empty()),
+                    "prefetch window missed; retrying one entry"
+                );
+                take = 1;
+                range = tokio::time::timeout(
+                    PREFETCH_READ_TIMEOUT,
+                    self.ml.read_entries(lid, eid, take),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("read timeout")));
+            }
+            self.metrics.observe_consume_read(started.elapsed());
+            if range.is_err() {
+                self.metrics.consume_read_error();
+            }
             let mut progressed = false;
-            for (lid, eid, res) in results {
-                match res {
-                    Ok(payload) => {
+            match range {
+                Ok(entries) => {
+                    if entries.is_empty() {
+                        tracing::warn!(
+                            ledger_id = lid,
+                            entry_id = eid,
+                            take,
+                            last,
+                            "prefetch read returned no entries at or before LAC"
+                        );
+                    }
+                    let mut expect = eid;
+                    for (got_id, payload) in entries {
+                        if got_id != expect {
+                            break;
+                        }
+                        let nbytes = payload.len();
                         let mut st = self.state.lock();
+                        if st.prefetch.len() >= self.prefetch_depth
+                            || (st.prefetch_bytes > 0
+                                && st.prefetch_bytes.saturating_add(nbytes)
+                                    > self.prefetch_byte_limit)
+                        {
+                            break;
+                        }
+                        st.prefetch_bytes = st.prefetch_bytes.saturating_add(nbytes);
+                        st.last_payload_len = nbytes;
                         st.prefetch.push_back(Delivered {
                             ledger_id: lid,
-                            entry_id: eid,
-                            payload: bytes::Bytes::from(payload),
+                            entry_id: got_id,
+                            payload,
                             header: MessageHeader::default(),
                             redelivery: 0,
                             batch_index: None,
+                            num_messages: 0,
+                            ack_set: Vec::new(),
                         });
                         st.fetch_head = Position {
                             ledger_id: lid,
-                            entry_id: eid as i64,
+                            entry_id: got_id as i64,
                         };
                         st.fetch_started = true;
                         progressed = true;
+                        expect = expect.saturating_add(1);
                     }
-                    Err(_) => {
-                        // Confirmed range miss: retry on the next tick; do not skip or roll.
-                        break;
-                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        ledger_id = lid,
+                        entry_id = eid,
+                        take,
+                        last,
+                        error = %e,
+                        "prefetch read failed; will retry"
+                    );
+                    // Confirmed range miss: retry on the next tick; do not skip or roll.
                 }
             }
             if !progressed {
@@ -1269,15 +1464,12 @@ fn ordered_has_unacked(st: &DispState) -> bool {
     st.read_started && om_metadata::position_after(&st.read_head, &st.mark_delete)
 }
 
-/// True while Exclusive / Failover still has timeout-replay entries (or packed tail) to send.
+/// True while Exclusive / Failover still has timeout-replay entries to send.
 fn ordered_replay_open(st: &DispState) -> bool {
     let Some(until) = st.ordered_redeliver_until.as_ref() else {
         return false;
     };
-    !st.batch_tail.is_empty()
-        || !st.read_started
-        || om_metadata::position_after(until, &st.read_head)
-        || st.read_head == *until
+    !st.read_started || om_metadata::position_after(until, &st.read_head) || st.read_head == *until
 }
 
 /// True when `(lid, eid)` is inside the current ordered timeout replay window.
@@ -1293,15 +1485,10 @@ fn ordered_entry_in_replay(st: &DispState, lid: u64, eid: u64) -> bool {
 }
 
 /// Purpose: Drop the ordered replay ceiling once the previous `read_head` has been fully delivered.
-///
-/// Packed entries keep the ceiling until [`DispState::batch_tail`] no longer holds that entry.
 fn finish_ordered_replay_if_done(st: &mut DispState) {
     let Some(until) = st.ordered_redeliver_until.as_ref() else {
         return;
     };
-    if !st.batch_tail.is_empty() {
-        return;
-    }
     if st.read_started && !om_metadata::position_after(until, &st.read_head) {
         st.ordered_redeliver_until = None;
     }
@@ -1366,14 +1553,29 @@ fn rewind_ordered_unacked(st: &mut DispState) {
     st.fetch_head = st.mark_delete.clone();
     st.fetch_started = true;
     st.prefetch.clear();
+    st.prefetch_bytes = 0;
     st.batch_tail.clear();
     st.redelivery.clear();
+    st.batch_acks.clear();
     st.ordered_unacked_since = None;
 }
 
 /// Keep only pending entries strictly after `pos` (ledger then entry order).
 fn retain_pending_after_cumulative(pending: &mut HashMap<(u64, u64), Instant>, pos: &Position) {
     pending.retain(|&(lid, eid), _| {
+        om_metadata::position_after(
+            &Position {
+                ledger_id: lid,
+                entry_id: eid as i64,
+            },
+            pos,
+        )
+    });
+}
+
+/// Drop packed-entry batch ack state at or before `pos` after a cumulative ack.
+fn retain_batch_acks_after_cumulative(acks: &mut HashMap<(u64, u64), BatchAck>, pos: &Position) {
+    acks.retain(|&(lid, eid), _| {
         om_metadata::position_after(
             &Position {
                 ledger_id: lid,
@@ -1556,6 +1758,7 @@ mod tests {
             active: 0,
             rr: 0,
             pending: HashMap::new(),
+            batch_acks: HashMap::new(),
             redelivery_counts: HashMap::new(),
             mark_delete: Position {
                 ledger_id: 7,
@@ -1574,6 +1777,8 @@ mod tests {
             },
             fetch_started: true,
             prefetch: std::collections::VecDeque::new(),
+            prefetch_bytes: 0,
+            last_payload_len: 0,
             redelivery: std::collections::VecDeque::new(),
             batch_tail: std::collections::VecDeque::new(),
         };
@@ -1596,6 +1801,7 @@ mod tests {
             active: 0,
             rr: 0,
             pending: HashMap::new(),
+            batch_acks: HashMap::new(),
             redelivery_counts: HashMap::new(),
             mark_delete: Position {
                 ledger_id: 3,
@@ -1617,6 +1823,8 @@ mod tests {
             },
             fetch_started: true,
             prefetch: std::collections::VecDeque::new(),
+            prefetch_bytes: 0,
+            last_payload_len: 0,
             redelivery: std::collections::VecDeque::new(),
             batch_tail: std::collections::VecDeque::new(),
         };
@@ -1627,6 +1835,8 @@ mod tests {
             header: MessageHeader::default(),
             redelivery: 0,
             batch_index: Some(0),
+            num_messages: 1,
+            ack_set: Vec::new(),
         };
         note_ordered_delivery(&mut st, 3, 1, Some(0), &mut first);
         assert_eq!(first.redelivery, 1);
@@ -1641,6 +1851,8 @@ mod tests {
             header: MessageHeader::default(),
             redelivery: 0,
             batch_index: None,
+            num_messages: 1,
+            ack_set: Vec::new(),
         };
         note_ordered_delivery(&mut st, 3, 2, None, &mut last);
         assert_eq!(last.redelivery, 1);
@@ -1654,13 +1866,14 @@ mod tests {
     }
 
     #[test]
-    fn ordered_replay_stays_open_for_packed_tail() {
+    fn ordered_replay_finishes_after_packed_entry() {
         let mut st = DispState {
             mode: modes::EXCLUSIVE.into(),
             cons: vec![],
             active: 0,
             rr: 0,
             pending: HashMap::new(),
+            batch_acks: HashMap::new(),
             redelivery_counts: HashMap::new(),
             mark_delete: Position {
                 ledger_id: 3,
@@ -1682,6 +1895,8 @@ mod tests {
             },
             fetch_started: true,
             prefetch: std::collections::VecDeque::new(),
+            prefetch_bytes: 0,
+            last_payload_len: 0,
             redelivery: std::collections::VecDeque::new(),
             batch_tail: std::collections::VecDeque::from([Delivered {
                 ledger_id: 3,
@@ -1690,13 +1905,72 @@ mod tests {
                 header: MessageHeader::default(),
                 redelivery: 1,
                 batch_index: Some(1),
+                num_messages: 1,
+                ack_set: Vec::new(),
             }]),
         };
-        finish_ordered_replay_if_done(&mut st);
-        assert!(ordered_replay_open(&st));
-        assert!(ordered_entry_in_replay(&st, 3, 1));
-        st.batch_tail.clear();
+        // Packed whole-entry delivery: replay ends once read_head reaches the ceiling.
         finish_ordered_replay_if_done(&mut st);
         assert!(st.ordered_redeliver_until.is_none());
+        assert!(!ordered_replay_open(&st));
+    }
+
+    #[test]
+    fn prepare_delivered_keeps_packed_payload() {
+        let packed = om_wire::pack_stored_entry(&[
+            om_wire::StoredMessage {
+                header: MessageHeader::default(),
+                payload: bytes::Bytes::from_static(b"a"),
+            },
+            om_wire::StoredMessage {
+                header: MessageHeader::default(),
+                payload: bytes::Bytes::from_static(b"b"),
+            },
+        ])
+        .unwrap();
+        let mut d = Delivered {
+            ledger_id: 1,
+            entry_id: 2,
+            payload: packed.clone().into(),
+            header: MessageHeader::default(),
+            redelivery: 0,
+            batch_index: None,
+            num_messages: 0,
+            ack_set: Vec::new(),
+        };
+        prepare_delivered(&mut d).unwrap();
+        assert_eq!(d.num_messages, 2);
+        assert_eq!(d.payload.as_ref(), packed.as_slice());
+        assert!(d.header.is_empty());
+        assert_eq!(permit_cost(&d), 2);
+        d.ack_set = vec![0];
+        assert_eq!(permit_cost(&d), 1);
+    }
+
+    #[test]
+    fn prepare_delivered_unpacks_single_raw() {
+        let mut d = Delivered {
+            ledger_id: 1,
+            entry_id: 3,
+            payload: bytes::Bytes::from_static(b"hello"),
+            header: MessageHeader::default(),
+            redelivery: 0,
+            batch_index: None,
+            num_messages: 0,
+            ack_set: Vec::new(),
+        };
+        prepare_delivered(&mut d).unwrap();
+        assert_eq!(d.num_messages, 1);
+        assert_eq!(d.payload.as_ref(), b"hello");
+        assert_eq!(permit_cost(&d), 1);
+    }
+
+    #[test]
+    fn prefetch_take_caps_unknown_and_byte_budget() {
+        assert_eq!(prefetch_take(500, 500, 5 * 1024 * 1024, 0), 8);
+        // 128 KiB packed entries: 3 MiB RPC budget → 24 entries.
+        assert_eq!(prefetch_take(500, 500, 5 * 1024 * 1024, 128 * 1024), 24);
+        assert_eq!(prefetch_take(3, 10, 5 * 1024 * 1024, 128 * 1024), 3);
+        assert_eq!(prefetch_take(500, 2, 5 * 1024 * 1024, 0), 2);
     }
 }

@@ -142,7 +142,7 @@
 | R1 | Fence+Recover | 全局同一 lastEntryId | OL 算法权威 | Broker 猜 Bookie 本地尾 |
 | L1 | 滚本 | 跨系统非原子可补偿；Create/Close 不堵新写入 | 预创建后继 → 挂 Index 切写 → 旧本排空 Close | 先 Close 再切写；关本后才 Create；跨 OM+OL 单 CAS |
 | PX | Proxy 路径 | 用户无感入口 | 缓存 Lookup+转发 | 业务枚举 Broker |
-| ID | 幂等 | 重试不重复（分阶段） | seq 去重；M3 进 Meta | 默认宣称 exactly-once |
+| ID | 幂等 | 重试不重复（分阶段） | seq 去重；热路径内存窗口；M3 按 producer 合并 Cas 进 Meta | 默认宣称 exactly-once；每条 Send 同步 get+Cas |
 | WS | Promote | 缩窗口仍单主 | 早探测+CAS+Fence | 等满 TTL 或跳 Fence |
 | OR | MarkOrphan | 防盘泄漏且不误删 | 显式标记+grace | 抽样 Index 就删 |
 | OF | Offload | 热路径不写对象存储 | CLOSED 后卸；location 在 OL | 主写对象存储 |
@@ -165,9 +165,9 @@
 ### 8.1 BatchSend（客户端攒批 → 多消息一 entry）
 
 1. **问题**：每条 `Send` 一帧时 header/调度开销大；Kafka 用 client batch 抬吞吐；OM 仅靠 pipeline + journal 组提交时消息 QPS 仍受 Bookie Append 次数限制。  
-2. **选型**：`BatchSend` → N 条进 **一个** entry（`OMB1` payload），一次 Append，Receipt 带 `batchIndex`，消费拆包（对齐 Kafka linger「一次写扛 N 条」）。  
-3. **放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨）；OL 层 batch `AddEntry` RPC（仍 N 次 journal 应用，收益远小于 entry 打包）。  
-4. **代价与风险**：消费须拆 `batchIndex`；失败整 entry 重试；Key_Shared 本阶段按整 entry / 首条子消息哈希（未做 KEY_BASED 分条）；幂等混合命中 → `InvalidFrame`。  
+2. **选型**：`BatchSend` → N 条进 **一个** entry（`OMB1` payload），一次 Append，Receipt 带 `batchIndex`。消费对齐 Pulsar：Broker 整批投递 packed entry，客户端拆包；Ack 合并并带 `batchIndex`。  
+3. **放弃**：BatchSend → N×Append（实测消息 QPS 几乎不涨）；OL 层 batch `AddEntry` RPC（仍 N 次 journal 应用，收益远小于 entry 打包）；Broker 把 packed entry 拆成 N 条 `Message` 再逐条下发（线上帧数回到消息条数）。  
+4. **代价与风险**：客户端必须拆包并按 `batchIndex` Ack；失败整 entry 重试；Key_Shared 本阶段按整 entry / 首条子消息哈希（未做 KEY_BASED 分条）；幂等混合命中 → `InvalidFrame`。部分 batch Ack 只在 Broker 内存，崩溃后整 entry 至少一次重投。默认 linger **10ms**（满 1000 条或 128 KiB 提前刷出），用略增的单条延迟换更满的 BatchSend。  
 5. **验收**：`omstress` `OM_BATCH_*`；同 lid/eid + `batchIndex`；`OM_CONSUME=1` 条数对齐；见 21 / produce。
 
 ### 8.2 消息头与 properties（打标全链路透传）
@@ -270,11 +270,11 @@ Oxia 分片第一条记录的 `version_id` 可以为 `0`。适配层对外使用
 
 ### 8.12 shared-log compact 后重载内存槽
 
-1. **问题**：`shared-log` Delete 会把仍存活的 entry 改写到新 log 并删掉旧文件。若内存槽仍指向旧 `(log_id, offset)`，读剩余 ledger 得到 `ENOENT`，Recover 失败，账本停在 `IN_RECOVERY`，消费少条。权威在 [19](./19-open-ledger-integration.md)。  
-2. **选型**：compact 之后，同一进程从 RocksDB 重载剩余 ledger 的磁盘坐标。  
+1. **问题**：`shared-log` Delete 会把仍存活的 entry 改写到新 log。若先删旧文件或内存槽仍指向旧 `(log_id, offset)`，读剩余 ledger 得到 `ENOENT`，Recover 失败，账本停在 `IN_RECOVERY`，消费少条。权威在 [19](./19-open-ledger-integration.md)。  
+2. **选型**：compact 改写期间保留旧 log；同一进程从 RocksDB 重载剩余 ledger 的磁盘坐标后，再删旧文件。Add 落盘坐标与 compact 互斥，避免槽写回过期 `(log_id, offset)`。  
 3. **放弃**：每次读都去 RocksDB；compact 后强制重启 Bookie；把 `ENOENT` 当成空本继续消费。  
-4. **代价**：Delete 路径多一次 Rocks 扫描与槽替换；compact 期间短暂互斥。  
-5. **验收**：同一进程 Delete 一本后立刻读另一本已有 entry 成功，无需 reopen。
+4. **代价**：Delete 路径多一次 Rocks 扫描与槽替换；unlink 前短暂挡住新的 positioned read。  
+5. **验收**：同一进程 Delete 一本后立刻读另一本已有 entry 成功，无需 reopen；并发读在 Delete compact 期间仍成功。
 
 ### 8.13 lastEntryId 失败不得当成空本
 

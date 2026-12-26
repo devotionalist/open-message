@@ -65,7 +65,7 @@ Impl convention: **Header Protobuf is self-describing**; `header_len` covers all
 | BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id; each `messages[]` item carries its own header + `payloadLen`; `results[]` | N bodies concatenated in order |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest; optional `requireExisting` | — |
 | Flow | C→B | consumer_id, permits | — |
-| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?; **echo** message header `partitionKey` / `orderingKey` / `properties` | message body |
+| Message | B→C | consumer_id, ledger_id, entry_id, redelivery; packed entries also carry `numMessages` and optional `ackSet`; singles echo the message header | single: business body; packed: ledger `OMB1`/`OMB2` bytes |
 | Ack / AckResponse | C↔B | cumulative or individual positions | — |
 | Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | Redelivery queue; Broker does **not** write DLQ |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | Reply CloseProducerSuccess / CloseConsumerSuccess; missing id still succeeds (idempotent) |
@@ -140,7 +140,9 @@ BatchSendError {
 }
 ```
 
-**BatchSend semantics**: Broker encodes N messages into **one** ledger payload (see “In-ledger payload” below), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`; the **first-write message header** stays with that MessageID and a resend does not overwrite it. Consume unpacks and delivers `Message` with `batchIndex` and that item’s header. Proxy rewrites ids and copies the message header; it does not parse business bodies. Orthogonal to `Send.num_messages`.
+**BatchSend semantics**: Broker encodes N messages into **one** ledger payload (see “In-ledger payload” below), **one** Append; occupies **1** pipeline permit; failure retries the whole entry (no durable prefix). `results[]` share `(ledgerId, entryId)` with `batchIndex` `0..N-1`. Idempotency: if any seq hits, all must hit the same `(ledger, entry)`, else `InvalidFrame`; the **first-write message header** stays with that MessageID and a resend does not overwrite it.
+
+**Consume (Pulsar-aligned)**: the Broker delivers a packed entry as **one** `Message`: payload is the stored `OMB1`/`OMB2` bytes, body carries `numMessages`; redelivery may include `ackSet` (already-acked `batchIndex` values) and the client skips those indexes. The SDK unpacks locally; applications still `Receive` one business message at a time. A single-message entry (raw / `OMH1`) is still delivered as one unpacked `Message` (header on the body). Flow permits are charged by **unpacked message count**. Shared / Key_Shared Ack packed messages by `batchIndex`; the cursor advances that entry only after every index is acked. SDK default **groups** Acks for 100 ms or 1000 messages (Pulsar `acknowledgmentGroupTime` / `maxAcknowledgmentGroupSize`). Proxy rewrites consumerId and copies the packed payload; it does not unpack or parse business bodies. Orthogonal to `Send.num_messages`.
 
 **Why results may ride in payload**: `header_len` is u16, so a full `results[]` for N=1000 (each item carrying lid/eid/batchIndex) exceeds 65535 and the Broker cannot write the receipt; producers wait forever. Small batches keep results in the header; only the overflow path puts the same JSON array in the payload. Rejected: widening `header_len` to u32 (breaks the current frame layout) and dropping per-item lid/eid (changes the decided schema). Cost: clients must accept both receipt placements. Acceptance: N=32 still uses the header; N=1000 receipts encode and stress receives BatchSendReceipt.
 
@@ -201,10 +203,10 @@ Flow { consumer_id, permits }          // incremental permits; see 08
 Ack {
   consumer_id
   cumulative?: Position
-  individual?: Position[]              // M3 Shared
+  individual?: Position[]              // M3 Shared; packed entries need batchIndex or ackSet
 }
-Position { ledger_id, entry_id, batch_index? }
-Nack { consumer_id, ledger_id, entry_id, redelivery? }
+Position { ledger_id, entry_id, batch_index?, ackSet?: uint32[] }
+Nack { consumer_id, ledger_id, entry_id, batch_index?, redelivery? }
 ```
 
 `requireExisting` defaults to `false`: ordinary produce/subscribe may still create a topic on first use. Client DLQ must set `true` so the DLQ path cannot auto-create. The Broker does **not** write DLQ on Nack overflow; `Message.redelivery` is the authoritative count.
@@ -262,7 +264,7 @@ Over limit: `InvalidFrame` or disconnect, anti-explosion.
 | M1 | In-process API equivalent semantics; frames optional |
 | M2 | This frame format + one-language SDK + Proxy forward + idempotency fields |
 | M3 | Compression, in-entry batch, chunk, auth extensions; Key_Shared policy body |
-| M2+ | **BatchSend** (client coalesce, many messages → one entry) wire decided; SDK linger default |
+| M2+ | **BatchSend** (client coalesce, many messages → one entry) wire decided; SDK default linger **10 ms**, max **1000** messages, max **128 KiB** |
 
 ## 10. Acceptance
 
@@ -270,4 +272,4 @@ Over limit: `InvalidFrame` or disconnect, anti-explosion.
 2. Old Client to new Server: negotiation failure → clean disconnect.  
 3. After Proxy kills connection, Client reconnect Lookup recovers.  
 4. Same sequence_id resend (idempotency on) → same MessageID Receipt.  
-5. Send / BatchSend headers and properties persist through Proxy; consume `Message` returns them; legacy header-less entries deliver an empty header.  
+5. Send / BatchSend headers and properties persist through Proxy and come back on the unpacked consume message; legacy header-less entries deliver empty headers. A packed BatchSend is one wire `Message` (`numMessages` + `OMB1`/`OMB2`); the SDK splits it into N business messages.  

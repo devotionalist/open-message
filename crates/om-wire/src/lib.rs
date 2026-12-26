@@ -8,10 +8,10 @@ pub mod message;
 pub mod runtime;
 
 pub use message::{
-    batch_send_request_parts, batch_send_route_key, pack_stored_entry, parse_batch_send_frame,
-    unpack_stored_entry, MessageHeader, StoredMessage, ENTRY_BATCH_HEADER_MAGIC,
-    ENTRY_HEADER_MAGIC, MAX_PROPERTIES_BYTES, MAX_PROPERTY_KEYS, MAX_PROPERTY_KEY_BYTES,
-    MAX_PROPERTY_VALUE_BYTES, MAX_ROUTING_KEY_BYTES,
+    batch_send_request_parts, batch_send_route_key, is_packed_batch_payload, pack_stored_entry,
+    parse_batch_send_frame, unpack_stored_entry, MessageHeader, StoredMessage,
+    ENTRY_BATCH_HEADER_MAGIC, ENTRY_HEADER_MAGIC, MAX_PROPERTIES_BYTES, MAX_PROPERTY_KEYS,
+    MAX_PROPERTY_KEY_BYTES, MAX_PROPERTY_VALUE_BYTES, MAX_ROUTING_KEY_BYTES,
 };
 
 use bytes::Bytes;
@@ -90,9 +90,9 @@ pub mod env {
     pub const SEND_PIPELINE: &str = "OM_SEND_PIPELINE";
     /// Client BatchSend linger window in milliseconds (`0` = no auto-batch / flush immediately).
     pub const BATCH_LINGER_MS: &str = "OM_BATCH_LINGER_MS";
-    /// Max messages per BatchSend frame (default 32 when linger enabled).
+    /// Max messages per BatchSend frame (Pulsar default 1000 when batching).
     pub const BATCH_MAX_MESSAGES: &str = "OM_BATCH_MAX_MESSAGES";
-    /// Max total payload bytes per BatchSend frame (default `max_messages × msg_bytes` in tools).
+    /// Max total payload bytes per BatchSend frame (Pulsar default 128 KiB when batching).
     pub const BATCH_MAX_BYTES: &str = "OM_BATCH_MAX_BYTES";
     pub const LISTEN_ADDR: &str = "LISTEN_ADDR";
     /// Proxy (or Broker) address returned to clients in Lookup `brokerUrl`.
@@ -130,6 +130,18 @@ pub mod defaults {
     pub const SERVER_VERSION: &str = "open-message/0.1-rust";
     /// Client DLQ `maxRedeliverCount` when the consumer enables DLQ and omits the limit.
     pub const MAX_REDELIVER_COUNT: u32 = 16;
+    /// Client BatchSend linger window default, in milliseconds.
+    pub const BATCH_LINGER_MS: u64 = 10;
+    /// Pulsar `batchingMaxMessages` default.
+    pub const BATCH_MAX_MESSAGES: u64 = 1000;
+    /// Pulsar `batchingMaxBytes` default (128 KiB).
+    pub const BATCH_MAX_BYTES: u64 = 128 * 1024;
+    /// Pulsar `receiverQueueSize` default.
+    pub const RECEIVER_QUEUE_SIZE: usize = 1000;
+    /// Pulsar `acknowledgmentGroupTime` default, in milliseconds.
+    pub const ACK_GROUP_TIME_MS: u64 = 100;
+    /// Pulsar `maxAcknowledgmentGroupSize` default.
+    pub const ACK_GROUP_MAX_MESSAGES: usize = 1000;
 }
 
 /// Platform property keys written by the SDK when copying a message onto a DLQ topic.
@@ -182,7 +194,10 @@ pub mod fields {
     pub const PAYLOAD_LEN: &str = "payloadLen";
     /// MessageID / receipt / Message body: index within a packed entry (`0..N-1`).
     pub const BATCH_INDEX: &str = "batchIndex";
+    /// Packed `Message` / Ack: already-acked `batchIndex` values the client must skip.
+    pub const ACK_SET: &str = "ackSet";
     /// Optional Send body: in-entry message count (M3; orthogonal to BatchSend).
+    /// Packed consume `Message`: number of business messages inside the payload.
     pub const NUM_MESSAGES: &str = "numMessages";
     pub const SUBSCRIPTION: &str = "subscription";
     pub const MODE: &str = "mode";

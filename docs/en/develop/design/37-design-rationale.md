@@ -141,7 +141,7 @@ Missing matching L4 gates → must not claim production-grade; see [36](./36-pro
 | R1 | Fence+Recover | Globally same lastEntryId | OL algorithm authoritative | Broker guesses Bookie local tail |
 | L1 | Ledger roll | Cross-system non-atomic, compensable; Create/Close do not stall new writes | Pre-create successor → hang Index and switch writes → drain-Close old | Close before switch; Create after Close; Single CAS across OM+OL |
 | PX | Proxy path | User-transparent entry | Cached Lookup+forward | Apps enumerate Brokers |
-| ID | Idempotency | Retries do not duplicate (staged) | seq dedup; M3 into Meta | Default claim exactly-once |
+| ID | Idempotency | Retries do not duplicate (staged) | seq dedup; hot-path memory window; M3 coalesced Cas per producer into Meta | Default claim exactly-once; per-Send sync get+Cas |
 | WS | Promote | Shorten window, still single primary | Early detect+CAS+Fence | Wait full TTL or skip Fence |
 | OR | MarkOrphan | Prevent disk leak without false delete | Explicit mark+grace | Sample Index then delete |
 | OF | Offload | Hot path does not write object store | Unload after CLOSED; location in OL | Primary-write object store |
@@ -164,9 +164,9 @@ New features: add a 29 row + chapter “Why sound” first, then implement.
 ### 8.1 BatchSend (client coalesce → many messages, one entry)
 
 1. **Problem**: One `Send` per frame costs header/scheduling; Kafka raises throughput with client batch; OM pipeline + journal group-commit alone still bottleneck on Bookie Append count.  
-2. **Choice**: `BatchSend` → N bodies in **one** entry (`OMB1`), one Append, Receipt with `batchIndex`, consume unpacks (Kafka linger–style “one write carries N”).  
-3. **Rejected**: BatchSend → N×Append (message QPS barely rose); OL batch `AddEntry` RPC (still N journal applies; far less gain than in-entry pack).  
-4. **Cost / risk**: Consume must split `batchIndex`; fail retries whole entry; Key_Shared hashes whole entry / first sub-message for now (no KEY_BASED split); mixed idempotency hits → `InvalidFrame`.  
+2. **Choice**: `BatchSend` → N bodies in **one** entry (`OMB1`), one Append, Receipt with `batchIndex`. Consume follows Pulsar: the Broker delivers the packed entry as one `Message`, the client unpacks, and Acks are grouped with `batchIndex`.  
+3. **Rejected**: BatchSend → N×Append (message QPS barely rose); OL batch `AddEntry` RPC (still N journal applies; far less gain than in-entry pack); Broker unpack into N `Message` frames (wire cost returns to one frame per business message).  
+4. **Cost / risk**: Clients must unpack and Ack by `batchIndex`; fail retries whole entry; Key_Shared hashes whole entry / first sub-message for now (no KEY_BASED split); mixed idempotency hits → `InvalidFrame`. Partial batch Acks stay in Broker memory; a crash redelivers the whole entry at-least-once. Default linger is **10 ms** (flush early at 1000 messages or 128 KiB), trading a little single-message delay for fuller BatchSend frames.  
 5. **Acceptance**: `omstress` `OM_BATCH_*`; same lid/eid + `batchIndex`; `OM_CONSUME=1` count matches; see 21 / produce.
 
 ### 8.2 Message header and properties (tag pass-through)
@@ -269,11 +269,11 @@ The first record on an Oxia shard can have `version_id == 0`. The adapter expose
 
 ### 8.12 Reload in-memory slots after shared-log compact
 
-1. **Problem**: `shared-log` Delete rewrites remaining entries into a new log and deletes the old files. If memory slots still name the old `(log_id, offset)`, reads of surviving ledgers return `ENOENT`, Recover fails, the ledger stays `IN_RECOVERY`, and consume comes up short. Authority: [19](./19-open-ledger-integration.md).  
-2. **Choice**: After compact, the same process reloads remaining ledger disk coordinates from RocksDB.  
+1. **Problem**: `shared-log` Delete rewrites remaining entries into a new log. If old files are removed first, or memory slots still name the old `(log_id, offset)`, reads of surviving ledgers return `ENOENT`, Recover fails, the ledger stays `IN_RECOVERY`, and consume comes up short. Authority: [19](./19-open-ledger-integration.md).  
+2. **Choice**: Keep old logs during the compact rewrite; reload remaining ledger disk coordinates from RocksDB in the same process, then delete the old files. Add persist of disk coordinates is serialized with compact so a slot cannot store a stale `(log_id, offset)`.  
 3. **Rejected**: Hit RocksDB on every read; require a Bookie restart after compact; treat `ENOENT` as an empty ledger and keep consuming.  
-4. **Cost**: Delete pays one extra Rocks scan and slot replace; compact holds a short mutex.  
-5. **Acceptance**: After Delete of one ledger in the same process, an existing entry on another ledger is immediately readable without reopen.
+4. **Cost**: Delete pays one extra Rocks scan and slot replace; unlink briefly blocks new positioned reads.  
+5. **Acceptance**: After Delete of one ledger in the same process, an existing entry on another ledger is immediately readable without reopen; concurrent reads still succeed during Delete compact.
 
 ### 8.13 Do not treat a lastEntryId failure as an empty ledger
 

@@ -165,6 +165,10 @@ pub mod broker {
     pub const CONSUME_BYTES: &str = "om_consume_bytes_total";
     pub const CONSUME_LATENCY: &str = "om_consume_latency_seconds";
     pub const CONSUME_READ_ERRORS: &str = "om_consume_read_errors_total";
+    pub const ENTRY_CACHE_HITS: &str = "om_entry_cache_hits_total";
+    pub const ENTRY_CACHE_MISSES: &str = "om_entry_cache_misses_total";
+    pub const ENTRY_CACHE_BYTES: &str = "om_entry_cache_bytes";
+    pub const ENTRY_CACHE_ENTRIES: &str = "om_entry_cache_entries";
     pub const ACKS: &str = "om_ack_total";
     pub const NACKS: &str = "om_nack_total";
     pub const REDELIVER: &str = "om_redeliver_total";

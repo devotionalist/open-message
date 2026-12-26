@@ -25,18 +25,18 @@
 - Meta 写 QPS ≪ 消息 QPS（owner 缓存 + cursor **合并刷盘**）。  
 - 单 OPEN ledger：**单 writer**；吞吐受 1 Broker 核 + Qw journal 限制；水平扩展靠 **partition × bundle**。  
 - Append：并行写 Qw、等 Qa；pipeline 允许多 in-flight，**LAC/Receipt 连续释放**。  
-- 读：EntryCache 优先；禁止热路径全表扫 Meta。Dispatcher 有界预取 + 异步 ReadEntry，避免每条消费串行等 Bookie RTT。
+- 读：EntryCache 优先（Append Qa 后 write-through）；禁止热路径全表扫 Meta。Dispatcher 有界预取 + 异步 `ReadEntries` 范围读，避免每条消费串行等 Bookie RTT。
 
 ### 1.2 实现必须做
 
 | 做法 | 禁止 |
 |---|---|
-| 热路径零 Meta Cas（Produce 不写 Ownership） | 每条消息 Cas Cursor / Ownership |
+| 热路径零 Meta Cas（Produce 不写 Ownership）；幂等 lookup 内存窗口，persist 按 producer 合并 Cas | 每条消息 Cas Cursor / Ownership / 幂等表 |
 | cursor 合并刷：按订阅限速（默认 1000ms） | 每条 Ack 同步 Cas |
 | 连接池复用 Bookie/Meta；有界队列背压 | 无限 goroutine / 无界 channel |
 | 对象池谨慎用于热路径（payload 缓冲）；度量后再加 | 过早微优化、模糊所有权 |
 | Proxy Lookup **singleflight** + 缓存 | 切主时惊群打爆 Meta |
-| 批量/pipeline 与设计 LAC 语义一致 | 乱序提前 Receipt |
+| 批量/pipeline 与设计 LAC 语义一致；默认攒批 1000 条 / 128 KiB / linger 10 ms；Dispatcher 预取 500 / 5 MiB；消费队列 1000；Ack 合并 100ms / 1000 条；packed entry 整批投递 | 乱序提前 Receipt |
 
 ### 1.3 验收（开发自证）
 

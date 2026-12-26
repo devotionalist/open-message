@@ -6,8 +6,8 @@ use om_broker::{Broker, BrokerDeps, Config};
 use om_metadata::Store;
 use om_ol::RemoteOl;
 use om_wire::{
-    fields, pack_batch_payload, read_frame, types, write_frame, BatchSendItem, Header,
-    MessageHeader,
+    fields, pack_batch_payload, read_frame, types, unpack_stored_entry, write_frame, BatchSendItem,
+    Header, MessageHeader,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -193,29 +193,41 @@ async fn send_header_roundtrip_and_batch_per_message() {
     .await
     .unwrap();
 
-    let mut got = Vec::new();
-    for _ in 0..3 {
-        let fr = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut r))
-            .await
-            .expect("message timeout")
-            .unwrap();
-        assert_eq!(fr.header.type_, types::MESSAGE);
-        got.push(fr);
-    }
-    let first = MessageHeader::from_body(got[0].header.body.as_ref().unwrap()).unwrap();
+    let first_fr = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut r))
+        .await
+        .expect("message timeout")
+        .unwrap();
+    assert_eq!(first_fr.header.type_, types::MESSAGE);
+    let first = MessageHeader::from_body(first_fr.header.body.as_ref().unwrap()).unwrap();
     assert_eq!(first.partition_key.as_deref(), Some("pk"));
     assert_eq!(
         first.properties.get("tenant").map(String::as_str),
         Some("acme")
     );
-    assert_eq!(got[0].payload.as_ref(), b"one");
+    assert_eq!(first_fr.payload.as_ref(), b"one");
 
-    let b0 = MessageHeader::from_body(got[1].header.body.as_ref().unwrap()).unwrap();
-    let b1 = MessageHeader::from_body(got[2].header.body.as_ref().unwrap()).unwrap();
-    assert_eq!(b0.properties.get("i").map(String::as_str), Some("0"));
-    assert_eq!(b1.ordering_key.as_deref(), Some("o"));
-    assert_eq!(got[1].payload.as_ref(), b"x");
-    assert_eq!(got[2].payload.as_ref(), b"y");
+    let packed_fr = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut r))
+        .await
+        .expect("packed message timeout")
+        .unwrap();
+    assert_eq!(packed_fr.header.type_, types::MESSAGE);
+    let n = packed_fr
+        .header
+        .body
+        .as_ref()
+        .and_then(|b| b.get(fields::NUM_MESSAGES))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert_eq!(n, 2);
+    let unpacked = unpack_stored_entry(packed_fr.payload.as_ref()).unwrap();
+    assert_eq!(unpacked.len(), 2);
+    assert_eq!(
+        unpacked[0].header.properties.get("i").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(unpacked[1].header.ordering_key.as_deref(), Some("o"));
+    assert_eq!(unpacked[0].payload.as_ref(), b"x");
+    assert_eq!(unpacked[1].payload.as_ref(), b"y");
 
     b.stop().await.unwrap();
 }

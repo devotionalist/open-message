@@ -104,7 +104,7 @@ stateDiagram-v2
 | Order | **No global order**; each message to only one Consumer |
 | Ack | **Individual** (required); cumulative banned |
 | Position | Single cursor: `markDelete` + `individualAcks` holes; contiguous prefix merge |
-| Redelivery | Nack / ackTimeout → may go to **another** Consumer (per entry) |
+| Redelivery | Nack / ackTimeout → may go to **another** Consumer (whole packed entry; `ackSet` skips already-acked indexes) |
 | Failure | Consumer disconnect → its unacked enter pending redelivery queue |
 
 Use: task queues, horizontal consume scale-out.
@@ -258,10 +258,13 @@ All four modes are **fully delivered**; M1/M2 Dispatcher reserves `mode` and fil
 
 ### 9.1 Implementation notes (Broker)
 
-- Dispatcher prefetch of managed-ledger entries is bounded (default 32, `OM_DISPATCH_PREFETCH`), matching the produce pipeline so consume does not wait one Bookie Read RTT per message.
+- Dispatcher delivers a packed entry as **one** `Message` (payload=`OMB1`/`OMB2`); the client unpacks. Permits are charged by unpacked count. Shared Acks packed messages by `batchIndex`; the entry leaves pending only after every index is acked.
+- Dispatcher prefetch of managed-ledger entries is bounded (default 500 entries / 5 MiB, `OM_DISPATCH_PREFETCH` / `OM_DISPATCH_PREFETCH_BYTES`). Reads consult the broker-wide EntryCache first (`OM_ENTRY_CACHE_BYTES`, default 64 MiB); a miss uses async `ReadEntries` range reads. Subscriptions on the same topic share the cache so they do not repeat Bookie reads. Each range window is capped by remaining prefetch bytes and a 3 MiB RPC budget so one call cannot pull 500 large entries into a Bookie / gRPC frame; a range failure falls back to single `ReadEntry`.
+- Append write-throughs the EntryCache after Qa. The cache is not durable authority; trim/delete drops that ledger's keys.
+- Consume-path E=1 hints read the ManagedLedger in-memory `e1_wait` cache and do not `get_index` every fill. OPEN-ledger `lastEntryId` uses writer LAC when it is `>= 0` and there is no hole, skipping the OL Meta get.
 - **ackTimeout** (`OM_ACK_TIMEOUT_MS`, default 30000; `0` disables): Shared / Key_Shared redeliver a timed-out unacked entry; Exclusive / Failover rewind the read head to the in-memory cumulative mark and replay in log order to the same consumer or current active. Ordered replay does not require a new Flow (the first delivery already consumed permits). Timeout is not an ack; Failover does not switch on processing timeout. If the Shared / Key_Shared redelivery `ReadEntry` fails, the entry stays pending so the next sweep retries; the unacked position must not be dropped.
 - Dispatcher prefetch: a `lastEntryId` query error stops the fill and must not treat the ledger as empty and jump to a successor. Empty (`last=-1`) may advance only when OL reports CLOSED and entry 0 is confirmed absent; a readable entry 0, or a read error that does not confirm absence (quorum / transport failure), stops the fill and must not skip. `OPEN` / `IN_RECOVERY` wait for Recover or a new append.
-- OL reads use async `read_entry_async` (same path as `append_entry_async`); the consume hot path must not `spawn_blocking` a sync read.
+- OL reads use async `read_entries_async` / `read_entry_async` (same path as `append_entry_async`); the consume hot path must not `spawn_blocking` a sync read. Consumer connections coalesce Message frames with `OM_CONSUME_WRITE_BATCH` (default 32).
 - Wire `Nack` → dispatcher redelivery queue; mode conflict → `IncompatibleSubscriptionMode`.
 - DLQ: the Broker only increments and returns `redelivery`; writing the DLQ and Acking the original is done by an SDK that enabled DLQ. See §5.1.
 

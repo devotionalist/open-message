@@ -51,6 +51,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 ### 3.3 Shared / Key_Shared（M3）
 
 - 多消费者分发；individual ack；同 key 有序（Key_Shared）。  
+- packed entry 按 `batchIndex` 个别确认；全部下标确认后才把该 `(ledgerId, entryId)` 记入 `individualAcks`。部分确认留在 Broker 内存，崩溃后整 entry 至少一次重投。  
 - 生产端 Key_Shared 必须 key-based batch 或关 batch。  
 - 选路、重投、key 迁移封锁见 [18-dispatch-modes.md](./18-dispatch-modes.md)。
 
@@ -96,7 +97,7 @@ AckSet 演进（M3）：按 **user ledger** 分条持久化（防单 value 膨�
 
 - `ensure_cursor` + Subscribe `seed_read_head(markDelete)`；`initialPosition` Earliest|Latest。Earliest 必须先按 Index **重读** ledger 链，再取链头 `(first, -1)`；不得用可能缺前驱的本地缓存当链头。
 - Ack → CursorFlusher 按订阅限速刷盘（默认每 sub 1000ms 一次；扫描 50ms；每轮最多 1024 个脏订阅；跨 sub 并发默认 64；`OM_CURSOR_FLUSH_*`）。cursor CAS 随活跃订阅数增长，不随 Ack QPS 线性涨。Unload/Drain/trim `flush_now` 忽略限速。  
-- 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。CAS / 传输失败时把同一 job **重新入队**，下一轮再刷；cursor 已被删除则 `cas_flush` 返回 Ok，不再重建。  
+- 每个 coalesce 窗口内，同一 `(topic, sub)` 的 cumulative + individual 走 **`cas_flush_acks` 一次主 cursor CAS**；仅对 **dirty ledger** 拆写/删除 `cur/…/{sub}/l/{ledgerId}`（M3）。CAS / 传输失败时把同一 job **重新入队**，下一轮再刷；cursor 已被删除则 `cas_flush` 返回 Ok，不再重建。刷盘用的账本链：Owner 已 load 时取 ManagedLedger 内存 `ledger_ids`，各本 last/closed 走 LedgerMeta 进程缓存。  
 - Shared：`cas_advance` / `cas_flush_acks` **禁跳** individual 空洞。连续前缀合并进 `markDelete`；当前 ledger **CLOSED**（OL Meta；`IN_RECOVERY` 不算 CLOSED）且 mark 到达成功读到的 `lastEntryId` 后，按 Index **链序**跳到下一本再继续合并。`lastEntryId` 查询失败时 compact 不得跨本。空 CLOSED（`lastEntryId=-1`）仅当 mark 为 `-1` 且 entry 0 确认不存在时可跳；entry 0 仍可读、或读失败但未确认不存在时 compact 不得跨本。  
 - `individualAcks` 落盘为按 ledger 的闭区间 `[{ledgerId, ranges:[[start,end],…]}]`；读路径仍接受旧的 `[{ledgerId, entryId},…]` 列表，下次 compact / flush 改写成区间。  
 - Subscribe 与 trim 扫描会对已有 cursor 做 `cas_compact_cursor`（合并 + 改写编码）。  

@@ -82,10 +82,14 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_batch_send_total` | counter | — | 进入 produce 的 BatchSend |
 | `om_quota_exceeded_total` | counter | — | 配额拒绝 |
 | `om_idempotent_hit_total` | counter | — | 幂等 produce 命中 |
-| `om_consume_messages_total` | counter | — | 写给 consumer 的 Message 帧 |
+| `om_consume_messages_total` | counter | — | 写给 consumer 的拆包后业务消息条数 |
 | `om_consume_bytes_total` | counter | — | consume payload 字节 |
 | `om_consume_latency_seconds` | histogram | — | consume 路径 ReadEntry 延迟 |
 | `om_consume_read_errors_total` | counter | — | ReadEntry 失败或超时 |
+| `om_entry_cache_hits_total` | counter | — | EntryCache 命中 |
+| `om_entry_cache_misses_total` | counter | — | EntryCache 未命中 |
+| `om_entry_cache_bytes` | gauge | — | EntryCache 当前 payload 字节 |
+| `om_entry_cache_entries` | gauge | — | EntryCache 当前条目数 |
 | `om_ack_total` | counter | — | Ack 帧 |
 | `om_nack_total` | counter | — | Nack 帧 |
 | `om_redeliver_total` | counter | — | `redelivery>0` 的投递 |
@@ -124,7 +128,7 @@ Meta `code`：`VersionConflict` `CasRejected` `ShardMoving` `Unavailable`。`Not
 | `om_topic_produce_ok_total` | counter | `tenant`,`namespace`,`topic` | 该 topic 成功 produce |
 | `om_topic_produce_err_total` | counter | 同上 | 该 topic 失败 produce |
 | `om_topic_produce_bytes_total` | counter | 同上 | 接受的 produce 字节 |
-| `om_topic_consume_messages_total` | counter | 同上 | 写给 consumer 的 Message 帧 |
+| `om_topic_consume_messages_total` | counter | 同上 | 写给 consumer 的拆包后业务消息条数 |
 | `om_topic_consume_bytes_total` | counter | 同上 | consume 字节 |
 | `om_topic_ack_total` | counter | 同上 | Ack |
 | `om_topic_nack_total` | counter | 同上 | Nack |

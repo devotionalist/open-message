@@ -18,9 +18,11 @@ Subscribe(topic, subscription, mode, initialPosition)
 → Ack / 再 Flow
 ```
 
-无 `Flow`（permits=0）时 Broker **不会**推消息。
+无 `Flow`（permits=0）时 Broker **不会**推消息。SDK 每消费者接收队列默认 **1000**（对齐 Pulsar `receiverQueueSize`）；处理完后按队列水位再补 Flow。
 
-投递的 `Message` 带回该条的 **消息头**（`partitionKey` / `orderingKey` / `properties`）与 payload。旧消息若发送时没有消息头，这些字段为空。重投与 DLQ 保留原消息头。按 property 过滤 **不是**本阶段能力。
+投递的业务 `Message` 带回该条的 **消息头**（`partitionKey` / `orderingKey` / `properties`）与 payload。旧消息若发送时没有消息头，这些字段为空。重投与 DLQ 保留原消息头。按 property 过滤 **不是**本阶段能力。
+
+生产 BatchSend 写入的 packed entry，Broker **整批**推给 SDK（一条线上 `Message`）。SDK 本地拆包后，你的 `Receive` 仍是一条一条。Ack 默认合并：最多等 **100ms** 或攒满 **1000** 条再发给 Broker（对齐 Pulsar）。Shared / Key_Shared 对 packed 消息按 `batchIndex` 确认。
 
 ## 2. 四种模式怎么选
 

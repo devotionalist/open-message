@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Standing throughput baseline (design/31 §6.0).
-# Shape: 1e6 × 256B, BatchSend 128, linger 5ms, 3 partitions, conc=8, pipeline=32,
-# via Proxy, produce then drain consume.
+# Shape: 1e6 × 256B, BatchSend max 1000 / 128 KiB, linger 10ms, 3 partitions,
+# conc=8, pipeline=32, 8 Shared consumers, via Proxy, produce then drain consume.
 # Gate short stress stays on scripts/k8s-stress.sh.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,7 +34,9 @@ OM_MSG_COUNT="${OM_MSG_COUNT:-1000000}" \
 OM_MSG_BYTES="${OM_MSG_BYTES:-256}" \
 OM_CONCURRENCY="${OM_CONCURRENCY:-8}" \
 OM_PIPELINE="${OM_PIPELINE:-32}" \
-OM_BATCH_LINGER_MS="${OM_BATCH_LINGER_MS:-5}" \
-OM_BATCH_MAX_MESSAGES="${OM_BATCH_MAX_MESSAGES:-128}" \
+OM_BATCH_LINGER_MS="${OM_BATCH_LINGER_MS:-10}" \
+OM_BATCH_MAX_MESSAGES="${OM_BATCH_MAX_MESSAGES:-1000}" \
+OM_BATCH_MAX_BYTES="${OM_BATCH_MAX_BYTES:-$((128 * 1024))}" \
 OM_CONSUME="${OM_CONSUME:-1}" \
+OM_CONSUME_CONCURRENCY="${OM_CONSUME_CONCURRENCY:-8}" \
   "$ROOT/scripts/k8s-stress.sh"

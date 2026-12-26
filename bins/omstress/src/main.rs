@@ -9,9 +9,11 @@
 //!   OM_CONCURRENCY            parallel owner connections (default 8)
 //!   OM_PIPELINE               in-flight Sends per connection (default 32)
 //!   OM_BATCH_LINGER_MS        >0 enables BatchSend auto-flush (default 0 = single Send)
-//!   OM_BATCH_MAX_MESSAGES     max messages per BatchSend (default 32 when batching)
-//!   OM_BATCH_MAX_BYTES        max payload bytes per BatchSend (default unlimited)
+//!   OM_BATCH_MAX_MESSAGES     max messages per BatchSend (Pulsar default 1000 when batching)
+//!   OM_BATCH_MAX_BYTES        max payload bytes per BatchSend (Pulsar default 128 KiB when batching)
 //!   OM_CONSUME                1 = drain consume after produce
+//!   OM_CONSUME_CONCURRENCY    parallel Shared / Key_Shared consumers (default 8);
+//!                             Exclusive / Failover stay at 1
 //!   OM_CONSUME_EXPECT         override consume expect count (default = produce ok);
 //!                             with `OM_MSG_COUNT=0` drains backlog without producing
 //!   OM_REPORT                 JSON summary path
@@ -21,11 +23,12 @@
 use anyhow::{anyhow, bail, Context};
 use futures::future::join_all;
 use om_wire::{
-    batch_send_messages_json, batch_send_receipt_results, client_msg, env, err, fields, modes,
-    pack_batch_payload, read_frame, retryable, types, write_frame, BatchSendItem, Header,
+    batch_send_messages_json, batch_send_receipt_results, client_msg, defaults, env, err, fields,
+    is_packed_batch_payload, modes, pack_batch_payload, read_frame, retryable, types,
+    unpack_stored_entry, write_frame, BatchSendItem, Header,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,6 +44,7 @@ const ENV_MSG_BYTES: &str = "OM_MSG_BYTES";
 const ENV_CONCURRENCY: &str = "OM_CONCURRENCY";
 const ENV_PIPELINE: &str = "OM_PIPELINE";
 const ENV_CONSUME: &str = "OM_CONSUME";
+const ENV_CONSUME_CONCURRENCY: &str = "OM_CONSUME_CONCURRENCY";
 const ENV_CONSUME_EXPECT: &str = "OM_CONSUME_EXPECT";
 /// Subscribe mode for drain (`Shared` default; avoids Exclusive busy on reconnect).
 const ENV_SUB_MODE: &str = "OM_SUB_MODE";
@@ -59,11 +63,21 @@ struct BatchCfg {
 
 impl BatchCfg {
     /// Read `OM_BATCH_*` env; linger>0 or max_messages override enables batching.
+    ///
+    /// When batching is on and a knob is unset, use Pulsar producer defaults
+    /// (1000 messages / 128 KiB). `OM_BATCH_MAX_BYTES=0` keeps the byte cap off.
     fn from_env() -> Self {
         let linger_ms = env_u64(env::BATCH_LINGER_MS, 0);
-        let max_messages = env_u64(env::BATCH_MAX_MESSAGES, 32).max(1) as usize;
-        let max_bytes = env_u64(env::BATCH_MAX_BYTES, 0) as usize;
+        let max_messages =
+            env_u64(env::BATCH_MAX_MESSAGES, defaults::BATCH_MAX_MESSAGES).max(1) as usize;
         let enabled = linger_ms > 0 || std::env::var(env::BATCH_MAX_MESSAGES).is_ok();
+        let max_bytes = if std::env::var(env::BATCH_MAX_BYTES).is_ok() {
+            env_u64(env::BATCH_MAX_BYTES, 0) as usize
+        } else if enabled {
+            defaults::BATCH_MAX_BYTES as usize
+        } else {
+            0
+        };
         Self {
             enabled,
             linger: Duration::from_millis(linger_ms),
@@ -139,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
     let pipeline: usize = env_u64(ENV_PIPELINE, 32).max(1) as usize;
     let batch = BatchCfg::from_env();
     let do_consume = env_truthy(ENV_CONSUME);
+    let consume_concurrency: usize = env_u64(ENV_CONSUME_CONCURRENCY, 8).max(1) as usize;
     let report = std::env::var(ENV_REPORT).ok().map(PathBuf::from);
     let owner_map = parse_owner_map(std::env::var(ENV_OWNER_MAP).unwrap_or_default());
 
@@ -151,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
     let rem = msg_count % concurrency as u64;
 
     println!(
-        "omstress bootstrap={bootstrap} topic={topic} count={msg_count} bytes={msg_bytes} conc={concurrency} pipeline={pipeline} batch={} linger_ms={} max_msg={} consume={do_consume}",
+        "omstress bootstrap={bootstrap} topic={topic} count={msg_count} bytes={msg_bytes} conc={concurrency} pipeline={pipeline} batch={} linger_ms={} max_msg={} consume={do_consume} consume_conc={consume_concurrency}",
         batch.enabled,
         batch.linger.as_millis(),
         batch.max_messages,
@@ -203,7 +218,15 @@ async fn main() -> anyhow::Result<()> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(ok);
         let t1 = Instant::now();
-        consume_ok = consume_all(&bootstrap, &owner_map, &topic, &auth, expect).await?;
+        consume_ok = consume_all(
+            &bootstrap,
+            &owner_map,
+            &topic,
+            &auth,
+            expect,
+            consume_concurrency,
+        )
+        .await?;
         consume_secs = t1.elapsed().as_secs_f64().max(1e-9);
         consume_qps = consume_ok as f64 / consume_secs;
         println!("consume ok={consume_ok} secs={consume_secs:.3} qps={consume_qps:.1}");
@@ -228,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
             "msgCount": msg_count,
             "msgBytes": msg_bytes,
             "concurrency": concurrency,
+            "consumeConcurrency": consume_concurrency,
             "pipeline": pipeline,
             "produce": {
                 "ok": ok,
@@ -770,36 +794,101 @@ where
 /// Subscribe drain until `expect` messages or a timeout; return count.
 ///
 /// Steps:
-/// 1. Lookup Owner (re-Lookup on session failure) and Subscribe (`Shared` default).
-/// 2. Grant Flow permits and spawn a refresher every 200ms.
-/// 3. Read Messages up to `expect` or 300s. Shared / Key_Shared Ack individually;
-///    Exclusive / Failover Ack cumulative. Shared / Key_Shared reuse one subscription
-///    name across reconnects; Exclusive / Failover rotate the name.
-/// 4. On IO / retryable signals / sustained idle, end the session and re-Lookup.
+/// 1. Shared / Key_Shared: spawn `consume_concurrency` consumers on one subscription.
+///    Exclusive / Failover: one consumer (extra attaches would hit ConsumerBusy).
+/// 2. Each worker Lookups, Subscribes, Flows, unpacks packed frames, and Acks.
+/// 3. Unique `(ledgerId, entryId, batchIndex)` across workers; stop at `expect` or 300s.
+/// 4. On IO / retryable signals / sustained idle, end that session and re-Lookup.
 async fn consume_all(
     bootstrap: &str,
     owner_map: &HashMap<String, String>,
     topic: &str,
     auth: &str,
     expect: u64,
+    consume_concurrency: usize,
 ) -> anyhow::Result<u64> {
     let got = Arc::new(AtomicU64::new(0));
+    let seen = Arc::new(Mutex::new(HashSet::<(u64, u64, u32)>::new()));
     let mode = std::env::var(ENV_SUB_MODE).unwrap_or_else(|_| modes::SHARED.to_string());
     let deadline = Instant::now() + Duration::from_secs(300);
-    let mut session_failures = 0u32;
-    // Shared / Key_Shared keep one durable subscription across reconnects.
-    // Exclusive / Failover still rotate the name so a lingering prior consumer cannot block.
-    let shared_sub = format!("stress-sub-{}", chrono_like());
     let exclusive = matches!(mode.as_str(), modes::EXCLUSIVE | modes::FAILOVER);
+    let workers = if exclusive {
+        1
+    } else {
+        consume_concurrency.max(1)
+    };
+    // Shared / Key_Shared keep one durable subscription across reconnects and workers.
+    let shared_sub = format!("stress-sub-{}", chrono_like());
+    println!("consume workers={workers} mode={mode} sub={shared_sub}");
 
+    let mut handles = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let bootstrap = bootstrap.to_string();
+        let owner_map = owner_map.clone();
+        let topic = topic.to_string();
+        let auth = auth.to_string();
+        let mode = mode.clone();
+        let shared_sub = shared_sub.clone();
+        let got = Arc::clone(&got);
+        let seen = Arc::clone(&seen);
+        handles.push(tokio::spawn(async move {
+            consume_worker(
+                i,
+                &bootstrap,
+                &owner_map,
+                &topic,
+                &auth,
+                &shared_sub,
+                &mode,
+                exclusive,
+                expect,
+                deadline,
+                got,
+                seen,
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        h.await.context("join consume worker")??;
+    }
+    Ok(got.load(Ordering::Relaxed))
+}
+
+/// One Shared/Exclusive drain worker: reconnect until `expect` or `deadline`.
+///
+/// Steps:
+/// 1. Exclusive / Failover rotate the subscription name after a session failure.
+/// 2. Shared / Key_Shared reuse `shared_sub` so all workers compete on one cursor.
+/// 3. Lookup → consume_session; retry with backoff up to 64 failures.
+async fn consume_worker(
+    worker_id: usize,
+    bootstrap: &str,
+    owner_map: &HashMap<String, String>,
+    topic: &str,
+    auth: &str,
+    shared_sub: &str,
+    mode: &str,
+    exclusive: bool,
+    expect: u64,
+    deadline: Instant,
+    got: Arc<AtomicU64>,
+    seen: Arc<Mutex<HashSet<(u64, u64, u32)>>>,
+) -> anyhow::Result<()> {
+    let mut session_failures = 0u32;
     while got.load(Ordering::Relaxed) < expect {
         if Instant::now() > deadline {
             break;
         }
         let sub_name = if exclusive {
-            format!("stress-sub-{}-{}", chrono_like(), session_failures)
+            format!(
+                "stress-sub-{}-{}-{}",
+                chrono_like(),
+                worker_id,
+                session_failures
+            )
         } else {
-            shared_sub.clone()
+            shared_sub.to_string()
         };
         let owner = lookup_owner(bootstrap, auth, topic).await?;
         let addr = rewrite_owner(&owner, owner_map);
@@ -808,17 +897,23 @@ async fn consume_all(
             topic,
             auth,
             &sub_name,
-            &mode,
+            mode,
             expect,
             deadline,
             Arc::clone(&got),
+            Arc::clone(&seen),
         )
         .await
         {
             Ok(()) => session_failures = 0,
             Err(e) => {
                 session_failures += 1;
-                tracing::warn!(error=%e, got=got.load(Ordering::Relaxed), "consume session ended; re-lookup");
+                tracing::warn!(
+                    worker_id,
+                    error=%e,
+                    got=got.load(Ordering::Relaxed),
+                    "consume session ended; re-lookup"
+                );
                 if session_failures >= 64 {
                     return Err(e).context("consume session retries exhausted");
                 }
@@ -826,7 +921,7 @@ async fn consume_all(
             }
         }
     }
-    Ok(got.load(Ordering::Relaxed))
+    Ok(())
 }
 
 /// One consume session until expect/deadline/idle/error.
@@ -839,6 +934,7 @@ async fn consume_session(
     expect: u64,
     deadline: Instant,
     got: Arc<AtomicU64>,
+    seen: Arc<Mutex<HashSet<(u64, u64, u32)>>>,
 ) -> anyhow::Result<()> {
     let stream = TcpStream::connect(addr)
         .await
@@ -910,22 +1006,46 @@ async fn consume_session(
         .await?;
     }
 
-    // Pipelined acks: never block the read loop on Ack RTT (was ~1 msg / RTT ≈ 10–20 qps).
-    // Shared/Key_Shared need individual acks to clear dispatcher pending; Exclusive uses cumulative.
+    // Pipelined grouped acks (Pulsar 100ms / 1000): never block the read loop on Ack RTT.
+    // Shared/Key_Shared need individual acks (packed entries carry batchIndex); Exclusive uses cumulative.
     let ack_individual = mode == modes::SHARED || mode == modes::KEY_SHARED;
-    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(u64, i64)>(8192);
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<(u64, i64, Option<u32>)>(8192);
     let ack_w = Arc::clone(&w);
     let ack_task = tokio::spawn(async move {
-        while let Some((lid, eid)) = ack_rx.recv().await {
+        let group_ms = defaults::ACK_GROUP_TIME_MS;
+        let group_max = defaults::ACK_GROUP_MAX_MESSAGES;
+        while let Some(first) = ack_rx.recv().await {
+            let mut batch = vec![first];
+            let wait = Duration::from_millis(group_ms);
+            let start = Instant::now();
+            while batch.len() < group_max {
+                let left = wait.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(left, ack_rx.recv()).await {
+                    Ok(Some(more)) => batch.push(more),
+                    _ => break,
+                }
+            }
             let body = if ack_individual {
-                json!({
-                    (fields::CONSUMER_ID): 1,
-                    (fields::INDIVIDUAL): [{
+                let mut inds = Vec::with_capacity(batch.len());
+                for (lid, eid, bi) in &batch {
+                    let mut item = json!({
                         (fields::LEDGER_ID): lid,
                         (fields::ENTRY_ID): eid
-                    }]
+                    });
+                    if let Some(i) = bi {
+                        item[fields::BATCH_INDEX] = json!(i);
+                    }
+                    inds.push(item);
+                }
+                json!({
+                    (fields::CONSUMER_ID): 1,
+                    (fields::INDIVIDUAL): inds
                 })
             } else {
+                let (lid, eid, _) = batch.last().copied().unwrap_or((0, 0, None));
                 json!({
                     (fields::CONSUMER_ID): 1,
                     (fields::CUMULATIVE): {
@@ -993,29 +1113,70 @@ async fn consume_session(
         match wait {
             Ok(Ok(fr)) if fr.header.type_ == types::MESSAGE => {
                 idle_timeouts = 0;
-                let n = got.fetch_add(1, Ordering::Relaxed) + 1;
-                let lid = fr
-                    .header
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.get(fields::LEDGER_ID))
+                let body = fr.header.body.clone().unwrap_or(json!({}));
+                let lid = body
+                    .get(fields::LEDGER_ID)
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                let eid = fr
-                    .header
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.get(fields::ENTRY_ID))
+                let eid = body
+                    .get(fields::ENTRY_ID)
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                // Backpressure only when the ack queue is saturated.
-                if ack_tx.send((lid, eid)).await.is_err() {
-                    flow.abort();
-                    ack_task.abort();
-                    bail!("ack writer ended; reconnect");
+                let ack_set: HashSet<u32> = body
+                    .get(fields::ACK_SET)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as u32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let unpacked = if is_packed_batch_payload(&fr.payload) {
+                    match unpack_stored_entry(&fr.payload) {
+                        Ok(m) => m.len().max(1),
+                        Err(e) => {
+                            flow.abort();
+                            ack_task.abort();
+                            return Err(anyhow!(e));
+                        }
+                    }
+                } else {
+                    1
+                };
+                for i in 0..unpacked as u32 {
+                    if ack_set.contains(&i) {
+                        continue;
+                    }
+                    let key = (lid, eid as u64, i);
+                    let fresh = {
+                        let mut g = seen.lock().await;
+                        g.insert(key)
+                    };
+                    let n = if fresh {
+                        got.fetch_add(1, Ordering::Relaxed) + 1
+                    } else {
+                        got.load(Ordering::Relaxed)
+                    };
+                    if ack_individual {
+                        let bi = if unpacked > 1 { Some(i) } else { None };
+                        if ack_tx.send((lid, eid, bi)).await.is_err() {
+                            flow.abort();
+                            ack_task.abort();
+                            bail!("ack writer ended; reconnect");
+                        }
+                    }
+                    if n % 1000 == 0 && fresh {
+                        tracing::info!(n, expect, "consume progress");
+                    }
                 }
-                if n % 1000 == 0 {
-                    tracing::info!(n, expect, "consume progress");
+                if !ack_individual {
+                    // Exclusive / Failover: cumulative-ack the packed entry only after
+                    // every unpacked index in this frame has been counted.
+                    if ack_tx.send((lid, eid, None)).await.is_err() {
+                        flow.abort();
+                        ack_task.abort();
+                        bail!("ack writer ended; reconnect");
+                    }
                 }
             }
             Ok(Ok(fr)) => {

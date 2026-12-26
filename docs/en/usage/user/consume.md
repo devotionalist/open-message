@@ -18,9 +18,11 @@ Subscribe(topic, subscription, mode, initialPosition)
 → Ack / Flow again
 ```
 
-With no `Flow` (permits=0) the Broker **will not** push messages.
+With no `Flow` (permits=0) the Broker **will not** push messages. The SDK per-consumer receive queue defaults to **1000** (Pulsar `receiverQueueSize`); after processing, refill Flow from the queue watermark.
 
-A delivered `Message` returns that message’s **header** (`partitionKey` / `orderingKey` / `properties`) and payload. Legacy messages sent without a header have empty fields. Redelivery and DLQ keep the original header. Filter-by-property is **not** in this land.
+A delivered business `Message` returns that message’s **header** (`partitionKey` / `orderingKey` / `properties`) and payload. Legacy messages sent without a header have empty fields. Redelivery and DLQ keep the original header. Filter-by-property is **not** in this land.
+
+A packed entry written by BatchSend is pushed to the SDK as **one** wire `Message`. The SDK unpacks locally; your `Receive` is still one business message at a time. Acks are grouped by default: wait up to **100 ms** or **1000** messages before sending to the Broker (Pulsar-aligned). Shared / Key_Shared Ack packed messages by `batchIndex`.
 
 ## 2. How to pick among four modes
 

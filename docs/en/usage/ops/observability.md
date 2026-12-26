@@ -82,10 +82,14 @@ Meta `code`: `VersionConflict` `CasRejected` `ShardMoving` `Unavailable`. `NotFo
 | `om_batch_send_total` | counter | — | BatchSend frames accepted onto produce |
 | `om_quota_exceeded_total` | counter | — | quota rejections |
 | `om_idempotent_hit_total` | counter | — | idempotent produce hits |
-| `om_consume_messages_total` | counter | — | Message frames written to consumers |
+| `om_consume_messages_total` | counter | — | unpacked business messages written to consumers |
 | `om_consume_bytes_total` | counter | — | consume payload bytes |
 | `om_consume_latency_seconds` | histogram | — | consume-path ReadEntry latency |
 | `om_consume_read_errors_total` | counter | — | ReadEntry failures or timeouts |
+| `om_entry_cache_hits_total` | counter | — | EntryCache hits |
+| `om_entry_cache_misses_total` | counter | — | EntryCache misses |
+| `om_entry_cache_bytes` | gauge | — | EntryCache payload bytes currently held |
+| `om_entry_cache_entries` | gauge | — | EntryCache entries currently held |
 | `om_ack_total` | counter | — | Ack frames |
 | `om_nack_total` | counter | — | Nack frames |
 | `om_redeliver_total` | counter | — | deliveries with `redelivery>0` |
@@ -124,7 +128,7 @@ Each Broker emits only meters it has seen or topics it has loaded. Cluster graph
 | `om_topic_produce_ok_total` | counter | `tenant`,`namespace`,`topic` | successful produce on this topic |
 | `om_topic_produce_err_total` | counter | same | failed produce on this topic |
 | `om_topic_produce_bytes_total` | counter | same | accepted produce bytes |
-| `om_topic_consume_messages_total` | counter | same | Message frames written to consumers |
+| `om_topic_consume_messages_total` | counter | same | unpacked business messages written to consumers |
 | `om_topic_consume_bytes_total` | counter | same | consume bytes |
 | `om_topic_ack_total` | counter | same | Ack |
 | `om_topic_nack_total` | counter | same | Nack |

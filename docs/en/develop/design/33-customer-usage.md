@@ -71,7 +71,7 @@ Applications should depend only on:
 | MessageID | `(ledgerId, entryId[, batchIndex])`; BatchSend Receipt same entry + `batchIndex` |
 | Message header | Each business message = header + payload. Header fields: `partitionKey`, `orderingKey`, `properties` (map). Broker persists them; consume / redelivery / DLQ return them unchanged. Frame `request_id` is not the message header |
 | Produce backpressure | `maxPending`; full → block or fail (SDK configurable); BatchSend uses **1** slot |
-| Client batching | `BatchSend` **on by default** (many messages, one entry); must opt out for single `Send`; see [produce](../../usage/user/produce.md) |
+| Client batching | `BatchSend` **on by default** (linger 10 ms, max 1000 messages, max 128 KiB; many messages, one entry); must opt out for single `Send`; see [produce](../../usage/user/produce.md) |
 | Partitioned topics | Default N=1; Admin may increase N; apps use logical names only (routing in Proxy); no global order across partitions |
 | Consume backpressure | `Flow(permits)`; no permits → no push |
 | Same Client | May open multiple Producers / Subscribes; `Message` is delivered by `consumerId` to the matching Consumer |
@@ -96,8 +96,8 @@ Once implemented, SDKs must satisfy (write into user docs “default behavior”
 3. NotOwner / Fenced: do not hammer Send on the same connection; reconnect to the original Proxy and restore live producers / consumers
 4. No Receipt: do not callback business “success”
 5. Idempotency: explicit enable; requires stable producer_name + monotonic sequence_id
-6. Consume: Flow after Subscribe; Ack after processing; Shared uses individual
-7. Produce batching: BatchSend on by default; single Send only when DisableBatching / disable_batching is set
+6. Consume: Flow after Subscribe; SDK unpacks packed `Message`; Ack after processing; Shared uses individual (packed carries `batchIndex`); Acks grouped by default 100 ms / 1000 messages
+7. Produce batching: BatchSend on by default (linger 10 ms, max 1000 messages, max 128 KiB); single Send only when DisableBatching / disable_batching is set
 8. Message header: SDK Send/Receive expose partitionKey / orderingKey / properties; BatchSend carries a header per message
 9. DLQ: off by default; when on, dlqTopic + dlqSubscription must already exist; Subscribe/Producer use requireExisting; overflow is written by the client then the original is Acked
 ```

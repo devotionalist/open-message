@@ -47,8 +47,8 @@ SendError(NotOwner|Fenced) → forbid blind retry on same connection; Lookup fir
 
 ```text
 Subscribe → Flow(initialPermits)
-Broker Message-pushes only when permits>0
-Client after processing → Ack; when queue below watermark → Flow(delta)
+Broker Message-pushes only when permits>0 (packed entries charge permits by unpacked count)
+Client unpacks locally, then Ack (SDK groups by default); when queue below watermark → Flow(delta)
 ```
 
 | Backpressure source | Behavior |

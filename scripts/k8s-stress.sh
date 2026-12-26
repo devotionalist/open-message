@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Short gate stress (design/31 §6A): default single Send, one partition, 20k.
-# Throughput baseline (~80k shape) is scripts/k8s-stress-baseline.sh (design/31 §6.0).
+# Throughput baseline is scripts/k8s-stress-baseline.sh (design/31 §6.0).
 # Prefers in-cluster omstress (no port-forward RTT). Falls back to host port-forward.
 # Results → tmp/ops-records/ (gitignored).
 set -euo pipefail
@@ -17,6 +17,7 @@ BATCH_LINGER_MS="${OM_BATCH_LINGER_MS:-0}"
 BATCH_MAX_MESSAGES="${OM_BATCH_MAX_MESSAGES:-}"
 BATCH_MAX_BYTES="${OM_BATCH_MAX_BYTES:-}"
 CONSUME="${OM_CONSUME:-0}"
+CONSUME_CONC="${OM_CONSUME_CONCURRENCY:-8}"
 # Shared avoids Exclusive ConsumerBusy when a prior consume session lingers on Broker.
 SUB_MODE="${OM_SUB_MODE:-Shared}"
 AUTH="${OM_AUTH_TOKEN:-dev-token}"
@@ -43,6 +44,7 @@ run_incluster() {
     --env=OM_CONCURRENCY="$CONC" \
     --env=OM_PIPELINE="$PIPE" \
     --env=OM_CONSUME="$CONSUME" \
+    --env=OM_CONSUME_CONCURRENCY="$CONSUME_CONC" \
     --env=OM_SUB_MODE="$SUB_MODE" \
     --env=OM_REPORT="/tmp/${REPORT_NAME}" \
     "${extra_env[@]}" \
@@ -83,6 +85,7 @@ run_portforward() {
   OM_PIPELINE="$PIPE" \
   OM_BATCH_LINGER_MS="$BATCH_LINGER_MS" \
   OM_CONSUME="$CONSUME" \
+  OM_CONSUME_CONCURRENCY="$CONSUME_CONC" \
   OM_SUB_MODE="$SUB_MODE" \
   OM_REPORT="$REPORT" \
   ${BATCH_MAX_MESSAGES:+OM_BATCH_MAX_MESSAGES="$BATCH_MAX_MESSAGES"} \

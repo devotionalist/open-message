@@ -312,6 +312,7 @@ sequenceDiagram
 
 - 滚本：当前本仍可写时预先 Create 后继；切换时 Cas 挂链并立刻写新本；旧本排空后自动 Close  
 - 写失败换 fragment：由 **open-ledger Client** 更新其 LedgerMeta（Broker 不写）  
+- 幂等开启（`PERSIST_IDEM`）：每个 producer 首次 hydrate 读一次 `idem/…`；之后内存去重；Receipt 前按 producer 合并 Cas，禁止每条 Send 各做一次 Meta get + Cas  
 
 - Owner 变更 / Recover：Fence 相关 Meta 状态  
 
@@ -319,7 +320,7 @@ sequenceDiagram
 
 - Cursor 按订阅限速刷盘：每个 `(topic, sub)` 默认最快 **1000ms** 写一次 CursorStore（`OM_CURSOR_FLUSH_MS`）；扫描周期 50ms，每轮最多刷 `OM_CURSOR_FLUSH_MAX`（默认 1024）个脏订阅。禁止用 Broker 全局 50ms/256 条把大量脏订阅同时打成 CAS。  
 - 同一刷盘内每 `(topic, sub)` **一次**主 cursor CAS（`cas_flush_acks` 合并 cumulative + individual）；individual 另按 ledger 拆 key，value 同样是区间 AckSet  
-- Shared 刷盘带上 Index 链与各本 `lastEntryId`：连续 ack 合并进 `markDelete`，CLOSED 本确认完后跨本继续合并；Subscribe / trim 也会 compact 已有 cursor  
+- Shared 刷盘带上账本链与各本 `lastEntryId`：Owner 已 load 时用内存 `ledger_ids`，禁止每次刷盘 `get_index`；CLOSED 本的 last/state 走 Close/load 预热后的 LedgerMeta 缓存。连续 ack 合并进 `markDelete`，CLOSED 本确认完后跨本继续合并；Subscribe / trim 也会 compact 已有 cursor  
 - 订阅创建、Unload 前强制 flush  
 
 若做成「每 Produce/每 Ack 都同步 Cas Metadata」，Meta 会先于 Bookie 成为瓶颈，**违反 §7 目标与扩容模型**——视为设计缺陷。

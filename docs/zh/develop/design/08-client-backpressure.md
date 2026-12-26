@@ -47,8 +47,8 @@ SendError(NotOwner|Fenced) → 禁止盲目重试同连接；先 Lookup
 
 ```text
 Subscribe → Flow(initialPermits)
-Broker 仅在 permits>0 时 Message 推送
-Client 处理完 → Ack；队列低于水位 → Flow(增量)
+Broker 仅在 permits>0 时 Message 推送（packed 按拆开条数扣 permits）
+Client 本地拆包、处理完 → Ack（SDK 默认合并）；队列低于水位 → Flow(增量)
 ```
 
 | 背压来源 | 行为 |

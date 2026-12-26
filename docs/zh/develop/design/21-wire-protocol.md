@@ -65,7 +65,7 @@ CommandHeader {
 | BatchSend / BatchSendReceipt / BatchSendError | C↔B | producer_id；`messages[]` 每条自带消息头 + `payloadLen`；`results[]` | N 段消息体按序拼接 |
 | Subscribe / SubscribeSuccess | C↔B | topic, sub, mode(Exclusive\|Failover\|Shared\|Key_Shared), earliest/latest；可选 `requireExisting` | — |
 | Flow | C→B | consumer_id, permits | — |
-| Message | B→C | consumer_id, ledger_id, entry_id, redelivery, batch_index?；**原样回传**消息头 `partitionKey` / `orderingKey` / `properties` | 消息体 |
+| Message | B→C | consumer_id, ledger_id, entry_id, redelivery；packed 时带 `numMessages` 与可选 `ackSet`；单条回传消息头 | 单条：业务体；packed：ledger `OMB1`/`OMB2` 原文 |
 | Ack / AckResponse | C↔B | cumulative 或 individual 位点 | — |
 | Nack | C→B | consumerId + ledgerId/entryId + optional redelivery | 入重投队列；Broker **不**写 DLQ |
 | CloseProducer / CloseConsumer | C→B | producerId / consumerId | 回 CloseProducerSuccess / CloseConsumerSuccess；缺 id 仍成功（幂等） |
@@ -139,7 +139,9 @@ BatchSendError {
 }
 ```
 
-**BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（见下「Ledger 内 payload」），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`；**首次写入的消息头**随该 MessageID 保留，重发不覆盖。消费侧拆包按 `batchIndex` 投递 `Message`，每条带该条消息头。Proxy 改写 id、透传消息头；不解析业务消息体。与 `Send.num_messages`（单 Send 帧内打包）正交。
+**BatchSend 语义**：Broker 将 N 条编码为 **一个** ledger payload（见下「Ledger 内 payload」），**一次** Append；占用 **1** 个 pipeline permit；失败整 entry 重试（无耐久前缀）。`results[]` 共享同一 `(ledgerId, entryId)`，带 `batchIndex` `0..N-1`。幂等：任一条命中则要求本批全部命中且同一 `(ledger, entry)`，否则 `InvalidFrame`；**首次写入的消息头**随该 MessageID 保留，重发不覆盖。
+
+**消费（对齐 Pulsar）**：Broker 对 packed entry **整批**投递一条 `Message`：payload 为 ledger 内 `OMB1`/`OMB2` 原文，body 带 `numMessages`；重投可带 `ackSet`（已确认的 `batchIndex` 列表），客户端跳过这些下标。SDK 在本地拆包，业务仍按条 `Receive`。单条 entry（raw / `OMH1`）仍投递一条拆好的 `Message`（消息头在 body）。Flow permits 按 **拆开后的条数** 扣减。Shared / Key_Shared 对 packed 消息按 `batchIndex` individual Ack；同一 entry 全部下标确认后才推进 cursor。SDK 默认把 Ack **合并** 100ms 或最多 1000 条再发（对齐 Pulsar `acknowledgmentGroupTime` / `maxAcknowledgmentGroupSize`）。Proxy 改写 consumerId、透传 packed payload；不拆包、不解析业务消息体。与 `Send.num_messages`（单 Send 帧内打包）正交。
 
 **为何 results 可改走 payload**：问题是 `header_len` 只有 u16，N=1000 的完整 `results[]`（每条含 lid/eid/batchIndex）会超过 65535，Broker 写不出回执，生产侧一直等。选型是保留小批次 header 形态，仅超限时把同一 JSON 数组放到 payload。放弃把 `header_len` 改成 u32（破现有帧布局）以及砍掉每条 lid/eid（改已定 schema）。代价是 Client 必须兼容两种回执位置。验收：N=32 仍走 header；N=1000 回执可编码且压测能收到 BatchSendReceipt。
 
@@ -200,10 +202,10 @@ Flow { consumer_id, permits }          // 增量许可；见 08
 Ack {
   consumer_id
   cumulative?: Position
-  individual?: Position[]              // M3 Shared
+  individual?: Position[]              // M3 Shared；packed 须带 batchIndex 或 ackSet
 }
-Position { ledger_id, entry_id, batch_index? }
-Nack { consumer_id, ledger_id, entry_id, redelivery? }
+Position { ledger_id, entry_id, batch_index?, ackSet?: uint32[] }
+Nack { consumer_id, ledger_id, entry_id, batch_index?, redelivery? }
 ```
 
 `requireExisting` 缺省 `false`：普通生产/订阅仍可在首次访问时建 topic。客户端开启 DLQ 时必须带 `true`，以免 DLQ 路径自动建 topic。Broker **不**在 Nack 超限时写 DLQ；`Message.redelivery` 为权威计数。
@@ -261,7 +263,7 @@ Nack { consumer_id, ledger_id, entry_id, redelivery? }
 | M1 | 进程内 API 等价语义；可不落帧 |
 | M2 | 本帧格式 + 单语言 SDK + Proxy 转发 + 幂等字段 |
 | M3 | 压缩、entry 内 batch、chunk、鉴权扩展；Key_Shared 策略体 |
-| M2+ | **BatchSend**（多消息一 entry 客户端攒批）已定 wire；SDK linger 默认行为 |
+| M2+ | **BatchSend**（多消息一 entry 客户端攒批）已定 wire；SDK 默认 linger **10ms**、最多 **1000** 条、最多 **128 KiB** |
 
 ## 10. 验收
 
@@ -269,4 +271,4 @@ Nack { consumer_id, ledger_id, entry_id, redelivery? }
 2. 旧 Client 连新 Server：协商失败则干净断开。  
 3. Proxy 杀连接后 Client 重连 Lookup 可恢复。  
 4. 同 sequence_id 重发（幂等开）→ 相同 MessageID Receipt。  
-5. Send / BatchSend 消息头与 properties 经 Proxy 落盘后，消费 `Message` 原样带回；旧无头 entry 投递空头。  
+5. Send / BatchSend 消息头与 properties 经 Proxy 落盘后，消费拆包后的业务消息原样带回；旧无头 entry 投递空头。packed BatchSend 在线上是一条 `Message`（`numMessages` + `OMB1`/`OMB2`），SDK 拆成 N 条。  

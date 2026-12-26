@@ -464,6 +464,9 @@ impl Broker {
             } else {
                 self.trim_deleted.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(rt) = self.topic_runtime(&tn.as_str()) {
+                rt.ml.entry_cache().drop_ledger(*lid);
+            }
         }
 
         if let Some(rt) = self.topic_runtime(&tn.as_str()) {

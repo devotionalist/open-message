@@ -251,7 +251,7 @@ sequenceDiagram
       ML-->>Own: entries
     end
     Own-->>C: Message(MessageID, payload)
-    Note over Own: permits--
+    Note over Own: permits -= unpacked count
   end
 
   C->>Own: AckCumulative(MessageID)

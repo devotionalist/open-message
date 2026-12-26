@@ -10,12 +10,14 @@
 //! predecessors, orphans an unused successor, and clears the index open pointer.
 
 use crate::e1_policy::{self, E1LossPolicy};
+use crate::entry_cache::{EntryCache, SharedEntryCache};
 use crate::inject::FaultInject;
 use crate::quota::Limiter;
+use bytes::Bytes;
 use om_metadata::{E1WaitRecord, Store};
 use om_ol::{QuorumPolicy, RemoteOl};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +72,8 @@ pub struct ManagedLedger {
     inflight: Arc<Mutex<HashMap<u64, u32>>>,
     /// E=1 continue-service policy; default on.
     e1_loss: E1LossPolicy,
+    /// Broker-wide (or test-local) tailing cache; not durable authority.
+    cache: SharedEntryCache,
 }
 
 /// Consume action for an E=1 ledger under [`E1LossPolicy`].
@@ -95,6 +99,9 @@ struct Inner {
     /// Topic ledger chain mirrored from the index; updated on load/open/roll.
     /// Avoids a Meta `get_index` round-trip on every dispatcher read.
     ledger_ids: Vec<u64>,
+    /// E=1 wait records mirrored from the index. Consume hint reads this map
+    /// instead of `get_index` on the hot path.
+    e1_wait: BTreeMap<u64, E1WaitRecord>,
 }
 
 impl ManagedLedger {
@@ -133,6 +140,7 @@ impl ManagedLedger {
                 closing: Vec::new(),
                 fenced: false,
                 ledger_ids: Vec::new(),
+                e1_wait: BTreeMap::new(),
             })),
             roll_lock: Arc::new(AsyncMutex::new(())),
             prepare_lock: Arc::new(AsyncMutex::new(())),
@@ -140,6 +148,7 @@ impl ManagedLedger {
             drain: Arc::new(Notify::new()),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             e1_loss: E1LossPolicy::default(),
+            cache: Arc::new(EntryCache::from_env()),
         }
     }
 
@@ -147,6 +156,19 @@ impl ManagedLedger {
     pub fn with_e1_loss_policy(mut self, policy: E1LossPolicy) -> Self {
         self.e1_loss = policy;
         self
+    }
+
+    /// Share a broker-wide [`EntryCache`] (call before wrapping in [`Arc`]).
+    ///
+    /// Steps: replace the per-ledger default cache with `cache`.
+    pub fn with_entry_cache(mut self, cache: SharedEntryCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Shared EntryCache handle (metrics / tests).
+    pub fn entry_cache(&self) -> SharedEntryCache {
+        Arc::clone(&self.cache)
     }
 
     /// Current open ledger id, if loaded and not cleared.
@@ -199,7 +221,8 @@ impl ManagedLedger {
     ///    when that ledger applies; otherwise mark orphan and [`Self::reset_index_and_open`].
     /// 3. Recover leftover OPEN ledgers still listed on the chain (roll close missed).
     /// 4. [`Self::open_and_prepare`] after recover, E=1 wait, no open id, or NotFound index.
-    /// 5. Propagate other metadata errors.
+    /// 5. [`Self::warm_ledger_meta`] so later consume/flush reads hit the process cache.
+    /// 6. Propagate other metadata errors.
     pub async fn load(&self) -> anyhow::Result<()> {
         match self
             .meta
@@ -210,6 +233,7 @@ impl ManagedLedger {
                 {
                     let mut g = self.inner.lock();
                     g.ledger_ids = rec.value.ledger_ids.clone();
+                    g.e1_wait = rec.value.e1_wait.clone();
                 }
                 let keep_open = rec.value.open_ledger_id;
                 if let Some(open) = keep_open {
@@ -220,19 +244,43 @@ impl ManagedLedger {
                             self.note_e1_wait(open, lac).await?;
                         } else {
                             let _ = self.ol.mark_orphan(open).await;
-                            return self
-                                .reset_index_and_open(rec.version)
+                            self.reset_index_and_open(rec.version)
                                 .await
-                                .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"));
+                                .map_err(|e2| anyhow::anyhow!("{e}; reset: {e2}"))?;
+                            self.warm_ledger_meta().await;
+                            return Ok(());
                         }
                     }
                 }
                 self.recover_stale_open_chain(&rec.value.ledger_ids, keep_open)
                     .await;
-                self.open_and_prepare().await
+                self.open_and_prepare().await?;
+                self.warm_ledger_meta().await;
+                Ok(())
             }
-            Err(om_metadata::Error::NotFound) => self.open_and_prepare().await,
+            Err(om_metadata::Error::NotFound) => {
+                self.open_and_prepare().await?;
+                self.warm_ledger_meta().await;
+                Ok(())
+            }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Purpose: Prefetch LedgerMeta for every id on the local chain into the OL process cache.
+    ///
+    /// Steps:
+    /// 1. Clone [`Self::ledger_ids_cached`].
+    /// 2. [`RemoteOl::ledger_meta`] each id (writer slot, cache, or one Oxia get).
+    /// 3. Ignore per-ledger errors so load still succeeds; consume may retry later.
+    ///
+    /// Used after [`Self::load`] so dispatch / cursor flush do not `spawn_blocking`
+    /// a Meta get on the first read of a CLOSED ledger this Owner did not write.
+    async fn warm_ledger_meta(&self) {
+        for id in self.ledger_ids_cached() {
+            if let Err(e) = self.ol.ledger_meta(id).await {
+                tracing::debug!(ledger_id = id, error = %e, "warm LedgerMeta skipped");
+            }
         }
     }
 
@@ -560,6 +608,7 @@ impl ManagedLedger {
             g.ready = true;
             g.fenced = false;
             g.ledger_ids = vec![id];
+            g.e1_wait.clear();
         }
         self.prepare_if_open_has_entries().await;
         Ok(())
@@ -794,7 +843,7 @@ impl ManagedLedger {
     /// 3. Return `(open_id, OL result)` so the caller can decide whether to roll.
     async fn append_once(
         &self,
-        payload: &[u8],
+        payload: Bytes,
     ) -> anyhow::Result<(u64, Result<u64, om_ol::Error>)> {
         let open_id = self.claim_writable().await?;
         let _inflight = InflightGuard {
@@ -804,7 +853,7 @@ impl ManagedLedger {
         if self.inject.take_ol_down() {
             anyhow::bail!("{}", crate::keys::fail::INJECT_OL);
         }
-        let result = self.ol.append(open_id, payload.to_vec()).await;
+        let result = self.ol.append_bytes(open_id, payload).await;
         Ok((open_id, result))
     }
 
@@ -818,9 +867,18 @@ impl ManagedLedger {
     ///
     /// Invariant: Create of the successor is not performed on this path when pre-create already ran.
     pub async fn append(&self, payload: &[u8]) -> anyhow::Result<(u64, u64)> {
-        let (open_id, result) = self.append_once(payload).await?;
+        self.append_bytes(Bytes::copy_from_slice(payload)).await
+    }
+
+    /// Same as [`Self::append`] with a shared payload buffer.
+    ///
+    /// Steps: [`Self::append_once`]; on fence/seal/unavailable roll and retry once;
+    /// write-through the EntryCache after Qa success.
+    pub async fn append_bytes(&self, payload: Bytes) -> anyhow::Result<(u64, u64)> {
+        let (open_id, result) = self.append_once(payload.clone()).await?;
         match result {
             Ok(eid) => {
+                self.cache.insert(open_id, eid, payload);
                 self.spawn_prepare();
                 Ok((open_id, eid))
             }
@@ -829,8 +887,10 @@ impl ManagedLedger {
             | Err(om_ol::Error::Unavailable(_)) => {
                 self.ol.advance_ensemble(self.policy.e as usize);
                 self.roll().await?;
-                let (open_id, result) = self.append_once(payload).await?;
-                Ok((open_id, result?))
+                let (open_id, result) = self.append_once(payload.clone()).await?;
+                let eid = result?;
+                self.cache.insert(open_id, eid, payload);
+                Ok((open_id, eid))
             }
             Err(e) => Err(e.into()),
         }
@@ -1011,6 +1071,7 @@ impl ManagedLedger {
             g.fenced = true;
             g.ready = false;
             g.ledger_ids.clear();
+            g.e1_wait.clear();
             let closing = std::mem::take(&mut g.closing);
             (g.open_id.take(), g.prepared_id.take(), closing)
         };
@@ -1043,11 +1104,109 @@ impl ManagedLedger {
         Ok(())
     }
 
-    /// Read one entry from OL by ledger/entry id.
+    /// Read one entry: EntryCache first, then OL.
     ///
-    /// Steps: delegate to [`RemoteOl::read`] (async bookie ReadEntry) and map errors.
-    pub async fn read_entry(&self, ledger_id: u64, entry_id: u64) -> anyhow::Result<Vec<u8>> {
-        Ok(self.ol.read(ledger_id, entry_id).await?)
+    /// Steps:
+    /// 1. Return a cache hit without contacting bookies.
+    /// 2. On miss, [`RemoteOl::read`] (async bookie ReadEntry).
+    /// 3. Insert the payload into the cache and return it.
+    ///
+    /// Failure: OL errors propagate; a miss is not treated as absence.
+    pub async fn read_entry(&self, ledger_id: u64, entry_id: u64) -> anyhow::Result<Bytes> {
+        if let Some(hit) = self.cache.get(ledger_id, entry_id) {
+            return Ok(hit);
+        }
+        let payload = Bytes::from(self.ol.read(ledger_id, entry_id).await?);
+        self.cache.insert(ledger_id, entry_id, payload.clone());
+        Ok(payload)
+    }
+
+    /// Read a contiguous prefix starting at `from_entry_id`, at most `max` entries.
+    ///
+    /// Steps:
+    /// 1. Serve a fully cached prefix without OL when every id in `[from, from+max)` hits.
+    /// 2. Otherwise [`RemoteOl::read_entries`] for the window (range Bookie read).
+    ///    A range error is logged and treated as an empty fetch so step 4 can run.
+    /// 3. Insert each returned payload into the cache.
+    /// 4. If the range fails or is shorter than `max` but the first id should exist,
+    ///    fall back to [`Self::read_entry`] for remaining ids until a miss.
+    ///    A fallback miss is logged with the ledger and entry id.
+    ///
+    /// Returns pairs in log order. An empty vec means the first id was not readable
+    /// (caller must not skip the ledger).
+    pub async fn read_entries(
+        &self,
+        ledger_id: u64,
+        from_entry_id: u64,
+        max: usize,
+    ) -> anyhow::Result<Vec<(u64, Bytes)>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cached = Vec::with_capacity(max);
+        for i in 0..max {
+            let eid = from_entry_id.saturating_add(i as u64);
+            match self.cache.get(ledger_id, eid) {
+                Some(p) => cached.push((eid, p)),
+                None => break,
+            }
+        }
+        if cached.len() == max {
+            return Ok(cached);
+        }
+        let start = from_entry_id.saturating_add(cached.len() as u64);
+        let need = max - cached.len();
+        // Range RPC can fail on an oversized frame or a transient replica error.
+        // Fall back to single ReadEntry so consume still drains.
+        let fetched = match self.ol.read_entries(ledger_id, start, need).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!(
+                    ledger_id,
+                    start,
+                    need,
+                    error = %e,
+                    "range read failed; falling back to ReadEntry"
+                );
+                Vec::new()
+            }
+        };
+        let mut expect = start;
+        for (eid, payload) in fetched {
+            if eid != expect {
+                tracing::warn!(
+                    ledger_id,
+                    expect,
+                    got = eid,
+                    "range read returned a non-contiguous id; falling back to ReadEntry"
+                );
+                break;
+            }
+            let bytes = Bytes::from(payload);
+            self.cache.insert(ledger_id, eid, bytes.clone());
+            cached.push((eid, bytes));
+            expect = expect.saturating_add(1);
+        }
+        // Range merge can stop early on a striped miss; fill remaining ids with
+        // single reads. Caller caps `max` by last entry id so a miss means stop.
+        while cached.len() < max {
+            let eid = from_entry_id.saturating_add(cached.len() as u64);
+            match self.read_entry(ledger_id, eid).await {
+                Ok(p) => cached.push((eid, p)),
+                Err(e) => {
+                    tracing::warn!(
+                        ledger_id,
+                        entry_id = eid,
+                        filled = cached.len(),
+                        max,
+                        error = %e,
+                        "single read fallback stopped"
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(cached)
     }
 
     /// True when OL confirmed `entry_id` is absent on every reachable replica.
@@ -1067,19 +1226,19 @@ impl ManagedLedger {
 
     /// Consume hint for `ledger_id` under the E=1 loss policy.
     ///
-    /// Policy off or `E > 1` always returns [`E1ConsumeHint::Read`].
+    /// Steps:
+    /// 1. Policy off → [`E1ConsumeHint::Read`].
+    /// 2. Look up the in-memory `e1_wait` cache (no Meta round-trip on the hot path).
+    /// 3. Missing wait → Read. `lost` → Lost.
+    /// 4. Replica writable → Read; otherwise Wait (do not skip).
+    ///
+    /// `E > 1` ledgers are never recorded in `e1_wait`, so they return Read.
     pub async fn e1_consume_hint(&self, ledger_id: u64) -> E1ConsumeHint {
         if !self.e1_loss.enabled {
             return E1ConsumeHint::Read;
         }
-        let Ok(rec) = self
-            .meta
-            .get_index(&self.tenant, &self.namespace, &self.topic)
-            .await
-        else {
-            return E1ConsumeHint::Read;
-        };
-        let Some(wait) = rec.value.e1_wait.get(&ledger_id) else {
+        let wait = self.inner.lock().e1_wait.get(&ledger_id).cloned();
+        let Some(wait) = wait else {
             return E1ConsumeHint::Read;
         };
         if wait.lost {
@@ -1190,11 +1349,15 @@ impl ManagedLedger {
         {
             Ok(rec) => {
                 let ids = rec.value.ledger_ids;
-                self.inner.lock().ledger_ids = ids.clone();
+                let mut g = self.inner.lock();
+                g.ledger_ids = ids.clone();
+                g.e1_wait = rec.value.e1_wait;
                 Ok(ids)
             }
             Err(om_metadata::Error::NotFound) => {
-                self.inner.lock().ledger_ids.clear();
+                let mut g = self.inner.lock();
+                g.ledger_ids.clear();
+                g.e1_wait.clear();
                 Ok(vec![])
             }
             Err(e) => Err(e.into()),
@@ -1271,7 +1434,10 @@ impl ManagedLedger {
                 .cas_index(&self.tenant, &self.namespace, &self.topic, rec.version, &v)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.inner.lock().e1_wait = v.e1_wait;
+                    return Ok(());
+                }
                 Err(om_metadata::Error::VersionConflict) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -1295,7 +1461,10 @@ impl ManagedLedger {
                 .cas_index(&self.tenant, &self.namespace, &self.topic, rec.version, &v)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.inner.lock().e1_wait = v.e1_wait;
+                    return Ok(());
+                }
                 Err(om_metadata::Error::VersionConflict) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -1327,6 +1496,7 @@ impl ManagedLedger {
                 .await
             {
                 Ok(_) => {
+                    self.inner.lock().e1_wait = v.e1_wait;
                     tracing::warn!(ledger_id, lac, "E=1 ledger marked lost");
                     return Ok(());
                 }

@@ -24,7 +24,13 @@ B0_PORT="${OM_B0_PORT:-16651}"
 B1_PORT="${OM_B1_PORT:-16652}"
 B2_PORT="${OM_B2_PORT:-16653}"
 PIDS=()
-cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done; }
+cleanup() {
+  for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done
+  # Leave default retention 0 unless the operator overrode OM_MATRIX_RETENTION_MS.
+  if [[ "${OM_MATRIX_KEEP_RETENTION:-0}" != "1" ]]; then
+    set_ns_retention 0 >/dev/null 2>&1 || true
+  fi
+}
 trap cleanup EXIT
 
 # Host omscenario cannot resolve *.svc.cluster.local; rewrite Lookup owners via port-forwards.
@@ -75,6 +81,27 @@ echo "==> build omscenario (release)"
 # Host build must not inherit musl linker flags from OL image builds.
 unset RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER || true
 cargo build --release -p omscenario
+
+# Default namespace retention is 0: fully-acked CLOSED ledgers trim immediately.
+# Earliest history checks (M-A4 / C-AP) need a short retention window so a Latest
+# or caught-up cursor cannot delete unread history before the next subscribe.
+MATRIX_RETENTION_MS="${OM_MATRIX_RETENTION_MS:-900000}"
+set_ns_retention() {
+  local ms="$1"
+  local pod
+  pod="$(kubectl -n "$NS_OM" get pods -l app=broker --field-selector=status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}')"
+  if [[ -z "$pod" ]]; then
+    echo "no Running broker for namespace retention" >&2
+    return 1
+  fi
+  kubectl -n "$NS_OM" exec "$pod" -- omctl --token "$AUTH" namespaces set-policy public default \
+    --retention-ms "$ms" --min-brokers 1 --min-bookies 3 >/dev/null
+  # Brokers reload namespace policy on the trim tick (default 10s).
+  sleep 12
+}
+echo "==> set public/default retention_ms=${MATRIX_RETENTION_MS} for Earliest history"
+set_ns_retention "$MATRIX_RETENTION_MS"
 
 echo "==> port-forward proxy/brokers"
 kubectl -n "$NS_OM" port-forward svc/proxy "${PROXY_PORT}:6650" >/tmp/om-sc-pf-proxy.log 2>&1 &
@@ -396,23 +423,35 @@ else
 fi
 
 # Helper: PRE scenario → kill Owner Pod from INJECT_KILL_POD → Ready → refresh PF → POST.
+# Leave `set +e` for the caller: a non-zero return must not abort the matrix (`set -e`).
 run_owner_kill_pair() {
   local pre="$1"
   local post="$2"
   local topic="$3"
   local pre_out="/tmp/om-sc-${pre}.out"
   local post_out="/tmp/om-sc-${post}.out"
+  local pre_rc=1
+  local post_rc=1
+  local attempt
   set +e
-  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-  OM_OWNER_MAP="$(owner_map_env)" \
-  OM_AUTH_TOKEN="$AUTH" \
-  OM_MSG_COUNT="${OM_MSG_COUNT:-16}" \
-  OM_TOPIC="$topic" \
-  OM_SCENARIO="$pre" \
-    ./target/release/omscenario >"$pre_out" 2>&1
-  local pre_rc=$?
-  set -e
-  cat "$pre_out"
+  refresh_pfs
+  for attempt in 1 2 3; do
+    OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+    OM_OWNER_MAP="$(owner_map_env)" \
+    OM_AUTH_TOKEN="$AUTH" \
+    OM_MSG_COUNT="${OM_MSG_COUNT:-16}" \
+    OM_TOPIC="$topic" \
+    OM_SCENARIO="$pre" \
+      ./target/release/omscenario >"$pre_out" 2>&1
+    pre_rc=$?
+    cat "$pre_out"
+    if [[ "$pre_rc" -eq 0 ]] && rg -q 'INJECT_KILL_POD=' "$pre_out"; then
+      break
+    fi
+    echo "    $pre attempt $attempt failed; refresh PF and retry"
+    sleep 3
+    refresh_pfs
+  done
   local pod
   pod="$(rg -o 'INJECT_KILL_POD=[^[:space:]]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
   if [[ -z "$pod" ]]; then
@@ -430,7 +469,6 @@ run_owner_kill_pair() {
   n="$(rg -o 'C_AP_N=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
   fl="$(rg -o 'C_M2X_FIRST_LEDGER=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
   fe="$(rg -o 'C_M2X_FIRST_ENTRY=[0-9]+' "$pre_out" 2>/dev/null | tail -1 | cut -d= -f2 || true)"
-  set +e
   C_AP_HALF="${half:-}" C_AP_N="${n:-}" \
   C_M2X_FIRST_LEDGER="${fl:-}" C_M2X_FIRST_ENTRY="${fe:-}" \
   OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
@@ -440,8 +478,7 @@ run_owner_kill_pair() {
   OM_TOPIC="$topic" \
   OM_SCENARIO="$post" \
     ./target/release/omscenario >"$post_out" 2>&1
-  local post_rc=$?
-  set -e
+  post_rc=$?
   cat "$post_out"
   [[ "$pre_rc" -eq 0 && "$post_rc" -eq 0 ]]
 }
@@ -475,9 +512,9 @@ fi
 # C-WS: assign Warm Standby on peer broker, promote under short traffic, smoke.
 echo "==> C-WS Warm Standby promote under traffic"
 bundle_for_topic() {
-  local topic_leaf="$1"
-  python3 - <<PY
-import struct
+  python3 - "$1" <<'PY'
+import sys
+topic_leaf = sys.argv[1]
 name = f"public/default/{topic_leaf}".encode()
 h = 0x811c9dc5
 for b in name:
@@ -654,20 +691,47 @@ orphan_marked_sum() {
 # C-Combo: Index CAS fail after OL Create → MarkOrphan, no false Receipt (design 12 §3).
 echo "==> C-Combo half-write / index CAS fail inject"
 set +e
-fault_clear_all
-ORPHAN_BEFORE="$(orphan_marked_sum)"
-fault_arm_all index_cas_fail 2
-ARM_RC=$?
+ARM_RC=1
+COMBO_FAIL_RC=0
+ORPHAN_BEFORE=0
+ORPHAN_AFTER=0
 COMBO_TOPIC="public/default/c-combo-${STAMP}"
-OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
-OM_OWNER_MAP="$(owner_map_env)" \
-OM_AUTH_TOKEN="$AUTH" \
-OM_MSG_COUNT=4 \
-OM_TOPIC="$COMBO_TOPIC" \
-OM_SCENARIO=P-ONLY \
-  ./target/release/omscenario >/tmp/om-sc-C-Combo-fail.out 2>&1
-COMBO_FAIL_RC=$?
-ORPHAN_AFTER="$(orphan_marked_sum)"
+for combo_attempt in 1 2 3; do
+  refresh_pfs
+  for pair in "broker-0:$A0" "broker-1:$A1" "broker-2:$A2"; do
+    pod="${pair%%:*}"
+    port="${pair##*:}"
+    if ! nc -z 127.0.0.1 "$port" 2>/dev/null; then
+      kubectl -n "$NS_OM" port-forward pod/"$pod" "${port}:8080" >/tmp/om-sc-pf-a-${pod}.log 2>&1 &
+      PIDS+=($!)
+    fi
+  done
+  for port in "$A0" "$A1" "$A2"; do
+    for _ in $(seq 1 40); do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.25; done
+  done
+  fault_clear_all
+  ORPHAN_BEFORE="$(orphan_marked_sum)"
+  fault_arm_all index_cas_fail 2
+  ARM_RC=$?
+  OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
+  OM_OWNER_MAP="$(owner_map_env)" \
+  OM_AUTH_TOKEN="$AUTH" \
+  OM_MSG_COUNT=4 \
+  OM_TOPIC="${COMBO_TOPIC}-${combo_attempt}" \
+  OM_SCENARIO=P-ONLY \
+    ./target/release/omscenario >/tmp/om-sc-C-Combo-fail.out 2>&1
+  COMBO_FAIL_RC=$?
+  ORPHAN_AFTER="$(orphan_marked_sum)"
+  for _ in $(seq 1 10); do
+    [[ "$ORPHAN_AFTER" -gt "$ORPHAN_BEFORE" ]] && break
+    sleep 0.5
+    ORPHAN_AFTER="$(orphan_marked_sum)"
+  done
+  if [[ $ARM_RC -eq 0 && $COMBO_FAIL_RC -ne 0 && "$ORPHAN_AFTER" -gt "$ORPHAN_BEFORE" ]]; then
+    break
+  fi
+  echo "    C-Combo attempt $combo_attempt arm=$ARM_RC fail_rc=$COMBO_FAIL_RC orphan ${ORPHAN_BEFORE}->${ORPHAN_AFTER}; retry"
+done
 fault_clear_all
 OM_SERVICE_URL="127.0.0.1:${PROXY_PORT}" \
 OM_OWNER_MAP="$(owner_map_env)" \

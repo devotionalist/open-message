@@ -50,7 +50,7 @@ SDKs coalesce into **BatchSend** by default; the Broker packs N messages into **
 | Wire | `BatchSend` / `BatchSendReceipt` / `BatchSendError` (design 21) |
 | MessageID | `(ledgerId, entryId, batchIndex)` |
 | Backpressure | A batch uses **1** pending / pipeline slot |
-| SDK default | **BatchSend on by default** (linger ≈10ms, max ≈32); set `DisableBatching` / `disable_batching` for single `Send` |
+| SDK default | **BatchSend on by default** (linger **10 ms**, max **1000** messages, max **128 KiB**); set `DisableBatching` / `disable_batching` for single `Send` |
 | Failure | Retry the whole batch (no durable prefix) |
 
 Stress: `OM_BATCH_LINGER_MS` / `OM_BATCH_MAX_MESSAGES` / `OM_BATCH_MAX_BYTES` (`omstress`).

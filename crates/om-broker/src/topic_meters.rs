@@ -154,7 +154,13 @@ impl TopicMeters {
 
     /// Count one Message frame written to a consumer of this topic.
     pub fn consume(&self, bytes: u64, redelivery: u32) {
-        self.consume_messages.fetch_add(1, Ordering::Relaxed);
+        self.consume_n(bytes, redelivery, 1);
+    }
+
+    /// Count `n` unpacked business messages for one wire `Message` frame on this topic.
+    pub fn consume_n(&self, bytes: u64, redelivery: u32, n: u32) {
+        self.consume_messages
+            .fetch_add(u64::from(n.max(1)), Ordering::Relaxed);
         self.consume_bytes.fetch_add(bytes, Ordering::Relaxed);
         if redelivery > 0 {
             self.redeliver.fetch_add(1, Ordering::Relaxed);

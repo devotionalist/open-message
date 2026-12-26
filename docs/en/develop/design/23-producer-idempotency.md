@@ -37,9 +37,9 @@ sequence_id: uint64   // Client monotonic
 | Item | Convention |
 |---|---|
 | Dedupe grain | On Owner: `lastSequenceId` + ring buffer `seq → MessageID` |
-| Window | Last **N** (suggest N≥1024); out-of-window policy configurable (reject / treat as new write) |
+| Window | Last **1024** receipts per `(topic, producer)`; overflow drops the oldest seq (no whole-map clear) |
 | M2 persistence | **Owner memory only** (Unload may best-effort flush snapshot to successor; crash loses it) |
-| M3 persistence | OM Meta `idem/{topic}/{producer_name}`: `lastSeq` + window summary; async Cas with Receipt |
+| M3 persistence | OM Meta `idem/{topic}/{producer_name}`: `lastSeq` + window. The Owner **hydrates once** on the first idempotent Send; later hot-path lookups are memory-only. Before Receipt, persist **coalesces Cas per producer** (BatchSend / concurrent Sends share one write). Drain / Unload force-flush dirty receipts. After failover the new Owner hydrates again. |
 
 ## 3. Protocol fields
 

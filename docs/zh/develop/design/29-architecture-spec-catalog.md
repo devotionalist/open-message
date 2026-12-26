@@ -53,6 +53,7 @@
 | 切主后业务重复 | 分阶段幂等 | M2 同 Owner；M3 Meta 跨切主；用户文档诚实承诺 | 23、33、user/ |
 | 单条 Send 帧开销大、对不齐 Kafka client batch | 客户端攒批 → **同 entry 打包** | `BatchSend` → 1×Append + `batchIndex`；pipeline 占 1 槽 | 21、10、33、user/produce |
 | 流量打标 / 追踪标识无法随消息持久化 | 消息头 + properties **全链路透传并落盘** | Send/BatchSend/Message 带 partitionKey / orderingKey / properties；ledger 信封 OMH1/OMB2；旧 raw/OMB1 兼容 | 21、14、33、user/produce、user/consume |
+| packed entry 消费被拆成 N 条线上 Message，帧开销回到消息条数 | Broker **整批**投递；SDK **本地拆包** | 一条 packed `Message`（`numMessages` + `OMB1`/`OMB2`）；`Receive` 仍按条；Shared 按 `batchIndex` Ack；Ack 默认合并 100ms / 1000 条 | 21、18、08、33、user/consume |
 | 毒消息无限重投堵住消费 | **客户端 DLQ，默认关** | 先建 DLQ topic；开启后 SDK 订阅 DLQ，超限写 DLQ 再 Ack 原消息；`requireExisting` | 18 §5.1、21、33、user/consume |
 | 未挂链 ledger 泄漏 | Orphan 安全规则 | MarkOrphan；禁抽样删；默认禁挂回 | 22 |
 | 已消费 CLOSED ledger 占盘 | OM Owner trim 调度 | 全 cursor 越过 + retention；先摘 Index 再 OL Delete | 41、04 |

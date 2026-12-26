@@ -37,9 +37,9 @@ sequence_id: uint64   // Client 单调
 | 项 | 约定 |
 |---|---|
 | 去重粒度 | Owner 上 `lastSequenceId` + 环形缓冲 `seq → MessageID` |
-| 窗口 | 最近 **N** 条（建议 N≥1024）；窗外策略可配（拒 / 当新写） |
+| 窗口 | 每个 `(topic, producer)` 最近 **1024** 条；超窗淘汰最旧 seq，禁止整表清空 |
 | M2 持久化 | **仅 Owner 内存**（Unload 可尽力刷快照到接任者；崩溃则丢） |
-| M3 持久化 | OM Meta `idem/{topic}/{producer_name}`：`lastSeq` + 窗口摘要；随 Receipt 异步 Cas |
+| M3 持久化 | OM Meta `idem/{topic}/{producer_name}`：`lastSeq` + 窗口。Owner 首次幂等 Send **hydrate 一次**；之后热路径只查内存。Receipt 前按 producer **合并 Cas**（BatchSend / 同 producer 并发共用一次写）。Drain / Unload 强制刷未落盘 dirty。切主后新 Owner 再 hydrate。 |
 
 ## 3. 协议字段
 

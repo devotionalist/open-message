@@ -8,6 +8,8 @@ use crate::admin::{serve_admin, serve_metrics};
 use crate::async_pool::AsyncPool;
 use crate::cursor_flush::{CursorChainLookup, CursorFlusher};
 use crate::dispatcher::{ConsumerState, Delivered, Dispatcher};
+use crate::entry_cache::{EntryCache, SharedEntryCache};
+use crate::idem_window::IdemCache;
 use crate::keys::{admin, env as broker_env, fail, stats as stats_keys, status};
 use crate::loadmgr::LoadManager;
 use crate::managed::ManagedLedger;
@@ -23,9 +25,9 @@ use bytes::Bytes;
 use om_metadata::{BrokerNode, LedgerSpan, Position, Store};
 use om_ol::RemoteOl;
 use om_wire::{
-    batch_send_receipt_parts, defaults, env as wire_env, err, fields, initial_position, modes,
-    pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_bytes, write_frame,
-    Frame, Header, MessageHeader, StoredMessage,
+    batch_send_receipt_parts, defaults, encode, env as wire_env, err, fields, initial_position,
+    modes, pack_stored_entry, parse_batch_send_frame, read_frame, types, unpack_batch_bytes,
+    write_frame, write_raw, Frame, Header, MessageHeader, StoredMessage,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -119,16 +121,6 @@ impl TopicRuntime {
     }
 }
 
-/// In-memory idempotency receipt for `(topic, producer_name, sequence_id)`.
-///
-/// Key must include the topic (design 23): a bare `{producer}/{seq}` incorrectly
-/// cross-hits receipts across topics on the same Owner process.
-struct Dedup {
-    seq: u64,
-    ledger_id: u64,
-    entry_id: u64,
-}
-
 /// Default per-connection Send pipeline when `OM_SEND_PIPELINE` is unset (matches [`ConnSession`]).
 const DEFAULT_SEND_PIPELINE: usize = 64;
 /// Assumed max concurrent producer connections for pool sizing when unset.
@@ -199,7 +191,7 @@ impl ProduceJob {
                 self.seq,
                 self.idem,
                 &self.header,
-                &self.payload,
+                self.payload.clone(),
             )
             .await
         {
@@ -368,7 +360,7 @@ pub struct Broker {
     topic_loads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per-topic RED counters; survive unload until the topic is deleted.
     topic_meters: MeterMap,
-    seq_dedup: Mutex<HashMap<String, Dedup>>,
+    idem: IdemCache,
     /// Cleared on drain so new TCP accepts are dropped.
     accepting: AtomicBool,
     /// In-flight produce calls; drain waits until zero.
@@ -393,6 +385,8 @@ pub struct Broker {
     flush: Arc<CursorFlusher>,
     /// Fixed worker tasks + bounded multi-consumer queue for Send → produce.
     produce_pool: AsyncPool<ProduceWork>,
+    /// Broker-wide disposable tailing cache shared by every loaded topic.
+    entry_cache: SharedEntryCache,
 }
 
 impl Broker {
@@ -431,7 +425,7 @@ impl Broker {
             topics: Mutex::new(HashMap::new()),
             topic_loads: Mutex::new(HashMap::new()),
             topic_meters: Mutex::new(HashMap::new()),
-            seq_dedup: Mutex::new(HashMap::new()),
+            idem: IdemCache::new(),
             accepting: AtomicBool::new(true),
             inflight: AtomicI64::new(0),
             produce_ok: AtomicU64::new(0),
@@ -450,6 +444,7 @@ impl Broker {
             load: LoadManager::new(100, rebalance_cooldown),
             flush,
             produce_pool,
+            entry_cache: Arc::new(EntryCache::from_env()),
         });
         broker
             .flush
@@ -877,7 +872,8 @@ impl Broker {
     /// 3. Publish Draining heartbeat via `put_node`.
     /// 4. [`Self::wait_inflight`] until produce counters hit zero (or timeout).
     /// 5. Force [`CursorFlusher::flush_now`] so coalesced cumulative/individual acks persist before unload.
-    /// 6. Snapshot owned bundles and [`Self::unload_bundle`] each (errors logged, drain still returns Ok).
+    /// 6. [`IdemCache::flush_all`] so durable producer receipts persist before unload.
+    /// 7. Snapshot owned bundles and [`Self::unload_bundle`] each (errors logged, drain still returns Ok).
     pub async fn drain(&self) -> anyhow::Result<()> {
         {
             let mut st = self.status.lock();
@@ -893,6 +889,9 @@ impl Broker {
             .await;
         self.wait_inflight().await;
         self.flush.flush_now().await;
+        if let Err(e) = self.idem.flush_all(&self.meta).await {
+            tracing::warn!(error=%e, "idem persist flush on drain failed");
+        }
         let bundles: Vec<_> = self
             .owned
             .lock()
@@ -1110,7 +1109,8 @@ impl Broker {
                 Arc::clone(&self.inject),
                 Arc::clone(&self.orphan_marked),
             )
-            .with_e1_loss_policy(self.cfg.e1_loss),
+            .with_e1_loss_policy(self.cfg.e1_loss)
+            .with_entry_cache(Arc::clone(&self.entry_cache)),
         );
         ml.load().await?;
         let rt: Arc<TopicRuntime> = Arc::new(TopicRuntime {
@@ -1307,6 +1307,9 @@ impl Broker {
             rt.ml.fence_local();
         }
         self.wait_inflight().await;
+        if let Err(e) = self.idem.flush_all(&self.meta).await {
+            tracing::warn!(error=%e, "idem persist flush on unload failed");
+        }
         for rt in &to_close {
             // Flush coalesced cursor CAS before tearing down dispatchers (design 04).
             self.flush.flush_now().await;
@@ -2482,7 +2485,12 @@ impl Broker {
     ///
     /// Steps: `ol.delete(ledger_id)` (also clears the orphan mark).
     pub async fn force_delete_ledger(&self, ledger_id: u64) -> anyhow::Result<()> {
-        self.ol.delete(ledger_id).await.map_err(Into::into)
+        self.ol
+            .delete(ledger_id)
+            .await
+            .map_err(Into::<anyhow::Error>::into)?;
+        self.entry_cache.drop_ledger(ledger_id);
+        Ok(())
     }
 
     /// Purpose: Return namespace policy with broker-level `min_brokers` filled when the stored value is unset.
@@ -2661,11 +2669,11 @@ impl Broker {
     /// Steps:
     /// 1. Parse the topic; bump `inflight` (decremented by [`InflightGuard`] on all exits).
     /// 2. Reject when status is not Serving (`"draining"`).
-    /// 3. If idempotent: check durable metadata receipt (when `persist_idem`) then in-memory `seq_dedup`; on hit return prior `(ledger, entry)`.
+    /// 3. If idempotent: hydrate the producer window once (when `persist_idem`) then memory lookup; on hit return prior `(ledger, entry)`.
     /// 4. Enforce backlog + publish-rate quota; reject with `"quota"` when exceeded.
     /// 5. [`Self::get_or_load_topic`] and require managed ledger `ready`.
     /// 6. Append via managed ledger; on success update backlog accounting.
-    /// 7. Record idempotency receipt in memory (evict map if >4096) and optionally persist to metadata.
+    /// 7. Record idempotency receipt in the per-producer window and coalesced-persist when `persist_idem`.
     /// 8. Poke the dispatcher, bump `produce_ok`, return `(ledger_id, entry_id)`.
     ///
     /// Failure: ownership, not-ready, OL, and quota errors bump `produce_err` before returning.
@@ -2683,7 +2691,7 @@ impl Broker {
             sequence_id,
             idempotent,
             &MessageHeader::default(),
-            payload,
+            Bytes::copy_from_slice(payload),
         )
         .await
     }
@@ -2702,7 +2710,7 @@ impl Broker {
         sequence_id: u64,
         idempotent: bool,
         header: &MessageHeader,
-        payload: &[u8],
+        payload: Bytes,
     ) -> anyhow::Result<(u64, u64)> {
         header
             .validate()
@@ -2711,7 +2719,7 @@ impl Broker {
         stamped.publish_time_ms = Some(self.meta.clock.now_unix_milli());
         let stored = pack_stored_entry(&[StoredMessage {
             header: stamped,
-            payload: Bytes::copy_from_slice(payload),
+            payload,
         }])
         .map_err(|_| anyhow::anyhow!("{}", fail::INVALID_FRAME))?;
         let tn = TopicName::parse(topic).map_err(|e| anyhow::anyhow!(e))?;
@@ -2727,11 +2735,18 @@ impl Broker {
             anyhow::bail!("{}", fail::INJECT_OM_META);
         }
         if idempotent && !producer_name.is_empty() {
-            if let Some(mid) = self.lookup_idem(&tn, producer_name, sequence_id).await {
-                self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
-                self.metrics.idempotent_hit();
-                meters_for(&self.topic_meters, &tn.as_str()).idempotent_hit();
-                return Ok(mid);
+            match self.lookup_idem(&tn, producer_name, sequence_id).await {
+                Ok(Some(mid)) => {
+                    self.idempotent_hit.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.idempotent_hit();
+                    meters_for(&self.topic_meters, &tn.as_str()).idempotent_hit();
+                    return Ok(mid);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.note_topic_produce_err_anyhow(&tn, &e, started);
+                    return Err(e);
+                }
             }
         }
 
@@ -2757,7 +2772,8 @@ impl Broker {
 
         // Append the message (raw, or OMH1 when the header is non-empty).
         let append_started = std::time::Instant::now();
-        let (lid, eid) = rt.ml.append(&stored).await.map_err(|e| {
+        let stored_len = stored.len();
+        let (lid, eid) = rt.ml.append_bytes(Bytes::from(stored)).await.map_err(|e| {
             self.metrics.observe_append(append_started.elapsed(), true);
             self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
@@ -2766,17 +2782,21 @@ impl Broker {
 
         // Account backlog for the published bytes until the first Ack of this entry.
         self.quota
-            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, stored.len() as i64);
+            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, stored_len as i64);
 
         if idempotent && !producer_name.is_empty() {
-            self.record_idem(&tn, producer_name, sequence_id, lid, eid)
-                .await;
+            self.record_idem(&tn, producer_name, &[sequence_id], lid, eid)
+                .await
+                .map_err(|e| {
+                    self.note_topic_produce_err_anyhow(&tn, &e, started);
+                    e
+                })?;
         }
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
-        self.metrics.produce_bytes(stored.len() as u64);
-        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(stored.len() as u64);
+        self.metrics.produce_bytes(stored_len as u64);
+        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(stored_len as u64);
         Ok((lid, eid))
     }
 
@@ -2785,11 +2805,11 @@ impl Broker {
     /// Steps:
     /// 1. Reject empty `seqs` / length mismatch with `parts`.
     /// 2. Inflight + Serving checks (same as [`Self::produce`]).
-    /// 3. If idempotent: look up every seq; all-miss → continue; all-hit same `(lid,eid)` → return;
+    /// 3. If idempotent: look up every seq in the producer window; all-miss → continue; all-hit same `(lid,eid)` → return;
     ///    mixed or conflicting MessageIDs → `InvalidFrame`-style error.
     /// 4. Quota on packed byte length; load topic; require ML ready.
     /// 5. Encode: N=1 → raw body; N≥2 → [`om_wire::pack_entry_payload`] (`OMB1`).
-    /// 6. One managed-ledger Append; record every seq in dedup / optional persist; poke dispatchers.
+    /// 6. One managed-ledger Append; record every seq in the window and one coalesced persist; poke dispatchers.
     ///
     /// Returns shared `(ledger_id, entry_id)` for all messages (`batchIndex` assigned by caller).
     pub async fn produce_packed(
@@ -2842,7 +2862,13 @@ impl Broker {
         if idempotent && !producer_name.is_empty() {
             let mut hits = Vec::with_capacity(seqs.len());
             for &sequence_id in seqs {
-                hits.push(self.lookup_idem(&tn, producer_name, sequence_id).await);
+                match self.lookup_idem(&tn, producer_name, sequence_id).await {
+                    Ok(hit) => hits.push(hit),
+                    Err(e) => {
+                        self.note_topic_produce_err_anyhow(&tn, &e, started);
+                        return Err(e);
+                    }
+                }
             }
             let first = hits[0];
             if hits.iter().all(|h| h == &first) {
@@ -2889,118 +2915,79 @@ impl Broker {
         }
 
         let append_started = std::time::Instant::now();
-        let (lid, eid) = rt.ml.append(&packed).await.map_err(|e| {
+        let packed_len = packed.len();
+        let (lid, eid) = rt.ml.append_bytes(Bytes::from(packed)).await.map_err(|e| {
             self.metrics.observe_append(append_started.elapsed(), true);
             self.note_topic_produce_err_anyhow(&tn, &e, started);
             e
         })?;
         self.metrics.observe_append(append_started.elapsed(), false);
         self.quota
-            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, packed.len() as i64);
+            .record_produce(&tn.ns_id(), &tn.as_str(), lid, eid, packed_len as i64);
 
         if idempotent && !producer_name.is_empty() {
-            for &sequence_id in seqs {
-                self.record_idem(&tn, producer_name, sequence_id, lid, eid)
-                    .await;
-            }
+            self.record_idem(&tn, producer_name, seqs, lid, eid)
+                .await
+                .map_err(|e| {
+                    self.note_topic_produce_err_anyhow(&tn, &e, started);
+                    e
+                })?;
         }
         rt.poke_all();
         self.produce_ok.fetch_add(1, Ordering::Relaxed);
         self.metrics.produce_ok(started.elapsed());
-        self.metrics.produce_bytes(packed.len() as u64);
+        self.metrics.produce_bytes(packed_len as u64);
         self.metrics.batch_send();
-        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(packed.len() as u64);
+        meters_for(&self.topic_meters, &tn.as_str()).produce_ok(packed_len as u64);
         Ok((lid, eid))
     }
 
-    /// In-memory / Meta idempotency map key: `{tenant}/{ns}/{topic}/{producer}/{seq}`.
-    fn idem_mem_key(tn: &TopicName, producer_name: &str, sequence_id: u64) -> String {
-        format!(
-            "{}/{}/{}/{producer_name}/{sequence_id}",
-            tn.tenant, tn.namespace, tn.topic
-        )
-    }
-
-    /// Look up a producer sequence in durable metadata (when enabled) then in-memory dedup.
+    /// Look up a producer sequence in the Owner window (hydrate Meta once per producer).
     ///
-    /// Steps: optional Meta `lookup_idem` → memory `seq_dedup` (topic-scoped key) → `None` on miss.
+    /// Steps: [`IdemCache::lookup`] with `persist_idem`; Meta errors propagate.
     async fn lookup_idem(
         &self,
         tn: &TopicName,
         producer_name: &str,
         sequence_id: u64,
-    ) -> Option<(u64, u64)> {
-        if self.cfg.persist_idem {
-            if let Ok(Some(m)) = self
-                .meta
-                .lookup_idem(
-                    &tn.tenant,
-                    &tn.namespace,
-                    &tn.topic,
-                    producer_name,
-                    sequence_id,
-                )
-                .await
-            {
-                return Some((m.ledger_id, m.entry_id));
-            }
-        }
-        let key = Self::idem_mem_key(tn, producer_name, sequence_id);
-        self.seq_dedup
-            .lock()
-            .get(&key)
-            .map(|d| (d.ledger_id, d.entry_id))
+    ) -> anyhow::Result<Option<(u64, u64)>> {
+        self.idem
+            .lookup(
+                &self.meta,
+                &tn.tenant,
+                &tn.namespace,
+                &tn.topic,
+                producer_name,
+                sequence_id,
+                self.cfg.persist_idem,
+            )
+            .await
     }
 
-    /// Record an idempotency receipt in memory (evict if >4096) and optionally persist.
+    /// Record idempotency receipts in memory and coalesced-persist when enabled.
     ///
-    /// Steps: insert/replace topic-scoped `seq_dedup`; on overflow clear and re-insert;
-    /// optional `put_idem_receipt`.
+    /// Steps: [`IdemCache::record`] for every seq in `seqs` sharing `(lid, eid)`.
     async fn record_idem(
         &self,
         tn: &TopicName,
         producer_name: &str,
-        sequence_id: u64,
+        seqs: &[u64],
         lid: u64,
         eid: u64,
-    ) {
-        let key = Self::idem_mem_key(tn, producer_name, sequence_id);
-        {
-            let mut g = self.seq_dedup.lock();
-            g.insert(
-                key.clone(),
-                Dedup {
-                    seq: sequence_id,
-                    ledger_id: lid,
-                    entry_id: eid,
-                },
-            );
-            if g.len() > 4096 {
-                g.clear();
-                g.insert(
-                    key,
-                    Dedup {
-                        seq: sequence_id,
-                        ledger_id: lid,
-                        entry_id: eid,
-                    },
-                );
-            }
-        }
-        if self.cfg.persist_idem {
-            let _ = self
-                .meta
-                .put_idem_receipt(
-                    &tn.tenant,
-                    &tn.namespace,
-                    &tn.topic,
-                    producer_name,
-                    sequence_id,
-                    lid,
-                    eid,
-                )
-                .await;
-        }
+    ) -> anyhow::Result<()> {
+        self.idem
+            .record(
+                &self.meta,
+                &tn.tenant,
+                &tn.namespace,
+                &tn.topic,
+                producer_name,
+                seqs,
+                lid,
+                eid,
+                self.cfg.persist_idem,
+            )
+            .await
     }
 
     /// Purpose: Record a produce failure on JSON counters and Prometheus `code` series.
@@ -3148,7 +3135,8 @@ impl Broker {
     /// Purpose: Build compact spans for one topic: chain order, last entry, closed flag.
     ///
     /// Steps:
-    /// 1. Load Index `ledger_ids` and `open_ledger_id`; missing Index → empty.
+    /// 1. Load the ledger chain from the Owner cache when the topic is loaded;
+    ///    otherwise Index `get_index`. Missing chain → empty.
     /// 2. For each id, fetch OL `last_entry_id` and `ledger_is_closed`; any OL error → empty (no unsafe jump).
     /// 3. Mark `closed` only when LedgerMeta is CLOSED. OPEN / IN_RECOVERY stay open so compact cannot jump.
     /// 4. If a CLOSED ledger reports `last=-1`, return empty unless entry 0 is confirmed absent.
@@ -3158,12 +3146,12 @@ impl Broker {
         ns: &str,
         topic: &str,
     ) -> Vec<LedgerSpan> {
-        let rec = match self.meta.get_index(tenant, ns, topic).await {
-            Ok(r) => r.value,
-            Err(_) => return Vec::new(),
+        let ids = match self.ledger_ids_for_spans(tenant, ns, topic).await {
+            Some(ids) if !ids.is_empty() => ids,
+            _ => return Vec::new(),
         };
-        let mut out = Vec::with_capacity(rec.ledger_ids.len());
-        for id in rec.ledger_ids {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
             let last = match self.ol.last_entry_id(id).await {
                 Ok(v) => v,
                 Err(_) => return Vec::new(),
@@ -3186,6 +3174,25 @@ impl Broker {
             });
         }
         out
+    }
+
+    /// Purpose: ledger chain for cursor compact, preferring the loaded Owner cache.
+    ///
+    /// Steps:
+    /// 1. If this broker has a ready topic runtime, return [`ManagedLedger::ledger_ids`]
+    ///    (memory chain; Meta `get_index` only when that cache is empty).
+    /// 2. Else `get_index` for an unloaded topic.
+    ///
+    /// Returns `None` when the chain cannot be loaded.
+    async fn ledger_ids_for_spans(&self, tenant: &str, ns: &str, topic: &str) -> Option<Vec<u64>> {
+        let key = format!("{tenant}/{ns}/{topic}");
+        if let Some(rt) = self.topic_runtime(&key) {
+            return rt.ml.ledger_ids().await.ok();
+        }
+        match self.meta.get_index(tenant, ns, topic).await {
+            Ok(rec) => Some(rec.value.ledger_ids),
+            Err(_) => None,
+        }
     }
 
     /// Purpose: Max subscription lag in entries for one physical topic FQN.
@@ -3628,6 +3635,10 @@ impl Broker {
                 create_refused: self.ol.create_refused_total(),
                 fenced: self.ol.fenced_total(),
                 ol_append_errors: self.ol.append_errors_total(),
+                entry_cache_hits: self.entry_cache.hits(),
+                entry_cache_misses: self.entry_cache.misses(),
+                entry_cache_bytes: self.entry_cache.bytes() as i64,
+                entry_cache_entries: self.entry_cache.len() as i64,
             })
             .map_err(|e| anyhow::anyhow!(e))
     }
@@ -4127,28 +4138,65 @@ impl Broker {
                 let topic_fqn = tn.as_str();
                 // Start writing messages to the consumer.
                 tokio::spawn(async move {
-                    while let Some(d) = rx.recv().await {
-                        let mut body = json!({
-                            (fields::CONSUMER_ID): cid,
-                            (fields::LEDGER_ID): d.ledger_id,
-                            (fields::ENTRY_ID): d.entry_id,
-                            (fields::REDELIVERY): d.redelivery,
-                        });
-                        if let Some(bi) = d.batch_index {
-                            body[fields::BATCH_INDEX] = json!(bi);
+                    let batch_max = consume_write_batch();
+                    while let Some(first) = rx.recv().await {
+                        let mut batch = Vec::with_capacity(batch_max);
+                        batch.push(first);
+                        while batch.len() < batch_max {
+                            match rx.try_recv() {
+                                Ok(more) => batch.push(more),
+                                Err(_) => break,
+                            }
                         }
-                        if let Some(obj) = body.as_object_mut() {
-                            d.header.write_into(obj);
+                        let mut raw = Vec::new();
+                        let mut wrote: Vec<(usize, u32)> = Vec::with_capacity(batch.len());
+                        for d in &batch {
+                            let mut body = json!({
+                                (fields::CONSUMER_ID): cid,
+                                (fields::LEDGER_ID): d.ledger_id,
+                                (fields::ENTRY_ID): d.entry_id,
+                                (fields::REDELIVERY): d.redelivery,
+                            });
+                            if d.num_messages > 1 {
+                                body[fields::NUM_MESSAGES] = json!(d.num_messages);
+                                if !d.ack_set.is_empty() {
+                                    body[fields::ACK_SET] = json!(d.ack_set);
+                                }
+                            } else {
+                                if let Some(bi) = d.batch_index {
+                                    body[fields::BATCH_INDEX] = json!(bi);
+                                }
+                                if let Some(obj) = body.as_object_mut() {
+                                    d.header.write_into(obj);
+                                }
+                            }
+                            let header = wire_reply(types::MESSAGE, 0, None, Some(body));
+                            match encode(&header, &d.payload) {
+                                Ok(frame) => {
+                                    raw.extend_from_slice(&frame);
+                                    wrote.push((d.payload.len(), d.redelivery));
+                                }
+                                Err(_) => break,
+                            }
                         }
-                        let header = wire_reply(types::MESSAGE, 0, None, Some(body));
+                        if raw.is_empty() {
+                            continue;
+                        }
                         let mut w = write.lock().await;
-                        if write_frame(&mut *w, &header, &d.payload).await.is_ok() {
-                            metrics_broker
-                                .metrics
-                                .consume_message(d.payload.len() as u64, d.redelivery);
-                            metrics_broker
-                                .topic_meters_for(&topic_fqn)
-                                .consume(d.payload.len() as u64, d.redelivery);
+                        if write_raw(&mut *w, &raw).await.is_ok() {
+                            for ((nbytes, redelivery), d) in wrote.iter().zip(batch.iter()) {
+                                let n = d.num_messages.max(1);
+                                metrics_broker.metrics.consume_messages(
+                                    *nbytes as u64,
+                                    *redelivery,
+                                    n,
+                                );
+                                metrics_broker.topic_meters_for(&topic_fqn).consume_n(
+                                    *nbytes as u64,
+                                    *redelivery,
+                                    n,
+                                );
+                            }
                         }
                     }
                 });
@@ -4193,7 +4241,7 @@ impl Broker {
     /// Steps:
     /// 1. Resolve consumer / topic / subscription; missing state is a no-op.
     /// 2. Read the nacked entry; take Broker-stored redelivery (else client `redelivery`).
-    /// 3. Clear Shared pending (keep the redelivery count), then always re-queue.
+    /// 3. Clear Shared pending (keep the redelivery count and packed `ackSet`), then always re-queue.
     ///
     /// Overflow is **not** written to a DLQ topic; an enabled client SDK does that using
     /// `Message.redelivery`.
@@ -4222,13 +4270,16 @@ impl Broker {
         let Ok(payload) = rt.ml.read_entry(lid, eid).await else {
             return Ok(());
         };
+        let ack_set = sr.disp.batch_ack_set(lid, eid);
         let d = Delivered {
             ledger_id: lid,
             entry_id: eid,
-            payload: Bytes::from(payload),
+            payload,
             header: MessageHeader::default(),
             redelivery: prev,
             batch_index: None,
+            num_messages: 0,
+            ack_set,
         };
         // Drop from pending so ackTimeout cannot double-queue the same entry.
         // Keep redelivery_counts: nack_redeliver increments from the stored value.
@@ -4281,8 +4332,20 @@ impl Broker {
                         {
                             for ind in inds {
                                 let pos = position_from_json(ind);
+                                let batch_index = ind
+                                    .get(fields::BATCH_INDEX)
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as u32);
+                                let ack_set = parse_ack_set(ind);
                                 if let Some(sr) = &sr {
-                                    sr.disp.ack_individual_pending(pos.clone());
+                                    if !sr.disp.ack_individual_pending(
+                                        pos.clone(),
+                                        batch_index,
+                                        &ack_set,
+                                    ) {
+                                        // Partial packed ack: keep the entry pending; do not persist.
+                                        continue;
+                                    }
                                 }
                                 self.quota.release_acked_entry(
                                     &tn.as_str(),
@@ -4607,6 +4670,15 @@ impl ConnSession {
     }
 }
 
+/// Max Message frames coalesced onto one consumer write (`OM_CONSUME_WRITE_BATCH`, default 32).
+fn consume_write_batch() -> usize {
+    std::env::var(broker_env::CONSUME_WRITE_BATCH)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(32)
+}
+
 /// Clone frame body JSON, or `{}` when absent.
 fn frame_body(fr: &Frame) -> Value {
     fr.header.body.clone().unwrap_or(json!({}))
@@ -4699,6 +4771,20 @@ fn position_from_json(v: &Value) -> Position {
     }
 }
 
+/// Parse optional packed-entry `ackSet` (`batchIndex` list) from an Ack individual item.
+///
+/// Missing / non-array → empty. Non-integer elements are skipped.
+fn parse_ack_set(v: &Value) -> Vec<u32> {
+    v.get(fields::ACK_SET)
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Decrements `inflight` when a produce future completes (success or error).
 struct InflightGuard<'a>(&'a AtomicI64);
 impl Drop for InflightGuard<'_> {
@@ -4713,9 +4799,9 @@ impl Drop for InflightGuard<'_> {
 fn _frame(_f: Frame) {}
 #[async_trait]
 impl CursorChainLookup for Broker {
-    /// Purpose: supply Index+OL spans so cursor flush can compact across CLOSED ledgers.
+    /// Purpose: supply chain+OL spans so cursor flush can compact across CLOSED ledgers.
     ///
-    /// Steps: delegate to [`Broker::ledger_spans`].
+    /// Steps: delegate to [`Broker::ledger_spans`] (Owner memory chain when loaded).
     async fn ledger_spans(&self, tenant: &str, ns: &str, topic: &str) -> Vec<LedgerSpan> {
         Broker::ledger_spans(self, tenant, ns, topic).await
     }

@@ -80,7 +80,8 @@ Produce:
   禁止写路径上才 Create；禁止 Close 挡住新本写入
 
 消费:
-  读 LedgerIndex 定位 (ledgerId, entryId) → Client.Read
+  用 Owner 内存链定位 (ledgerId, entryId) → EntryCache 或 Client.Read
+  LedgerMeta 在 load 预热、Close/Recover 后刷新进程缓存；热路径禁止每条消费 Oxia get
 ```
 
 `LedgerIndex.openStateHint` 仅缓存提示；**权威 OPEN/CLOSED 以 open-ledger LedgerMeta 为准**。
@@ -98,7 +99,7 @@ Broker 侧 Oxia 读 LedgerMeta 时兼容旧 JSON：嵌套 `quorum:{e,qw,qa}`、`
 
 Bookie 本机 ledger 布局由 open-ledger 自管：`openledgerd --ledger-storage` 默认 `shared-log`（共享 EntryLog + RocksDB 索引）。`files` 仍可选。省略该 flag 时沿用已有 cookie；没有 cookie 但已有 ledger 的目录保持 `files`。`{data_dir}/storage_mode` cookie 必须与后续打开一致；`files` 盘不能原地改成 `shared-log`。Broker / Client 仍只认 `ledgerId + entryId`。
 
-`shared-log` 下 Delete 任意一本会 compact：把仍存活的 RocksDB 行改写到新 EntryLog，并删掉旧 log 文件。compact 结束后，**同一进程**必须用 RocksDB 新坐标重载剩余 ledger 的内存槽。否则后续读会去 seek 已删除文件（`ENOENT`），而 LAC / lastEntryId 仍可见；Recover `scan_tail` 把该错误当成 Bookie 不可用，账本停在 `IN_RECOVERY`。
+`shared-log` 下 Delete 任意一本会 compact：把仍存活的 RocksDB 行改写到新 EntryLog。compact 改写期间旧 log 文件仍保留，并发读可以继续 seek。改写结束后，**同一进程**必须用 RocksDB 新坐标重载剩余 ledger 的内存槽，然后才能删旧文件。若先删文件或槽未重载，后续读会 `ENOENT`，而 LAC / lastEntryId 仍可见；Recover `scan_tail` 把该错误当成 Bookie 不可用，账本停在 `IN_RECOVERY`。
 
 ## 6. 相关细章
 

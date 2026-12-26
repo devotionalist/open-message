@@ -10,6 +10,8 @@ mod cursor_flush;
 mod dispatcher;
 /// E=1 continue-service / lost-timeout policy (default on).
 pub mod e1_policy;
+mod entry_cache;
+mod idem_window;
 pub mod inject;
 pub mod keys;
 mod loadmgr;

@@ -97,8 +97,14 @@ pub mod env {
     pub const PRODUCE_CONN_BUDGET: &str = "OM_PRODUCE_CONN_BUDGET";
     /// Shared/Key_Shared unacked redelivery timeout in milliseconds (`0` disables).
     pub const ACK_TIMEOUT_MS: &str = "OM_ACK_TIMEOUT_MS";
-    /// Max prefetched ledger entries per subscription dispatcher (default 32).
+    /// Max prefetched ledger entries per subscription dispatcher (default 500).
     pub const DISPATCH_PREFETCH: &str = "OM_DISPATCH_PREFETCH";
+    /// Max prefetched payload bytes per subscription dispatcher (default 5 MiB).
+    pub const DISPATCH_PREFETCH_BYTES: &str = "OM_DISPATCH_PREFETCH_BYTES";
+    /// Broker-wide EntryCache byte budget (default 64 MiB).
+    pub const ENTRY_CACHE_BYTES: &str = "OM_ENTRY_CACHE_BYTES";
+    /// Max Message frames written to one consumer connection per lock (default 32).
+    pub const CONSUME_WRITE_BATCH: &str = "OM_CONSUME_WRITE_BATCH";
     /// Seconds between time-based OPEN ledger rolls (`0` / unset disables).
     pub const ROLL_EVERY: &str = "ROLL_EVERY";
     /// Entry count that triggers a size-based roll (`0` disables; default [`DEFAULT_ROLL_MAX_ENTRIES`]).

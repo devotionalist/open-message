@@ -60,6 +60,8 @@ _ = co.Close()
 _ = p.Close()
 ```
 
+BatchSend 写入的 packed entry 由 SDK 本地拆包，`Receive` 仍返回一条业务消息。Ack 默认合并 100ms 或 1000 条。详见 [consume.md](./consume.md)。
+
 DLQ **默认关闭**。须先由运维创建 DLQ topic，再：
 
 ```go

@@ -306,6 +306,7 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 
 - Roll ledger: pre-create the successor while the current ledger stays writable; on switch Cas-attach and immediately write the new ledger; auto-Close the old ledger after drain  
 - Write failure fragment change: **open-ledger Client** updates its LedgerMeta (Broker does not write)  
+- Idempotency on (`PERSIST_IDEM`): each producer hydrates `idem/…` once; later dedupe is memory-only; before Receipt, Cas is coalesced per producer — ban per-Send Meta get + Cas  
 
 - Owner change / Recover: Fence-related Meta state  
 
@@ -313,7 +314,7 @@ Acceptance: Cas QPS on uniformly random keys rises roughly with shard count; P99
 
 - Cursor persist is rate-limited per subscription: each `(topic, sub)` writes CursorStore at most once per **1000ms** by default (`OM_CURSOR_FLUSH_MS`); a 50ms scan persists at most `OM_CURSOR_FLUSH_MAX` dirty subscriptions (default 1024). A broker-wide 50ms / 256-ack trigger must not CAS a large set of dirty subscriptions together.  
 - One primary cursor CAS per `(topic, sub)` per persist (`cas_flush_acks` merges cumulative + individual); individual acks also split per ledger, with the same range-encoded AckSet  
-- Shared flush carries the Index chain and per-ledger `lastEntryId`: contiguous acks merge into `markDelete`, and a fully confirmed CLOSED ledger continues onto the next chain ledger; Subscribe / trim also compact existing cursors  
+- Shared flush carries the ledger chain and per-ledger `lastEntryId`: a loaded Owner uses the in-memory `ledger_ids` and must not `get_index` on every persist; CLOSED last/state come from LedgerMeta cached at Close/load. Contiguous acks merge into `markDelete`, and a fully confirmed CLOSED ledger continues onto the next chain ledger; Subscribe / trim also compact existing cursors  
 - Subscription create; force flush before Unload  
 
 If every Produce/Ack synchronously Cas Metadata, Meta bottlenecks before Bookie — **violates §7 goals and the scale-out model** — treat as a design defect.
